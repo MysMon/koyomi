@@ -173,7 +173,7 @@ Windows のタイムゾーン名と IANA タイムゾーン ID の対応表は K
 | UTC（末尾 `Z`）の日時 | `'2026-07-01T01:00:00Z'` 形式のオフセット付き文字列 |
 | フローティング時刻 | オフセットなし文字列（表示タイムゾーンで解釈される） |
 | `RRULE` | `rrule`。UTC 表記の `UNTIL` はイベント TZ（`timeZone` のない UTC 形式のイベントは表示タイムゾーン）の現地時刻へ変換される。フローティングのイベントの `UNTIL` は現地時刻のまま取り込まれる。時間指定の VEVENT の日付形式の `UNTIL` の扱いは [時間指定シリーズに対する日付形式の値](#時間指定シリーズに対する日付形式の値) を参照 |
-| `EXDATE` / `RDATE` | `exdates` / `rdates`（複数プロパティ・カンマ区切りの両方を合成）。時間指定の VEVENT の `EXDATE;VALUE=DATE` の扱いは [時間指定シリーズに対する日付形式の値](#時間指定シリーズに対する日付形式の値) を参照 |
+| `EXDATE` / `RDATE` | `exdates` / `rdates`（複数プロパティ・カンマ区切りの両方を合成）。時間指定の VEVENT の `EXDATE;VALUE=DATE` / `RDATE;VALUE=DATE` の扱いは [時間指定シリーズに対する日付形式の値](#時間指定シリーズに対する日付形式の値) を参照 |
 | `RECURRENCE-ID` 付きの VEVENT | オーバーライド。`recurringEventId` に `UID`、`originalStart` に `RECURRENCE-ID` の値が入り、`id` は「`UID@RECURRENCE-ID の値`」（例: `weekly@20260713T100000`）で生成される。時間指定のマスターに対する `RECURRENCE-ID;VALUE=DATE` の扱いは [時間指定シリーズに対する日付形式の値](#時間指定シリーズに対する日付形式の値) を参照 |
 | `RECURRENCE-ID;RANGE=THISANDFUTURE` 付きの VEVENT | 「これ以降」のシリーズ分割。同じ `UID` のマスターの繰り返しを分割点の直前で打ち切り、分割点以降を新しい独立イベントとして取り込む。詳細は [シリーズ分割](#シリーズ分割recurrence-idrangethisandfuture) を参照 |
 | `STATUS:CANCELLED` + `RECURRENCE-ID` | 「そのオカレンスの削除」として、同じ `UID` のマスターの `exdates` に変換される（マスターが同じ ICS 内にない場合は無視）。`RANGE=THISANDFUTURE` が付いている場合は「これ以降の削除」としてシリーズを打ち切る。`RECURRENCE-ID` のない `STATUS:CANCELLED` の VEVENT は取り込まれない |
@@ -234,6 +234,7 @@ const [event] = eventsFromIcs(
 | --- | --- |
 | `RRULE` の `UNTIL=20260705` | イベントのタイムゾーンで、その日の終わりまで（その日のオカレンスを含む）。開始時刻や UTC オフセットによって打ち切り位置は変わらない |
 | `EXDATE;VALUE=DATE:20260702` | イベントのタイムゾーンで、その日付に開始するオカレンスを除外する |
+| `RDATE;VALUE=DATE:20260710` | イベントのタイムゾーンで、その日付の `DTSTART` と同じ現地時刻に開始するオカレンスを追加する |
 | `RECURRENCE-ID;VALUE=DATE:20260702` | 同じ `UID` のマスターの、その日付に開始するオカレンスを指す。通常のオーバーライド・`STATUS:CANCELLED`・`RANGE=THISANDFUTURE` のいずれにも適用される |
 
 ```ts

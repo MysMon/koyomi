@@ -1378,6 +1378,80 @@ describe('eventsFromIcs', () => {
       },
     );
 
+    it('時間指定シリーズ（TZID 付き）の日付形式の RDATE は、その日付の DTSTART と同じ現地時刻のオカレンスを追加する', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=America/New_York:20260701T210000',
+          'RRULE:FREQ=DAILY;COUNT=2',
+          'RDATE;VALUE=DATE:20260710',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+      );
+      expect(events[0]?.rdates).toEqual(['2026-07-10T21:00:00']);
+      // NY 7/1・7/2・7/10 の 21:00（EDT: UTC-4）
+      expect(occurrenceStarts(events, TOKYO)).toEqual([
+        '2026-07-02T01:00:00.000Z',
+        '2026-07-03T01:00:00.000Z',
+        '2026-07-11T01:00:00.000Z',
+      ]);
+    });
+
+    it('フローティングのシリーズの日付形式の RDATE は、DTSTART と同じ現地時刻の値として取り込む', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART:20260701T100000',
+          'RDATE;VALUE=DATE:20260705,20260708',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+        { timeZone: SYDNEY },
+      );
+      expect(events[0]?.rdates).toEqual(['2026-07-05T10:00:00', '2026-07-08T10:00:00']);
+      // シドニー 7/1・7/5・7/8 の 10:00（AEST: UTC+10）
+      expect(occurrenceStarts(events, SYDNEY)).toEqual([
+        '2026-07-01T00:00:00.000Z',
+        '2026-07-05T00:00:00.000Z',
+        '2026-07-08T00:00:00.000Z',
+      ]);
+    });
+
+    it('UTC 形式のシリーズの日付形式の RDATE は、表示タイムゾーンでその日付の同じ現地時刻のオカレンスを追加する', () => {
+      const ics = icsText(
+        'BEGIN:VEVENT',
+        'UID:e1',
+        'DTSTART:20260702T010000Z',
+        'RDATE;VALUE=DATE:20260710',
+        'SUMMARY:A',
+        'END:VEVENT',
+      );
+      // 表示 TZ が NY なら DTSTART は NY 7/1 21:00。NY 7/10 21:00 = 2026-07-11T01:00Z を追加する
+      const inNewYork = eventsFromIcs(ics, { timeZone: NY });
+      expect(inNewYork[0]?.rdates).toEqual(['2026-07-11T01:00:00Z']);
+      expect(occurrenceStarts(inNewYork, NY)).toEqual([
+        '2026-07-02T01:00:00.000Z',
+        '2026-07-11T01:00:00.000Z',
+      ]);
+    });
+
+    it('終日シリーズの日付形式の RDATE は日付のまま取り込む', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;VALUE=DATE:20260801',
+          'RDATE;VALUE=DATE:20260805',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+      );
+      expect(events[0]?.rdates).toEqual(['2026-08-05']);
+    });
+
     it('終日シリーズの日付形式の EXDATE は日付のまま取り込む', () => {
       const events = eventsFromIcs(
         icsText(

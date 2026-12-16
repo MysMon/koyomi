@@ -1220,7 +1220,10 @@ function buildEventFromVEvent(
     );
   }
   if (collected.rdates.length > 0) {
-    event.rdates = collected.rdates.map((value) => toEventValue(value, timeZone));
+    // 時間指定シリーズの日付形式の RDATE は「その日付の DTSTART と同じ現地時刻」の追加にする
+    event.rdates = collected.rdates.map((value) =>
+      toEventValue(onSeriesStartTime(value, dtstart, displayTimeZone), timeZone),
+    );
   }
   if (collected.recurrenceId !== undefined) {
     event.recurringEventId = uid;
@@ -1559,7 +1562,8 @@ function findRawTextValue(props: readonly ContentLine[], name: string): string |
  *   オーバーライドは同じ `UID` のマスターの `exdates` に変換される
  *   （`RANGE=THISANDFUTURE` 付きは「これ以降の削除」としてシリーズを打ち切る）
  * - 時間指定シリーズに対する日付形式（`VALUE=DATE`）の `EXDATE` / `RECURRENCE-ID` は、
- *   その日付に開始するオカレンスを指す
+ *   その日付に開始するオカレンスを指す。日付形式の `RDATE` は、その日付の `DTSTART` と
+ *   同じ現地時刻に開始するオカレンスを追加する
  * - `VTIMEZONE` 定義・`EXRULE`・`VALUE=PERIOD` の `RDATE`・`VALARM`・
  *   未対応プロパティは無視する（`TZID` は IANA タイムゾーン ID として解釈する。IANA として
  *   無効な `TZID` は {@link EventsFromIcsOptions.resolveTimeZone} で読み替えられる）
