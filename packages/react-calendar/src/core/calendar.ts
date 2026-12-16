@@ -102,6 +102,43 @@ function normalizePositiveInt(value: number, min: number): number {
 }
 
 /**
+ * 省略可能な上限オプション（`allDayMaxEvents` / `timelineMaxLanes`）を解決する。
+ * `undefined` は現在値を維持し、`null` は上限なし、数値は 1 以上の整数へ正規化する。
+ */
+function resolveOptionalLimit(
+  value: number | null | undefined,
+  current: number | null,
+): number | null {
+  if (value === undefined) {
+    return current;
+  }
+  return value === null ? null : normalizePositiveInt(value, 1);
+}
+
+/**
+ * ドラッグプレビュー同士の内容が等しいかどうかを比較する。
+ * `invalid` の省略は `false` と同義として扱い、`resourceId` の省略（`undefined`）と
+ * `null`（未割り当てレーン）は区別する。
+ */
+function dragPreviewEqual(a: DragPreview | null, b: DragPreview | null): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  return (
+    a.kind === b.kind &&
+    a.occurrenceKey === b.occurrenceKey &&
+    a.allDay === b.allDay &&
+    a.resourceId === b.resourceId &&
+    (a.invalid === true) === (b.invalid === true) &&
+    a.range.start.getTime() === b.range.start.getTime() &&
+    a.range.end.getTime() === b.range.end.getTime()
+  );
+}
+
+/**
  * `CalendarOptions` から解決済みオプションを構築する。
  * 未指定のフィールドには既定値を適用し、数値オプションは正の整数へ正規化する。
  * 配列オプション（`timeAxisZones` / `businessHours`）は呼び出し側の配列参照を
@@ -109,9 +146,20 @@ function normalizePositiveInt(value: number, min: number): number {
  */
 function resolveOptions(
   options:
-    | (Omit<CalendarOptions, 'onEventsChange' | 'onRangeChange' | 'eventConstraint'> & {
+    | (Omit<
+        CalendarOptions,
+        | 'onEventsChange'
+        | 'onRangeChange'
+        | 'eventConstraint'
+        | 'allDayMaxEvents'
+        | 'timelineMaxLanes'
+      > & {
         /** `null` は「配置制約を解除する」（{@link CalendarOptionsPatch.eventConstraint}）。 */
         eventConstraint?: CalendarOptions['eventConstraint'] | null;
+        /** `null` は「上限を解除する」（{@link CalendarOptionsPatch.allDayMaxEvents}）。 */
+        allDayMaxEvents?: number | null;
+        /** `null` は「上限を解除する」（{@link CalendarOptionsPatch.timelineMaxLanes}）。 */
+        timelineMaxLanes?: number | null;
       })
     | undefined,
   base?: ResolvedCalendarOptions,
@@ -135,10 +183,7 @@ function resolveOptions(
   return {
     weekStartsOn: options?.weekStartsOn ?? current.weekStartsOn,
     dayMaxEvents: normalizePositiveInt(options?.dayMaxEvents ?? current.dayMaxEvents, 1),
-    allDayMaxEvents:
-      options?.allDayMaxEvents !== undefined
-        ? normalizePositiveInt(options.allDayMaxEvents, 1)
-        : current.allDayMaxEvents,
+    allDayMaxEvents: resolveOptionalLimit(options?.allDayMaxEvents, current.allDayMaxEvents),
     snapMinutes: normalizePositiveInt(options?.snapMinutes ?? current.snapMinutes, 1),
     slotMinutes: normalizePositiveInt(options?.slotMinutes ?? current.slotMinutes, 1),
     timeAxisZones:
@@ -150,10 +195,7 @@ function resolveOptions(
     listDays: normalizePositiveInt(options?.listDays ?? current.listDays, 1),
     multiMonthCount: normalizePositiveInt(options?.multiMonthCount ?? current.multiMonthCount, 1),
     timelineDays: normalizePositiveInt(options?.timelineDays ?? current.timelineDays, 1),
-    timelineMaxLanes:
-      options?.timelineMaxLanes !== undefined
-        ? normalizePositiveInt(options.timelineMaxLanes, 1)
-        : current.timelineMaxLanes,
+    timelineMaxLanes: resolveOptionalLimit(options?.timelineMaxLanes, current.timelineMaxLanes),
     resourceViewDays: normalizePositiveInt(
       options?.resourceViewDays ?? current.resourceViewDays,
       1,
@@ -423,6 +465,18 @@ export function createCalendar(options?: CalendarOptions): CalendarApi {
   let stateCache: CalendarState | null = null;
   /** getViewModel 用のキャッシュ。 */
   let viewModelCache: CalendarViewModel | null = null;
+  /**
+   * 直近のオカレンス展開の結果。入力（イベント一覧の参照・表示タイムゾーン・既定の長さ・
+   * 範囲）がすべて一致する間は再利用する。
+   */
+  let occurrenceCache: {
+    events: readonly CalendarEvent[];
+    timeZone: TimeZoneId;
+    defaultEventMinutes: number;
+    startMs: number;
+    endMs: number;
+    occurrences: readonly EventOccurrence[];
+  } | null = null;
   /** ID 自動採番のカウンタ。 */
   let idCounter = 0;
   /** {@link lastNotifiedRange} の比較用スナップショットの型。 */
@@ -560,12 +614,30 @@ export function createCalendar(options?: CalendarOptions): CalendarApi {
   }
 
   function getOccurrences(range: DateRange): readonly EventOccurrence[] {
-    return expandEvents({
+    const startMs = range.start.getTime();
+    const endMs = range.end.getTime();
+    const { defaultEventMinutes } = resolvedOptions;
+    // 展開結果はイベント一覧（参照）・範囲・表示タイムゾーン・既定の長さだけで決まる。
+    // イベント一覧は変更のたびに新しい配列へ置き換わるため、参照の一致で再利用を判定できる
+    // （refresh・リソースの折りたたみ・表示だけに関わるオプション変更では展開し直さない）。
+    if (
+      occurrenceCache !== null &&
+      occurrenceCache.events === events &&
+      occurrenceCache.timeZone === timeZone &&
+      occurrenceCache.defaultEventMinutes === defaultEventMinutes &&
+      occurrenceCache.startMs === startMs &&
+      occurrenceCache.endMs === endMs
+    ) {
+      return occurrenceCache.occurrences;
+    }
+    const occurrences = expandEvents({
       events,
       range,
       displayTimeZone: timeZone,
-      defaultEventMinutes: resolvedOptions.defaultEventMinutes,
+      defaultEventMinutes,
     });
+    occurrenceCache = { events, timeZone, defaultEventMinutes, startMs, endMs, occurrences };
+    return occurrences;
   }
 
   function buildViewModel(): CalendarViewModel {
@@ -736,8 +808,12 @@ export function createCalendar(options?: CalendarOptions): CalendarApi {
     },
 
     today(): void {
+      const nowMs = resolvedOptions.now().getTime();
+      if (nowMs === currentDate.getTime()) {
+        return;
+      }
       // now() の戻り値は呼び出しごとに同一の Date インスタンスであり得るため複製する
-      currentDate = new Date(resolvedOptions.now().getTime());
+      currentDate = new Date(nowMs);
       commit(true);
     },
 
@@ -880,7 +956,10 @@ export function createCalendar(options?: CalendarOptions): CalendarApi {
       target?: { occurrenceStart: Date; scope: RecurringTarget['scope'] },
     ): readonly EventChangeEntry[] {
       const result = updateEventInWithChanges(events, id, patch, target, mutationContext());
-      applyEventsChange(result.events);
+      // 無変化のパッチではイベント一覧を置き換えない（通知・再展開・ビューモデルの再構築をしない）
+      if (result.changes.length > 0) {
+        applyEventsChange(result.events);
+      }
       return result.changes;
     },
 
@@ -908,7 +987,8 @@ export function createCalendar(options?: CalendarOptions): CalendarApi {
     // --- ドラッグプレビュー ---
 
     setDragPreview(preview: DragPreview | null): void {
-      if (preview === dragPreview) {
+      // ポインタ移動のたびに呼ばれるため、スナップ後の内容が変わらない更新では通知しない
+      if (dragPreviewEqual(preview, dragPreview)) {
         return;
       }
       dragPreview = preview;
