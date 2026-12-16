@@ -44,7 +44,9 @@ function createCalendar(options?: CalendarOptions): CalendarApi
 
 - `getState()` が返すスナップショットは、状態が変わらない限り同一のオブジェクト参照を返します（`useSyncExternalStore` との整合のため）。
 - `getViewModel()` の結果は、ビューモデルに影響する状態が変わるまでキャッシュされます。`setDragPreview` はキャッシュを無効化しません。
-- `createEvent` / `updateEvent` / `deleteEvent` が呼ばれるたびに `CalendarOptions.onEventsChange` が呼ばれます（`setEvents` では呼ばれません）。
+- `getOccurrences(range)` の結果は、イベント一覧・表示タイムゾーン・`defaultEventMinutes`・`range` が変わらない間は同じ配列を返します（`refresh`・リソースの折りたたみ・表示だけに関わるオプション変更では繰り返し予定を展開し直しません）。戻り値の配列は変更しないでください。
+- `setDragPreview` は、内容（種類・対象・範囲・終日かどうか・リソース・制約違反の有無）が現在のプレビューと同じ場合は購読者に通知しません。
+- `createEvent` / `updateEvent` / `deleteEvent` が呼ばれるたびに `CalendarOptions.onEventsChange` が呼ばれます（`setEvents` では呼ばれません）。ただし、無変化のパッチ（戻り値の `changes` が空）を渡した `updateEvent` はイベント一覧を置き換えず、`onEventsChange` も購読者への通知も行いません。
 - `createEvent` で `id` を省略した場合は `'koyomi-1'` のような連番 ID を採番します。
 
 ```ts
@@ -266,7 +268,7 @@ interface UseCalendarAnnouncerResult {
 function classifyEventChangeVerb(occurrence: EventOccurrence, change: EventChange): EventChangeVerb
 ```
 
-予定の変更・作成・削除・操作拒否、およびビュー・基準日・表示範囲の変更を `aria-live` リージョンへ通知するヘッドレスなフックです。`CalendarProvider` の `callbacks` を `wrapCallbacks` でラップし、加えて `calendar` の状態変更を内部で購読します（`announce: { viewChange: true }` のときのみビュー変更を通知）。通知文言は `calendar` の `state.options.locale` から自動的に解決され、`messages`（`MessageCatalogOverrides`）でカタログの `announcer` グループを部分上書きできます（`CalendarProvider` の `messages` prop とは独立に解決されるため、揃えたい場合は同じ値を両方に渡してください）。`AnnouncerTargets`（`announce` オプション）の `eventChange`/`eventCreate`/`eventDelete`/`rejection` は既定 `true`、`viewChange` のみ既定 `false` です。`rejection`（既定 `true`）を `false` にすると `onOperationRejected` の自動通知を無効化できます。`announceOperationRejected` は、4 つのドラッグ系フックを経由しない経路（`useCalendarClipboard` の貼り付け拒否など）での拒否確定時に手動で呼び出す関数で、`wrapCallbacks` 経由の自動通知と同じ文言・同じ `announce.rejection` 判定を使います。`classifyEventChangeVerb` は移動・サイズ変更・終日⇔時間指定変換のいずれかをロケールに依存せず判定するヘルパー関数で、`messages.announcer.eventChanged` のようなカスタム文言関数の内部で種別を再利用したい場合に使えます。詳細・カスタマイズ方法は [アクセシビリティ: 変更の読み上げ通知](./accessibility.md#変更の読み上げ通知usecalendarannouncer) と [アクセシビリティ: 操作拒否の通知（onOperationRejected）](./accessibility.md#操作拒否の通知onoperationrejected) を参照してください。
+予定の変更・作成・削除・操作拒否、およびビュー・基準日・表示範囲の変更を `aria-live` リージョンへ通知するヘッドレスなフックです。`CalendarProvider` の `callbacks` を `wrapCallbacks` でラップし、加えて `calendar` の状態変更を内部で購読します（`announce: { viewChange: true }` のときのみビュー変更を通知）。`wrapCallbacks` がラップするのは `onEventChange` / `onEventCreate` / `onEventDelete` / `onOperationRejected` で、`onSelectRange` を含むそれ以外のコールバックは渡した値のまま返します。通知文言は `calendar` の `state.options.locale` から自動的に解決され、`messages`（`MessageCatalogOverrides`）でカタログの `announcer` グループを部分上書きできます（`CalendarProvider` の `messages` prop とは独立に解決されるため、揃えたい場合は同じ値を両方に渡してください）。`AnnouncerTargets`（`announce` オプション）の `eventChange`/`eventCreate`/`eventDelete`/`rejection` は既定 `true`、`viewChange` のみ既定 `false` です。`rejection`（既定 `true`）を `false` にすると `onOperationRejected` の自動通知を無効化できます。`announceOperationRejected` は、4 つのドラッグ系フックを経由しない経路（`useCalendarClipboard` の貼り付け拒否など）での拒否確定時に手動で呼び出す関数で、`wrapCallbacks` 経由の自動通知と同じ文言・同じ `announce.rejection` 判定を使います。`classifyEventChangeVerb` は移動・サイズ変更・終日⇔時間指定変換のいずれかをロケールに依存せず判定するヘルパー関数で、`messages.announcer.eventChanged` のようなカスタム文言関数の内部で種別を再利用したい場合に使えます。詳細・カスタマイズ方法は [アクセシビリティ: 変更の読み上げ通知](./accessibility.md#変更の読み上げ通知usecalendarannouncer) と [アクセシビリティ: 操作拒否の通知（onOperationRejected）](./accessibility.md#操作拒否の通知onoperationrejected) を参照してください。
 
 ```tsx
 import { CalendarProvider, CalendarView, useCalendar, useCalendarAnnouncer } from '@koyomi-cal/react';
@@ -339,7 +341,7 @@ interface UseCalendarClipboardOptions {
   calendar: UseCalendarResult;
   keyboardShortcuts?: boolean; // 既定 false
   history?: { push(changes: readonly EventChangeEntry[]): void }; // useCalendarHistory の戻り値をそのまま渡せる
-  callbacks?: Pick<CalendarInteractionCallbacks, 'onBeforeSelectRange'>;
+  callbacks?: Pick<CalendarInteractionCallbacks, 'onBeforeSelectRange' | 'onError'>;
   onCopy?: (occurrence: EventOccurrence) => void;
   onPaste?: (created: CalendarEvent) => void;
   onPasteRejected?: (info: PasteRejectedInfo) => void;
@@ -357,13 +359,17 @@ interface UseCalendarClipboardResult {
 
 `paste` は `calendar.api.createEvent` を呼ぶ前に、宣言的制約（`eventOverlap`/`eventConstraint`/`businessHours`。判定は `isDragCandidateValid` が唯一の入口）と、`callbacks.onBeforeSelectRange`（指定時のみ）の両方を判定します。いずれかで拒否された場合はイベントを作成せず `onPasteRejected` を呼び、`null` を返します（新規作成扱いのため既存オカレンスの除外は行われません）。`onBeforeSelectRange` が同期的な `boolean` を返す場合（未指定を含む）は `paste` も同期的に完結し、`Promise` を返した場合のみ `paste` の戻り値も `Promise<CalendarEvent | null>` になります。`history` への記録・`onPaste` の呼び出しは成功時のみ行われます。詳細は [インタラクション: コピー&ペースト](./interactions.md#コピーペーストusecalendarclipboard) を参照してください。
 
+`onBeforeSelectRange` の `Promise` が失敗した場合、`paste()` の戻り値の `Promise` も同じ理由で失敗します。`Ctrl/Cmd+V` での貼り付けには戻り値を受け取る呼び出し元がいないため、失敗は `callbacks.onError`（未指定なら `console.error`）に渡されます。いずれの場合もイベントは作成されません。
+
+`copy` に、元のイベントが既に削除されているオカレンスを渡した場合は何もしません（クリップボードの内容は変わらず、`onCopy` も呼ばれません）。
+
 **`PasteRejectedInfo`**（`onPasteRejected` の引数）
 
 | フィールド | 型 | 説明 |
 | --- | --- | --- |
 | `reason` | `'constraint' \| 'rejected'` | `'constraint'` は宣言的制約による拒否、`'rejected'` は `onBeforeSelectRange` が `false` を返したことによる拒否 |
 | `input` | `CalendarEventInput` | 貼り付け先へ配置しようとした入力（`id` を持たない） |
-| `start` | `Date` | 貼り付け先の開始（絶対時刻） |
+| `start` | `Date` | 貼り付け先の開始（絶対時刻）。作成されるオカレンスの開始と同じで、終日は表示タイムゾーンのその日の 0:00 |
 | `allDay` | `boolean` | 終日としての貼り付けかどうか |
 
 ```tsx
@@ -802,11 +808,16 @@ function CalendarView(props: CalendarViewProps): ReactElement
 | `renderTimeGridAllDayEvent` | `(segment: EventSegment, ctx: EventContentContext) => ReactNode` | 週/日ビューの終日行の帯のカスタム描画（`TimeGridView.renderAllDayEvent` へ転送）。省略時はタイトルのみ |
 | `renderTimeGridDayHeader` | `(day: TimeGridDay, ctx: SlotRenderContext) => ReactNode` | 週/日ビューの日ヘッダーのカスタム描画（`TimeGridView.renderDayHeader` へ転送） |
 | `timeGridInitialScrollTime` | `string`（`'HH:mm'`） | 週/日ビューの初期スクロール位置（`TimeGridView.initialScrollTime` へ転送）。`ref` は転送されない |
+| `renderTimeGridOverflowLabel` | `(day: TimeGridDay, ctx: MonthOverflowLabelContext) => ReactNode` | 週/日ビューの終日行の「+N 件」ラベル内容のカスタム描画（`TimeGridView.renderOverflowLabel` へ転送。[終日行のあふれ上限](./views.md#終日行のあふれ上限alldaymaxevents) を参照） |
+| `timeGridOverflowButtonProps` | `(day: TimeGridDay, hiddenOccurrences: readonly EventOccurrence[]) => MonthOverflowButtonProps` | 週/日ビューの終日行の「+N 件」ボタンに追加する props（`TimeGridView.overflowButtonProps` へ転送） |
 | `renderListEvent` | `(occurrence: EventOccurrence, ctx: EventContentContext) => ReactNode` | リストビューのイベント行のカスタム描画 |
 | `renderListDayHeader` | `(day: ListDay, ctx: SlotRenderContext) => ReactNode` | リストビューの日付見出しのカスタム描画 |
 | `virtualizeList` | `boolean` | リストビューを仮想化する（`ListView` の代わりに `VirtualListView`）。既定 `false` |
 | `listEstimateDayHeight` | `number \| ((day: ListDay, index: number) => number)` | 仮想化時の日セクション推定高（`VirtualListView.estimateDayHeight` へ転送） |
 | `listOverscan` | `number` | 仮想化時の前後 overscan 日数（`VirtualListView.overscan` へ転送） |
+| `listEstimateItemHeight` | `number` | 仮想化時のイベント行 1 件の推定高（`VirtualListView.estimateItemHeight` へ転送） |
+| `listSectionItemWindowThreshold` | `number` | 仮想化時にセクション内ウィンドウ描画を適用する 1 日あたりの予定件数の閾値（`VirtualListView.sectionItemWindowThreshold` へ転送） |
+| `onListVisibleRangeChange` | `(info: ListVisibleRangeChangeInfo) => void` | 仮想化時に可視ウィンドウ（日セクションの可視範囲）が変わったときに呼ばれる（`VirtualListView.onVisibleRangeChange` へ転送） |
 | `renderYearMonthHeader` | `(month: YearMonth, ctx: SlotRenderContext) => ReactNode` | 年ビューのミニ月グリッドの見出しのカスタム描画（`YearView.renderMonthHeader` へ転送） |
 | `renderYearDayCell` | `(day: YearDay, ctx: SlotRenderContext) => ReactNode` | 年ビューの日セルのカスタム描画（`YearView.renderDayCell` へ転送） |
 | `renderMultiMonthEvent` | `(segment: EventSegment, ctx: EventContentContext) => ReactNode` | 複数月ビューのセグメントのカスタム描画（`MultiMonthView.renderEvent` へ転送） |
@@ -817,10 +828,21 @@ function CalendarView(props: CalendarViewProps): ReactElement
 | `renderResourceAllDayItem` | `(occurrence: EventOccurrence, ctx: EventContentContext) => ReactNode` | リソースビューの終日アイテムのカスタム描画（`ResourceView` / `VirtualResourceView` の `renderAllDayItem` へ転送）。省略時はタイトルのみ |
 | `renderResourceColumnHeader` | `(column: ResourceColumn, ctx: SlotRenderContext) => ReactNode` | リソースビューの列見出しのカスタム描画（`ResourceView` / `VirtualResourceView` の `renderColumnHeader` へ転送） |
 | `resourceInitialScrollTime` | `string`（`'HH:mm'`） | リソースビューの初期スクロール位置（`ResourceView` / `VirtualResourceView` の `initialScrollTime` へ転送）。`ref` は転送されない |
+| `renderResourceOverflowLabel` | `(column: ResourceColumn, ctx: MonthOverflowLabelContext) => ReactNode` | リソースビューの終日行の「+N 件」ラベル内容のカスタム描画（`ResourceView` / `VirtualResourceView` の `renderOverflowLabel` へ転送。[終日行のあふれ上限](./views.md#終日行のあふれ上限alldaymaxevents) を参照） |
+| `resourceOverflowButtonProps` | `(column: ResourceColumn, hiddenOccurrences: readonly EventOccurrence[]) => MonthOverflowButtonProps` | リソースビューの終日行の「+N 件」ボタンに追加する props（`ResourceView` / `VirtualResourceView` の `overflowButtonProps` へ転送） |
 | `virtualizeResource` | `boolean` | リソースビューを仮想化する（`ResourceView` の代わりに `VirtualResourceView`）。既定 `false` |
+| `resourceColumnWidth` | `number` | 仮想化時の列 1 本分の幅（`VirtualResourceView.columnWidth` へ転送） |
+| `resourceOverscan` | `number` | 仮想化時の前後 overscan 列数（`VirtualResourceView.overscan` へ転送） |
+| `onResourceVisibleRangeChange` | `(info: ResourceVisibleRangeChangeInfo) => void` | 仮想化時に可視ウィンドウ（列の可視範囲）が変わったときに呼ばれる（`VirtualResourceView.onVisibleRangeChange` へ転送） |
 | `renderTimelineEvent` | `(item: TimelineItem, ctx: EventContentContext) => ReactNode` | タイムラインの帯のカスタム描画（`TimelineView` / `VirtualTimelineView` の `renderEvent` へ転送） |
 | `renderTimelineRowHeader` | `(row: TimelineRow, ctx: SlotRenderContext) => ReactNode` | タイムラインの行見出しのカスタム描画（`TimelineView` / `VirtualTimelineView` の `renderRowHeader` へ転送） |
 | `virtualizeTimeline` | `boolean` | タイムラインを仮想化する（`TimelineView` の代わりに `VirtualTimelineView`）。既定 `false` |
+| `timelineEstimateRowHeight` | `number \| ((row: TimelineRow, index: number) => number)` | 仮想化時の行の推定高（`VirtualTimelineView.estimateRowHeight` へ転送） |
+| `timelineOverscan` | `number` | 仮想化時の前後 overscan 行数（`VirtualTimelineView.overscan` へ転送） |
+| `timelineOverscanDays` | `number` | 仮想化時の時間軸（横方向）の前後 overscan 日数（`VirtualTimelineView.overscanDays` へ転送） |
+| `onTimelineVisibleRangeChange` | `(info: TimelineVisibleRangeChangeInfo) => void` | 仮想化時に可視ウィンドウ（行・日の可視範囲）が変わったときに呼ばれる（`VirtualTimelineView.onVisibleRangeChange` へ転送） |
+
+prop 名は転送先のビュー名を含みます（`render` / `on` で始まる prop はその直後、それ以外は先頭。例: `renderListEvent` / `onListVisibleRangeChange` / `listOverscan`）。仮想化版のビューだけが持つ prop（`listEstimateDayHeight` / `resourceColumnWidth` / `timelineOverscan` / `on*VisibleRangeChange` など）は、対応する `virtualizeList` / `virtualizeResource` / `virtualizeTimeline` が `true` のときだけ転送され、それ以外では無視されます。
 
 各ビューの「+N 件」の文言・空状態のメッセージ・未割り当てラベル・イベントや日セクションの aria-label は、`CalendarView` の props ではなく `CalendarProvider` の中央メッセージカタログ（`messages` prop）から解決されます。詳細は [テーマとスタイリング: 多言語対応（メッセージカタログ）](./theming.md#多言語対応メッセージカタログ) を参照してください。
 
@@ -854,7 +876,9 @@ function TimeGridView(props: TimeGridViewProps): ReactElement | null
 | `renderEvent` | `(item: PositionedOccurrence, ctx: EventContentContext) => ReactNode` | 時間指定イベントの表示内容。省略時は `'H:mm〜H:mm タイトル'`。終日行の内容はこの prop では変更できない（`renderAllDayEvent` を使う） |
 | `renderAllDayEvent` | `(segment: EventSegment, ctx: EventContentContext) => ReactNode` | 終日行（`allday-event`）の帯の表示内容。省略時はタイトルのみ |
 | `renderDayHeader` | `(day: TimeGridDay, ctx: SlotRenderContext) => ReactNode` | 日ヘッダー（曜日・日番号）の内容 |
-| `initialScrollTime` | `string`（`'HH:mm'`） | マウント時に一度だけ `scrollToTime` 相当を実行する初期スクロール位置。事後の変更は再適用されない |
+| `renderOverflowLabel` | `(day: TimeGridDay, ctx: MonthOverflowLabelContext) => ReactNode` | 終日行の「+N 件」ラベルの内容（`allDayMaxEvents` を超えた日に表示される）。ボタン要素・クリック配線は保持され、内側だけが差し替わる。`ctx.hiddenOccurrences` に非表示のオカレンスが入る |
+| `overflowButtonProps` | `(day: TimeGridDay, hiddenOccurrences: readonly EventOccurrence[]) => MonthOverflowButtonProps` | 終日行の「+N 件」ボタンに追加する props（`aria-haspopup` / `aria-expanded` 等）。省略時は追加の props を付与しない |
+| `initialScrollTime` | `string`（`'HH:mm'`） | グリッドが表示された時点（マウント時、または別のビューから切り替わって後から表示された時点）で一度だけ `scrollToTime` 相当を実行する初期スクロール位置。表示中の変更は再適用されない |
 | `ref` | `Ref<TimeGridViewHandle>` | `scrollToTime(time: string): void` を公開する命令的 API（`[data-koyomi="timegrid-body"]` を対象にスクロール） |
 
 イベントボタン（時間指定・終日行の両方）の aria-label は `messages.common.eventAriaLabel`（`CalendarProvider` の `messages` prop）で差し替えます。
@@ -905,7 +929,7 @@ function VirtualListView(props: VirtualListViewProps): ReactElement | null
 
 **高さは CSS で指定（必須）**。ヘッドレスの原則によりコンポーネントは寸法を持ちません。スクロールコンテナ（`[data-koyomi="list"][data-koyomi-virtualized]`）に `height` / `max-height` を CSS で与えてください。境界高が無いと仮想化は無害に無効化されます（開発ビルドで一度警告）。`overflow`/`position` などの構造 CSS はデフォルトテーマが `data-koyomi-virtualized` 属性に付与します。使い方・注意点（ページ内検索・1 日大量予定）の詳細は [ビュー: リストの仮想化](./views.md#リストの仮想化大量の予定長期間) を参照してください。
 
-`CalendarView` からは `virtualizeList` / `listEstimateDayHeight` / `listOverscan` プロップで opt-in できます（下記 `CalendarView` を参照）。
+`CalendarView` からは `virtualizeList` で opt-in でき、上記の props は `listEstimateDayHeight` / `listOverscan` / `listEstimateItemHeight` / `listSectionItemWindowThreshold` / `onListVisibleRangeChange` として渡せます（`CalendarView` を参照）。
 
 ### `YearView`
 
@@ -952,7 +976,9 @@ function ResourceView(props: ResourceViewProps): ReactElement | null
 | `renderEvent` | `(item: PositionedOccurrence, ctx: EventContentContext) => ReactNode` | 時間指定イベントブロックの表示内容。省略時は `'H:mm〜H:mm タイトル'`（週/日ビューと同じ形式）。終日アイテムには適用されない（`renderAllDayItem` を使う） |
 | `renderAllDayItem` | `(occurrence: EventOccurrence, ctx: EventContentContext) => ReactNode` | 終日アイテムの表示内容。省略時はタイトルのみ |
 | `renderColumnHeader` | `(column: ResourceColumn, ctx: SlotRenderContext) => ReactNode` | 列見出しの内容（`ctx.defaultContent` はリソース名、または未割り当て列は `messages.resource.unassigned`）をラップ・置換する |
-| `initialScrollTime` | `string`（`'HH:mm'`） | マウント時に一度だけ `scrollToTime` 相当を実行する初期スクロール位置。事後の変更は再適用されない |
+| `renderOverflowLabel` | `(column: ResourceColumn, ctx: MonthOverflowLabelContext) => ReactNode` | 終日行の「+N 件」ラベルの内容（`allDayMaxEvents` を超えた列に表示される）。ボタン要素・クリック配線は保持され、内側だけが差し替わる。`ctx.hiddenOccurrences` に非表示のオカレンスが入る |
+| `overflowButtonProps` | `(column: ResourceColumn, hiddenOccurrences: readonly EventOccurrence[]) => MonthOverflowButtonProps` | 終日行の「+N 件」ボタンに追加する props（`aria-haspopup` / `aria-expanded` 等）。省略時は追加の props を付与しない |
+| `initialScrollTime` | `string`（`'HH:mm'`） | グリッドが表示された時点（マウント時、またはリソースの読み込み・ビューの切り替えで後から表示された時点）で一度だけ `scrollToTime` 相当を実行する初期スクロール位置。表示中の変更は再適用されない |
 | `ref` | `Ref<ResourceViewHandle>` | `scrollToTime(time: string): void` を公開する命令的 API（`[data-koyomi="resource-body"]` を対象にスクロール） |
 
 未割り当て列の見出しラベル（既定 `messages.resource.unassigned`）、空状態（列が 1 つもない）のメッセージ（既定 `messages.resource.empty`）、折りたたみトグルボタン（`ResourceColumn.hasChildren` が `true` の列のみ）の aria-label（`messages.resource.resourceToggleAriaLabel`）、イベントブロックの aria-label（`messages.common.eventAriaLabel`。日時＋リソース名）は `CalendarProvider` の `messages` prop で差し替えます。イベントブロック・リサイズハンドル・現在時刻線・プレビューは週/日ビューと同じ部位名（`timegrid-event` 等）を使い、デフォルトテーマのスタイルを共有します。列見出し行と終日行（`parentId` 使用時は列グループ見出し行も）は `resource-grid` の `role="grid"` 内で `row` / `columnheader` / `gridcell` を構成し（グループセルは `aria-colspan` で覆う列数を示す）、連続時間軸の本文は grid の外に置きます。操作要素は `<button>` + 完全な `aria-label`（日時＋リソース名）です。
@@ -982,13 +1008,13 @@ function VirtualResourceView(props: VirtualResourceViewProps): ReactElement | nu
 
 `ResourceView` の列（リソース列）を横方向に仮想化した opt-in の別コンポーネントです（`ResourceView` 自体は変更しません）。可視範囲のリソース列だけを描画し、数百列規模の DOM 肥大を抑えます。DOM 構造・ARIA（`role="grid"` / `row` / `columnheader` / `gridcell`）は `ResourceView` と同じです。内部で `useVirtualizer`（`axis: 'horizontal'`）を使用します。`ref` 経由で `VirtualResourceViewHandle` を公開します。
 
-`ResourceView` の props（`renderEvent` / `renderAllDayItem` / `renderColumnHeader`）に加えて次を受け付けます。時間指定は `renderEvent`、終日アイテムは `renderAllDayItem` でそれぞれ独立にカスタマイズします（`ResourceView` と同じ）。
+`ResourceView` の props（`renderEvent` / `renderAllDayItem` / `renderColumnHeader` / `renderOverflowLabel` / `overflowButtonProps`）に加えて次を受け付けます。時間指定は `renderEvent`、終日アイテムは `renderAllDayItem` でそれぞれ独立にカスタマイズします（`ResourceView` と同じ）。
 
 | プロパティ | シグネチャ | 説明 |
 | --- | --- | --- |
 | `columnWidth` | `number` | 列 1 本分の幅（px、既定 160 = `--koyomi-resource-column-width` の既定値と同じ）。列幅は固定 |
 | `overscan` | `number` | 前後の追加描画列数（既定 3） |
-| `initialScrollTime` | `string`（`'HH:mm'`） | マウント時に一度だけ `scrollToTime` 相当を実行する初期スクロール位置。事後の変更は再適用されない |
+| `initialScrollTime` | `string`（`'HH:mm'`） | グリッドが表示された時点（マウント時、またはリソースの読み込み・ビューの切り替えで後から表示された時点）で一度だけ `scrollToTime` 相当を実行する初期スクロール位置。表示中の変更は再適用されない |
 | `onVisibleRangeChange` | `(info: ResourceVisibleRangeChangeInfo) => void` | 可視ウィンドウ（列の可視範囲）が変わったときに呼ばれる。内容が直前の通知と異なる場合のみ 1 回発火し、マウント直後にも現在の可視範囲を 1 回通知する。可視範囲のデータだけを増分取得する遅延読込に使う（[パフォーマンス: 増分データ取得](./performance.md#増分データ取得遅延読込)） |
 
 **`ResourceVisibleRangeChangeInfo`**（`onVisibleRangeChange` の引数）
@@ -1184,7 +1210,7 @@ interface ToolbarProps {
 
 `initialDate` / `initialView` は**作成時専用**です（`updateOptions` は型レベルで受け付けません。変更には `goTo` / `setView` を使います）。
 
-`updateOptions` の引数は `CalendarOptions` そのものではなく `CalendarOptionsPatch` 型です。`initialView` / `initialDate` を受け付けない点は同じですが、`onEventsChange` / `onRangeChange` の 2 フィールドだけは型が異なり、`null` を渡すと登録済みのコールバックを解除できます（フィールドを省略した場合は「変更しない」、`null` を渡した場合は「解除する」の意味になります）。
+`updateOptions` の引数は `CalendarOptions` そのものではなく `CalendarOptionsPatch` 型です。`initialView` / `initialDate` を受け付けない点は同じですが、`onEventsChange` / `onRangeChange` / `eventConstraint` / `allDayMaxEvents` / `timelineMaxLanes` は型が異なり、`null` を渡すと登録済みのコールバックの解除・配置制約の解除・上限の解除（無制限へ戻す）ができます（フィールドを省略した場合は「変更しない」、`null` を渡した場合は「解除する」の意味になります）。
 
 `resources` は `events` と完全に同型の扱いです（状態の初期値。`ResolvedCalendarOptions` には含まれません）。動的な変更には `getResources` / `setResources`（[予定の管理: リソース](./events.md#リソース)を参照）を使います。
 
@@ -1291,7 +1317,7 @@ interface ToolbarProps {
 | `getWallClock(date, timeZone): Required<WallClockParts>` | 絶対時刻を指定タイムゾーンの現地時刻の成分に分解する |
 | `fromWallClock(parts, timeZone, disambiguation?): Date` | 現地時刻の成分から絶対時刻を構築する（存在しない時刻は直後の実在時刻に繰り上げ）。`disambiguation`（`'earlier' \| 'later'`、既定 `'earlier'`）で DST の曖昧な時刻を早い方/遅い方のどちらのオフセットで解決するかを選べる（詳細は [タイムゾーン: 存在しない時刻・曖昧な時刻の解決規則](./timezones.md#存在しない時刻曖昧な時刻の解決規則dst) を参照） |
 | `startOfDayInZone(date, timeZone): Date` | 指定タイムゾーンにおけるその日の 0:00 の絶対時刻を返す |
-| `addDaysInZone(date, amount, timeZone): Date` | 現地時刻基準で日数を加算する（DST を跨いでも時刻を維持） |
+| `addDaysInZone(date, amount, timeZone): Date` | 現地時刻基準で日数を加算する（DST を跨いでも時刻を維持。加算結果が存在しない時刻なら繰り上げ、曖昧な時刻なら早い方のオフセットで解決） |
 | `addMinutesInZone(date, amount, timeZone): Date` | 現地時刻基準で分数を加算する |
 | `dateKeyInZone(date, timeZone): string` | 指定タイムゾーンにおける `'YYYY-MM-DD'` の日付キーを返す |
 | `dateFromKey(key, timeZone): Date` | 日付キーからその日の 0:00 の絶対時刻を返す |
@@ -1325,7 +1351,7 @@ console.log(dateKeyInZone(next, 'Asia/Tokyo')); // => '2026-07-03'
 | `startOfWeekInZone(date, timeZone, weekStartsOn): Date` | その週の開始日 0:00 の絶対時刻を返す |
 | `isoWeekNumberOfWeek(weekStart, timeZone): number` | 週開始曜日（`weekStartsOn`）に依存しない ISO 8601 週番号を返す（週内の木曜日を基準に算出） |
 | `startOfMonthInZone(date, timeZone): Date` | その月の 1 日 0:00 の絶対時刻を返す |
-| `addMonthsInZone(date, amount, timeZone): Date` | 指定タイムゾーンの現地時刻を維持したまま月数を加算する（加算後に存在しない日は月末にクランプ。複数月ビューのナビゲーションに使用） |
+| `addMonthsInZone(date, amount, timeZone): Date` | 指定タイムゾーンの現地時刻を維持したまま月数を加算する（加算後に存在しない日は月末にクランプ。存在しない時刻・曖昧な時刻の解決は `addDaysInZone` と同じ。複数月ビューのナビゲーションに使用） |
 | `startOfYearInZone(date, timeZone): Date` | その年の 1 月 1 日 0:00 の絶対時刻を返す |
 | `monthGridRange(anchor, timeZone, weekStartsOn): DateRange` | 月ビューのグリッド範囲（前後月の日付を含む、4〜6 週）を返す |
 | `eachDayInRange(range, timeZone): Date[]` | 範囲内の各日の開始時刻（0:00）を列挙する |
@@ -1524,9 +1550,10 @@ console.log(resolved?.start.getTime() === occurrences[1]!.start.getTime()); // =
 | 関数 / 型 | 説明 |
 | --- | --- |
 | `eventsToIcs(events, options?): string` | イベントの配列を `VCALENDAR`/`VEVENT` 文字列にする（CRLF 改行） |
-| `eventsFromIcs(ics): CalendarEvent[]` | `.ics` テキストをイベントの配列にする（`RECURRENCE-ID` はオーバーライドに、`RECURRENCE-ID;RANGE=THISANDFUTURE` は「これ以降」のシリーズ分割に変換。詳細は [iCalendar（ICS）入出力: シリーズ分割](./ics.md#シリーズ分割recurrence-idrangethisandfuture) を参照） |
-| `eventsFromIcsWithIssues(ics): { events: CalendarEvent[]; issues: readonly IcsImportIssue[] }` | `.ics` テキストを部分取り込みする（VEVENT 単位の不正はスキップして `issues` に記録し、残りは取り込む。ICS 全体の構造不正は `eventsFromIcs` と同じく `Error`） |
+| `eventsFromIcs(ics, options?): CalendarEvent[]` | `.ics` テキストをイベントの配列にする（`RECURRENCE-ID` はオーバーライドに、`RECURRENCE-ID;RANGE=THISANDFUTURE` は「これ以降」のシリーズ分割に変換。詳細は [iCalendar（ICS）入出力: シリーズ分割](./ics.md#シリーズ分割recurrence-idrangethisandfuture) を参照） |
+| `eventsFromIcsWithIssues(ics, options?): { events: CalendarEvent[]; issues: readonly IcsImportIssue[] }` | `.ics` テキストを部分取り込みする（VEVENT 単位の不正はスキップして `issues` に記録し、残りは取り込む。ICS 全体の構造不正は `eventsFromIcs` と同じく `Error`） |
 | `IcsImportIssue`（型） | `eventsFromIcsWithIssues` が VEVENT ごとに報告する取り込み不能の内容。`index`（出現順・0 始まり）/ `uid` / `summary` / `message` |
+| `EventsFromIcsOptions`（型） | `eventsFromIcs` / `eventsFromIcsWithIssues` のオプション。`timeZone`（`TZID` を持たない日時の解釈に用いるタイムゾーン）/ `resolveTimeZone`（IANA として無効な `TZID` を IANA タイムゾーン ID に読み替える関数。[iCalendar（ICS）入出力: IANA として無効な TZID の読み替え](./ics.md#iana-として無効な-tzid-の読み替え) を参照） |
 | `EventsToIcsOptions`（型） | `eventsToIcs` のオプション。`timeZone`（`timeZone` を持たないイベントの解釈に用いるタイムゾーン）/ `defaultEventMinutes` / `dtstamp` / `prodId` |
 
 ```ts
@@ -1754,7 +1781,7 @@ if (!sameVisibleWindowRange(lastNotified, range)) {
 | `formatMonthTitle(date, timeZone, locale): string` | 月ビューのタイトル（例: `'2026年7月'`） |
 | `formatDayTitle(date, timeZone, locale): string` | 日ビューのタイトル（例: `'2026年7月15日(水)'`） |
 | `formatRangeTitle(range, timeZone, locale, rangeSeparator): string` | 週/リストビューのタイトル（例: `'7月5日〜7月11日'`）。`rangeSeparator` は開始側・終了側を連結する区切り記号（ビルトインコンポーネントは `messages.common.rangeSeparator` を渡す） |
-| `formatViewTitle(view, currentDate, range, timeZone, locale, rangeSeparator): string` | 現在のビューに応じたタイトル。月/日/年は `formatMonthTitle` / `formatDayTitle` / `formatYearTitle` に、週/リスト/複数日表示のリソース・タイムラインは `formatRangeTitle` に委譲し、複数月は開始月・終了月を `rangeSeparator` で連結する（`Toolbar` のタイトルと同じ整形） |
+| `formatViewTitle(view, currentDate, range, timeZone, locale, rangeSeparator): string` | 現在のビューに応じたタイトル。月/日/年と 1 日表示のリスト・リソース・タイムラインは `formatMonthTitle` / `formatDayTitle` / `formatYearTitle` に、週と複数日表示のリスト・リソース・タイムラインは `formatRangeTitle` に委譲し、複数月は開始月・終了月を `rangeSeparator` で連結する（`Toolbar` のタイトルと同じ整形） |
 | `formatYearTitle(date, timeZone, locale): string` | 年ビューのタイトル（例: `'2026年'`） |
 | `formatWeekday(weekday, locale): string` | 曜日の短縮ラベル（例: `'日'`） |
 | `formatDayHeader(date, timeZone, locale): string` | 時間グリッドの日ヘッダー用ラベル（例: `'15 (水)'`） |
