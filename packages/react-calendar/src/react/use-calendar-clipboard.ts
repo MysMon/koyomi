@@ -28,25 +28,18 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { isDragCandidateValid, resolveConstraintRules } from '../core/constraints';
+import { resolveEventRange } from '../core/expansion';
 import {
   buildOccurrenceCopy,
   type MutationReadContext,
   placeEventInputAt,
 } from '../core/mutations';
-import {
-  addDaysInZone,
-  addMinutesInZone,
-  dateFromKey,
-  minutesOfDayInZone,
-  parseDateValue,
-} from '../core/timezone';
+import { addMinutesInZone, dateFromKey, minutesOfDayInZone } from '../core/timezone';
 import type {
   CalendarEvent,
   CalendarEventInput,
-  DateRange,
   EventChangeEntry,
   EventOccurrence,
-  TimeZoneId,
 } from '../core/types';
 import {
   checkBeforeSelectRange,
@@ -107,11 +100,14 @@ export interface UseCalendarClipboardOptions {
    */
   history?: { push(changes: readonly EventChangeEntry[]): void };
   /**
-   * 貼り付け先の適用前フックの判定に使うコールバック。
-   * `onBeforeSelectRange`（{@link CalendarInteractionCallbacks.onBeforeSelectRange}）
-   * のみを受け付け、未指定なら常に許可する。
+   * 貼り付けに使うコールバック。
+   * - `onBeforeSelectRange`（{@link CalendarInteractionCallbacks.onBeforeSelectRange}）—
+   *   貼り付け先の適用前フック。未指定なら常に許可する
+   * - `onError`（{@link CalendarInteractionCallbacks.onError}）— キーボードショートカット
+   *   （`Ctrl/Cmd+V`）での貼り付けで `onBeforeSelectRange` の `Promise` が失敗したときに
+   *   呼ばれる。未指定なら `console.error` に出力する
    */
-  callbacks?: Pick<CalendarInteractionCallbacks, 'onBeforeSelectRange'>;
+  callbacks?: Pick<CalendarInteractionCallbacks, 'onBeforeSelectRange' | 'onError'>;
   /** コピーが行われたときに呼ばれる。 */
   onCopy?: (occurrence: EventOccurrence) => void;
   /** 貼り付けでイベントが作成されたときに呼ばれる。 */
@@ -130,6 +126,9 @@ export interface UseCalendarClipboardResult {
   /**
    * オカレンスをコピーする。繰り返しイベントのオカレンスは単発化された内容になる
    * （{@link buildOccurrenceCopy} のコピー規則）。
+   *
+   * 元のイベントが既に削除されているオカレンスを渡した場合は何もしない
+   * （クリップボードの内容は変わらず、`onCopy` も呼ばれない）。
    */
   copy(occurrence: EventOccurrence): void;
   /**
@@ -143,7 +142,8 @@ export interface UseCalendarClipboardResult {
    * を返す（`onBeforeSelectRange` が `Promise` を返した場合は `Promise<null>`）。
    *
    * `onBeforeSelectRange` が同期的な `boolean` を返す場合（未指定を含む）は常に
-   * 同期的に完結する。`Promise` を返した場合のみ戻り値も `Promise` になる。
+   * 同期的に完結する。`Promise` を返した場合のみ戻り値も `Promise` になり、その
+   * `Promise` が失敗した場合は戻り値の `Promise` も同じ理由で失敗する。
    *
    * @param newStart - 貼り付け先の開始時刻。省略時はコピー元と同じ日時に複製する
    * @returns 作成されたイベント。クリップボードが空、または拒否された場合は `null`
@@ -152,39 +152,6 @@ export interface UseCalendarClipboardResult {
   paste(newStart?: Date): CalendarEvent | null | Promise<CalendarEvent | null>;
   /** クリップボードを空にする。 */
   clear(): void;
-}
-
-/**
- * 貼り付け先の入力から、宣言的制約の判定に使う絶対時刻の範囲を求める。
- *
- * `end` が省略されている場合は、実際にオカレンスとして展開されるときと同じ
- * 既定の長さ（終日は 1 日、時間指定は `defaultEventMinutes` 分）を補う
- * （`core/expansion` の `end` 省略時の解釈と揃える）。
- *
- * @param placed - 貼り付け先へ配置済みの入力（{@link placeEventInputAt} の戻り値、
- *   または `newStart` 省略時はコピー内容そのもの）
- * @param displayTimeZone - `timeZone` を持たない入力の解釈に使う表示タイムゾーン
- * @param defaultEventMinutes - `end` 省略時の既定の長さ（分）
- * @returns 絶対時刻の範囲
- */
-function resolvePlacedRange(
-  placed: CalendarEventInput,
-  displayTimeZone: TimeZoneId,
-  defaultEventMinutes: number,
-): DateRange {
-  const allDay = placed.allDay ?? false;
-  // オフセットなしの日時文字列は、入力自身の timeZone があればその現地時刻として
-  // 解釈する（core/expansion の解釈と揃える。表示タイムゾーンで解釈すると
-  // timeZone 付きイベントの制約判定だけがオカレンスの実時刻とずれる）
-  const timeZone = placed.timeZone ?? displayTimeZone;
-  const start = parseDateValue(placed.start, timeZone, allDay);
-  if (placed.end !== undefined) {
-    return { start, end: parseDateValue(placed.end, timeZone, allDay) };
-  }
-  const end = allDay
-    ? addDaysInZone(start, 1, timeZone)
-    : new Date(start.getTime() + defaultEventMinutes * 60_000);
-  return { start, end };
 }
 
 /**
@@ -249,8 +216,14 @@ export function useCalendarClipboard(
   const stable = useRef({
     copy(occurrence: EventOccurrence): void {
       const { calendar, onCopy } = optionsRef.current;
+      const events = calendar.api.getEvents();
+      // 元のイベントが既に削除されているオカレンス（古い参照）はコピーしない
+      // （useCalendarDuplicate の duplicate と同じ扱い）
+      if (!events.some((event) => event.id === occurrence.eventId)) {
+        return;
+      }
       const input = buildOccurrenceCopy(
-        calendar.api.getEvents(),
+        events,
         occurrence.eventId,
         { occurrenceStart: occurrence.originalStart },
         readContext(),
@@ -278,7 +251,9 @@ export function useCalendarClipboard(
           : placeEventInputAt(current.input, { newStart }, context);
       const allDay = placed.allDay ?? false;
       const { state, api } = calendar;
-      const range = resolvePlacedRange(placed, state.timeZone, context.defaultEventMinutes);
+      // 作成後のオカレンスと同じ範囲で判定する（終日はイベントの timeZone に関わらず
+      // 表示タイムゾーンの 0:00 起点になる）
+      const range = resolveEventRange(placed, context);
 
       /** 拒否を通知し `null` を返す（{@link PasteRejectedInfo} を組み立てる共通処理）。 */
       function rejectFor(reason: PasteRejectedInfo['reason']): null {
@@ -386,7 +361,7 @@ export function useCalendarClipboard(
       const dateKey = target.closest('[data-koyomi-date]')?.getAttribute('data-koyomi-date');
       if (dateKey === undefined || dateKey === null) {
         // 日付セルが特定できない位置（ツールバー等）ではコピー元と同じ日時に複製する
-        stable.paste();
+        pasteFromKeyboard(undefined);
         return;
       }
       const timeZone = optionsRef.current.calendar.state.timeZone;
@@ -395,7 +370,29 @@ export function useCalendarClipboard(
       const newStart = current.allDay
         ? day
         : addMinutesInZone(day, minutesOfDayInZone(current.start, timeZone), timeZone);
-      stable.paste(newStart);
+      pasteFromKeyboard(newStart);
+    }
+
+    /**
+     * キーボードからの貼り付け。戻り値を受け取る呼び出し元がいないため、
+     * `onBeforeSelectRange` の `Promise` の失敗はここで受けて報告する。
+     */
+    function pasteFromKeyboard(newStart: Date | undefined): void {
+      const result = stable.paste(newStart);
+      if (result instanceof Promise) {
+        void result.catch(reportError);
+      }
+    }
+
+    /** `callbacks.onError` があればそれに委譲し、なければ `console.error` に出力する。 */
+    function reportError(error: unknown): void {
+      const onError = optionsRef.current.callbacks?.onError;
+      if (onError !== undefined) {
+        onError(error);
+        return;
+      }
+      // biome-ignore lint/suspicious/noConsole: onError 未指定時の既定動作
+      console.error(error);
     }
 
     document.addEventListener('keydown', handleKeyDown);

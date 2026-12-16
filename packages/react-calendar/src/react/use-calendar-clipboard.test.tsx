@@ -13,7 +13,7 @@ import { act, fireEvent, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createCalendar } from '../core/calendar';
 import type { BusinessHoursRule, CalendarEvent, EventOccurrence } from '../core/types';
-import type { UseCalendarResult } from './types';
+import type { RangeSelection, UseCalendarResult } from './types';
 import { useCalendarClipboard } from './use-calendar-clipboard';
 
 const TOKYO = 'Asia/Tokyo';
@@ -191,6 +191,60 @@ describe('useCalendarClipboard', () => {
 
       expect(created).toBeNull();
       expect(calendar.api.getEvents()).toHaveLength(1);
+    });
+
+    describe('元のイベントが既に削除されているオカレンスの copy', () => {
+      it('例外を投げず、クリップボードは空のままで onCopy も呼ばれない', () => {
+        const calendar = makeCalendar([makeSingle()]);
+        const occurrence = firstOccurrence(calendar);
+        const onCopy = vi.fn();
+        const { result } = renderHook(() => useCalendarClipboard({ calendar, onCopy }));
+        act(() => {
+          calendar.api.deleteEvent('single-1');
+        });
+
+        act(() => {
+          result.current.copy(occurrence);
+        });
+
+        expect(result.current.hasClipboard).toBe(false);
+        expect(onCopy).not.toHaveBeenCalled();
+      });
+
+      it('それまでにコピーしていた内容は残る', () => {
+        const calendar = makeCalendar([
+          makeSingle(),
+          makeSingle({
+            id: 'single-2',
+            title: '面談',
+            start: new Date('2026-07-02T00:00:00Z'),
+            end: new Date('2026-07-02T01:00:00Z'),
+          }),
+        ]);
+        const occurrences = calendar.api.getOccurrences(calendar.api.getVisibleRange());
+        const kept = occurrences.find((candidate) => candidate.eventId === 'single-2');
+        const deleted = occurrences.find((candidate) => candidate.eventId === 'single-1');
+        if (kept === undefined || deleted === undefined) {
+          throw new Error('オカレンスが見つかりません');
+        }
+        const { result } = renderHook(() => useCalendarClipboard({ calendar }));
+        act(() => {
+          result.current.copy(kept);
+        });
+        act(() => {
+          calendar.api.deleteEvent('single-1');
+        });
+
+        act(() => {
+          result.current.copy(deleted);
+        });
+        let created: CalendarEvent | null | Promise<CalendarEvent | null> = null;
+        act(() => {
+          created = result.current.paste();
+        });
+
+        expect(created).toEqual(expect.objectContaining({ title: '面談' }));
+      });
     });
 
     it('clear でクリップボードが空になる', () => {
@@ -467,6 +521,148 @@ describe('useCalendarClipboard', () => {
       );
     });
 
+    describe('イベント個別の timeZone を持つ終日イベント（表示タイムゾーンは東京）', () => {
+      // 終日のオカレンスは、イベントの timeZone に関わらず表示タイムゾーンの 0:00 から始まる
+      // （7/10 の終日 = 東京 7/10 0:00〜7/11 0:00）
+      const ALL_DAY_IN_NEW_YORK: CalendarEvent = {
+        id: 'allday',
+        title: '出張',
+        start: '2026-07-10',
+        allDay: true,
+        timeZone: 'America/New_York',
+      };
+      /** 貼り付け先（東京 7/13 0:00）。 */
+      const PASTE_TARGET = new Date('2026-07-12T15:00:00Z');
+
+      /** `eventId` のオカレンスを取得する（見つからなければ失敗させる）。 */
+      function occurrenceOf(calendar: UseCalendarResult, eventId: string): EventOccurrence {
+        const occurrence = calendar.api
+          .getOccurrences(calendar.api.getVisibleRange())
+          .find((candidate) => candidate.eventId === eventId);
+        if (occurrence === undefined) {
+          throw new Error(`オカレンスが見つかりません: ${eventId}`);
+        }
+        return occurrence;
+      }
+
+      it('eventOverlap: false でも、貼り付け先の日と重ならない翌日の予定には阻まれない', () => {
+        // 東京 7/14 5:00〜6:00（貼り付け先の 7/13 とは重ならない）
+        const nextDay = makeSingle({
+          id: 'next-day',
+          start: new Date('2026-07-13T20:00:00Z'),
+          end: new Date('2026-07-13T21:00:00Z'),
+        });
+        const calendar = makeCalendar([ALL_DAY_IN_NEW_YORK, nextDay], { eventOverlap: false });
+        const onPasteRejected = vi.fn();
+        const { result } = renderHook(() => useCalendarClipboard({ calendar, onPasteRejected }));
+        act(() => {
+          result.current.copy(occurrenceOf(calendar, 'allday'));
+        });
+
+        act(() => {
+          result.current.paste(PASTE_TARGET);
+        });
+
+        expect(onPasteRejected).not.toHaveBeenCalled();
+        expect(calendar.api.getEvents()).toHaveLength(3);
+      });
+
+      it('eventOverlap: false のとき、貼り付け先の日にある予定と重なる貼り付けは拒否される', () => {
+        // 東京 7/13 5:00〜6:00（貼り付け先の 7/13 と重なる）
+        const sameDay = makeSingle({
+          id: 'same-day',
+          start: new Date('2026-07-12T20:00:00Z'),
+          end: new Date('2026-07-12T21:00:00Z'),
+        });
+        const calendar = makeCalendar([ALL_DAY_IN_NEW_YORK, sameDay], { eventOverlap: false });
+        const onPasteRejected = vi.fn();
+        const { result } = renderHook(() => useCalendarClipboard({ calendar, onPasteRejected }));
+        act(() => {
+          result.current.copy(occurrenceOf(calendar, 'allday'));
+        });
+
+        let created: CalendarEvent | null | Promise<CalendarEvent | null> = null;
+        act(() => {
+          created = result.current.paste(PASTE_TARGET);
+        });
+
+        expect(created).toBeNull();
+        expect(calendar.api.getEvents()).toHaveLength(2);
+        expect(onPasteRejected).toHaveBeenCalledWith(
+          expect.objectContaining({ reason: 'constraint' }),
+        );
+      });
+
+      it('onBeforeSelectRange には、作成されるオカレンスと同じ範囲が渡る', () => {
+        const calendar = makeCalendar([ALL_DAY_IN_NEW_YORK]);
+        const onBeforeSelectRange = vi.fn((_selection: RangeSelection) => true);
+        const { result } = renderHook(() =>
+          useCalendarClipboard({ calendar, callbacks: { onBeforeSelectRange } }),
+        );
+        act(() => {
+          result.current.copy(occurrenceOf(calendar, 'allday'));
+        });
+
+        act(() => {
+          result.current.paste(PASTE_TARGET);
+        });
+
+        const pasted = calendar.api.getEvents()[1];
+        if (pasted === undefined) {
+          throw new Error('貼り付けたイベントが見つかりません');
+        }
+        const pastedOccurrence = occurrenceOf(calendar, pasted.id);
+        expect(pastedOccurrence.start).toEqual(PASTE_TARGET);
+        expect(onBeforeSelectRange).toHaveBeenCalledTimes(1);
+        expect(onBeforeSelectRange.mock.calls[0]?.[0].range).toEqual({
+          start: pastedOccurrence.start,
+          end: pastedOccurrence.end,
+        });
+      });
+
+      it('拒否の通知の start は、終日オカレンスの開始（表示タイムゾーンの 0:00）になる', () => {
+        const calendar = makeCalendar([ALL_DAY_IN_NEW_YORK], { eventOverlap: false });
+        const onPasteRejected = vi.fn();
+        const { result } = renderHook(() => useCalendarClipboard({ calendar, onPasteRejected }));
+        act(() => {
+          result.current.copy(occurrenceOf(calendar, 'allday'));
+        });
+
+        act(() => {
+          // newStart 省略 → コピー元と同じ日（コピー元自身と重なる）へ貼り付けようとする
+          result.current.paste();
+        });
+
+        expect(onPasteRejected).toHaveBeenCalledWith(
+          expect.objectContaining({
+            reason: 'constraint',
+            start: new Date('2026-07-09T15:00:00Z'), // 東京 7/10 0:00
+          }),
+        );
+      });
+
+      it('絶対時刻（Date）の start を持つ終日イベントでも、日付はイベントの timeZone で読む', () => {
+        // ニューヨーク 7/10 0:00（= 04:00Z）。ニューヨークの日付で 7/10 の終日 = 東京 7/10 0:00 開始
+        const calendar = makeCalendar(
+          [{ ...ALL_DAY_IN_NEW_YORK, start: new Date('2026-07-10T04:00:00Z') }],
+          { eventOverlap: false },
+        );
+        const onPasteRejected = vi.fn();
+        const { result } = renderHook(() => useCalendarClipboard({ calendar, onPasteRejected }));
+        act(() => {
+          result.current.copy(occurrenceOf(calendar, 'allday'));
+        });
+
+        act(() => {
+          result.current.paste();
+        });
+
+        expect(onPasteRejected).toHaveBeenCalledWith(
+          expect.objectContaining({ start: new Date('2026-07-09T15:00:00Z') }),
+        );
+      });
+    });
+
     it('eventConstraint: "businessHours" のとき、営業時間外への貼り付けは作成されず reason: "constraint" で onPasteRejected が呼ばれる', () => {
       // 水曜日 9:00〜17:00 のみが営業時間（NOW の 7/1 は水曜日、貼り付け先の 7/2 は木曜日）
       const businessHours: BusinessHoursRule[] = [
@@ -589,6 +785,124 @@ describe('useCalendarClipboard', () => {
       expect(onPasteRejected).toHaveBeenCalledWith(
         expect.objectContaining({ reason: 'constraint' }),
       );
+    });
+
+    describe('onBeforeSelectRange の Promise が失敗した場合', () => {
+      const failure = new Error('サーバーエラー');
+
+      /** 未処理の Promise の失敗を集める（テスト終了時に解除する）。 */
+      function collectUnhandledRejections(): { reasons: unknown[]; dispose(): void } {
+        const reasons: unknown[] = [];
+        const listener = (reason: unknown): void => {
+          reasons.push(reason);
+        };
+        process.on('unhandledRejection', listener);
+        return {
+          reasons,
+          dispose: () => {
+            process.off('unhandledRejection', listener);
+          },
+        };
+      }
+
+      /** マクロタスクを 1 回進める（未処理の失敗の検出を待つ）。 */
+      function flushMacrotask(): Promise<void> {
+        return new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      }
+
+      it('Ctrl+V では callbacks.onError にエラーが渡り、イベントは作成されず、未処理の失敗にもならない', async () => {
+        const calendar = makeCalendar([makeSingle()]);
+        const onError = vi.fn();
+        const onPaste = vi.fn();
+        const unhandled = collectUnhandledRejections();
+        try {
+          const { result } = renderHook(() =>
+            useCalendarClipboard({
+              calendar,
+              keyboardShortcuts: true,
+              callbacks: { onBeforeSelectRange: () => Promise.reject(failure), onError },
+              onPaste,
+            }),
+          );
+          act(() => {
+            result.current.copy(firstOccurrence(calendar));
+          });
+          const cell = mountDateCellElement('2026-07-10');
+
+          fireEvent.keyDown(cell, { key: 'v', ctrlKey: true });
+          await act(async () => {
+            await flushMacrotask();
+          });
+
+          expect(onError).toHaveBeenCalledTimes(1);
+          expect(onError).toHaveBeenCalledWith(failure);
+          expect(calendar.api.getEvents()).toHaveLength(1);
+          expect(onPaste).not.toHaveBeenCalled();
+          expect(unhandled.reasons).toEqual([]);
+        } finally {
+          unhandled.dispose();
+        }
+      });
+
+      it('Ctrl+V で callbacks.onError が未指定なら console.error に出力する', async () => {
+        const calendar = makeCalendar([makeSingle()]);
+        const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const unhandled = collectUnhandledRejections();
+        try {
+          const { result } = renderHook(() =>
+            useCalendarClipboard({
+              calendar,
+              keyboardShortcuts: true,
+              callbacks: { onBeforeSelectRange: () => Promise.reject(failure) },
+            }),
+          );
+          act(() => {
+            result.current.copy(firstOccurrence(calendar));
+          });
+          // 日付セルが特定できない位置（ツールバー等）からの貼り付けも同じ扱い
+          const toolbar = document.createElement('div');
+          toolbar.setAttribute('data-koyomi', 'toolbar');
+          toolbar.tabIndex = 0;
+          document.body.appendChild(toolbar);
+
+          fireEvent.keyDown(toolbar, { key: 'v', ctrlKey: true });
+          await act(async () => {
+            await flushMacrotask();
+          });
+
+          expect(consoleError).toHaveBeenCalledWith(failure);
+          expect(calendar.api.getEvents()).toHaveLength(1);
+          expect(unhandled.reasons).toEqual([]);
+        } finally {
+          unhandled.dispose();
+          consoleError.mockRestore();
+        }
+      });
+
+      it('paste()（手動 API）では戻り値の Promise の失敗として呼び出し元へ伝わり、onError は呼ばれない', async () => {
+        const calendar = makeCalendar([makeSingle()]);
+        const onError = vi.fn();
+        const { result } = renderHook(() =>
+          useCalendarClipboard({
+            calendar,
+            callbacks: { onBeforeSelectRange: () => Promise.reject(failure), onError },
+          }),
+        );
+        act(() => {
+          result.current.copy(firstOccurrence(calendar));
+        });
+
+        let pending: CalendarEvent | null | Promise<CalendarEvent | null> = null;
+        act(() => {
+          pending = result.current.paste();
+        });
+
+        await expect(pending).rejects.toBe(failure);
+        expect(onError).not.toHaveBeenCalled();
+        expect(calendar.api.getEvents()).toHaveLength(1);
+      });
     });
   });
 });
