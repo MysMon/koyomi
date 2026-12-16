@@ -110,15 +110,53 @@ const events = eventsFromIcs(icsText);
 // }
 ```
 
+改行は CRLF / LF のどちらでも受け付けます。テキスト先頭の BOM（U+FEFF）と、`BEGIN` / `END` 行の
+末尾の空白は無視されます。プロパティ名・パラメータ名・パラメータ値（`VALUE=DATE` や
+`RANGE=THISANDFUTURE` など）の大文字小文字は区別しません。
+
 ### オプション
 
 | オプション | 既定値 | 説明 |
 | --- | --- | --- |
-| `timeZone` | 実行環境のローカル TZ | `TZID` を持たない日時の解釈に用いるタイムゾーン（カレンダーの表示タイムゾーンに相当）。UTC 形式の `DTSTART` を持つ VEVENT の `UNTIL` の変換と、フローティング・終日のシリーズ分割点の解釈に使う |
+| `timeZone` | 実行環境のローカル TZ | `TZID` を持たない日時の解釈に用いるタイムゾーン（カレンダーの表示タイムゾーンに相当）。UTC 形式の `DTSTART` を持つ VEVENT の `UNTIL` と日付形式の `EXDATE` / `RECURRENCE-ID` の変換、フローティング・終日のシリーズ分割点の解釈に使う |
+
+| `resolveTimeZone` | なし | IANA タイムゾーン ID として無効な `TZID` を IANA タイムゾーン ID に読み替える関数（`(tzid: string) => string \| undefined`）。詳細は [IANA として無効な TZID の読み替え](#iana-として無効な-tzid-の読み替え) を参照 |
 
 表示タイムゾーンを設定しているカレンダー（`CalendarOptions.timeZone`）へ取り込む場合は、
 同じ値を `timeZone` に渡します。`eventsToIcs` の `timeZone` と同じ値で往復すると、
 オカレンス展開の結果が対称に維持されます。
+
+### IANA として無効な TZID の読み替え
+
+`TZID` は IANA タイムゾーン ID（`Asia/Tokyo` など）として解釈されます。Outlook が出力する
+Windows のタイムゾーン名（`Tokyo Standard Time` など）のように IANA として無効な `TZID` は、
+`resolveTimeZone` に読み替えの関数を渡すと取り込めます。
+
+```ts
+import { eventsFromIcs } from '@koyomi-cal/react';
+
+// アプリが扱うタイムゾーン名だけを対応づける
+const windowsZones: Record<string, string> = {
+  'Tokyo Standard Time': 'Asia/Tokyo',
+  'Eastern Standard Time': 'America/New_York',
+};
+
+const events = eventsFromIcs(icsText, {
+  resolveTimeZone: (tzid) => windowsZones[tzid],
+});
+// DTSTART;TZID="Tokyo Standard Time":20260706T100000
+// => { start: '2026-07-06T10:00:00', timeZone: 'Asia/Tokyo', ... }
+```
+
+- 関数は `DTSTART` / `DTEND` / `EXDATE` / `RDATE` / `RECURRENCE-ID` の `TZID` に適用されます。
+  引数は引用符を除いた `TZID` の値です
+- IANA として有効な `TZID` では呼ばれません
+- `undefined` を返した `TZID`、IANA として無効な ID を返した `TZID` は読み替えられず、
+  `resolveTimeZone` を渡さない場合と同じく取り込み不能（`Error`。`eventsFromIcsWithIssues` では
+  その VEVENT が `issues` に記録される）になります
+
+Windows のタイムゾーン名と IANA タイムゾーン ID の対応表は Koyomi に含まれません。網羅的な対応が
+必要な場合は、Unicode CLDR の `windowsZones` などのデータをアプリ側で用意して渡します。
 
 ### 変換規則
 
@@ -129,14 +167,95 @@ const events = eventsFromIcs(icsText);
 | `UID` | `id`。`UID` がない VEVENT には出現順の `ics-event-1` のような ID を自動生成する |
 | `SUMMARY` / `LOCATION` / `DESCRIPTION` | `title`（ない場合は空文字）/ `location` / `description` |
 | `VALUE=DATE` の `DTSTART`/`DTEND` | `allDay: true` と `'YYYY-MM-DD'` 文字列 |
+| `DTEND` | `end`。長さを持たない `DTEND` の扱いは [終了の決め方](#終了の決め方dtend--duration) を参照 |
+| `DURATION` | `DTEND` がない場合に、`DTSTART` に加算した値が `end` になる。詳細は [終了の決め方](#終了の決め方dtend--duration) を参照 |
 | `TZID` 付きの日時 | `timeZone`（`DTSTART` の TZID）とオフセットなし文字列。`DTSTART` と異なる TZID の値（`DTEND` 等）は絶対時刻の `Date` になる |
 | UTC（末尾 `Z`）の日時 | `'2026-07-01T01:00:00Z'` 形式のオフセット付き文字列 |
 | フローティング時刻 | オフセットなし文字列（表示タイムゾーンで解釈される） |
-| `RRULE` | `rrule`。UTC 表記の `UNTIL` はイベント TZ（`timeZone` のない UTC 形式のイベントは表示タイムゾーン）の現地時刻へ変換される。フローティングのイベントの `UNTIL` は現地時刻のまま取り込まれる |
-| `EXDATE` / `RDATE` | `exdates` / `rdates`（複数プロパティ・カンマ区切りの両方を合成） |
-| `RECURRENCE-ID` 付きの VEVENT | オーバーライド。`recurringEventId` に `UID`、`originalStart` に `RECURRENCE-ID` の値が入り、`id` は「`UID@RECURRENCE-ID の値`」（例: `weekly@20260713T100000`）で生成される |
+| `RRULE` | `rrule`。UTC 表記の `UNTIL` はイベント TZ（`timeZone` のない UTC 形式のイベントは表示タイムゾーン）の現地時刻へ変換される。フローティングのイベントの `UNTIL` は現地時刻のまま取り込まれる。時間指定の VEVENT の日付形式の `UNTIL` の扱いは [時間指定シリーズに対する日付形式の値](#時間指定シリーズに対する日付形式の値) を参照 |
+| `EXDATE` / `RDATE` | `exdates` / `rdates`（複数プロパティ・カンマ区切りの両方を合成）。時間指定の VEVENT の `EXDATE;VALUE=DATE` の扱いは [時間指定シリーズに対する日付形式の値](#時間指定シリーズに対する日付形式の値) を参照 |
+| `RECURRENCE-ID` 付きの VEVENT | オーバーライド。`recurringEventId` に `UID`、`originalStart` に `RECURRENCE-ID` の値が入り、`id` は「`UID@RECURRENCE-ID の値`」（例: `weekly@20260713T100000`）で生成される。時間指定のマスターに対する `RECURRENCE-ID;VALUE=DATE` の扱いは [時間指定シリーズに対する日付形式の値](#時間指定シリーズに対する日付形式の値) を参照 |
 | `RECURRENCE-ID;RANGE=THISANDFUTURE` 付きの VEVENT | 「これ以降」のシリーズ分割。同じ `UID` のマスターの繰り返しを分割点の直前で打ち切り、分割点以降を新しい独立イベントとして取り込む。詳細は [シリーズ分割](#シリーズ分割recurrence-idrangethisandfuture) を参照 |
 | `STATUS:CANCELLED` + `RECURRENCE-ID` | 「そのオカレンスの削除」として、同じ `UID` のマスターの `exdates` に変換される（マスターが同じ ICS 内にない場合は無視）。`RANGE=THISANDFUTURE` が付いている場合は「これ以降の削除」としてシリーズを打ち切る。`RECURRENCE-ID` のない `STATUS:CANCELLED` の VEVENT は取り込まれない |
+
+### 終了の決め方（DTEND / DURATION）
+
+`end` は `DTEND`、なければ `DURATION` から決まります。どちらからも決まらない場合は `end` の
+ないイベントになり、表示時は時間指定なら `defaultEventMinutes`、終日なら 1 日の長さになります。
+
+| VEVENT の内容 | `end` |
+| --- | --- |
+| `DTSTART` より後の `DTEND` | `DTEND` の値（`DURATION` があっても `DTEND` を使う） |
+| `DTSTART` と同じ、または `DTSTART` より前の時点の `DTEND`（時間指定） | 設定しない（既定の長さになる） |
+| `DTSTART` と同じ、または `DTSTART` より前の日付の `DTEND`（終日） | 設定しない（1 日の終日イベントになる） |
+| `DTEND` がなく `DURATION` がある | `DTSTART` に `DURATION` を加算した値 |
+
+`DURATION` は RFC 5545 の形式（`P1W`、`P2D`、`P1DT2H`、`PT1H30M`、`PT90S` など。先頭の `+` は
+省略可）を解釈します。日・週は暦日として、時・分・秒は実時間として、この順に加算します。
+
+| `DTSTART` の形式 | `DURATION` の加算 |
+| --- | --- |
+| `TZID` 付き | 日・週はイベント TZ の暦日として加算する（DST の切り替えを跨いでも同じ現地時刻になる）。`end` はイベント TZ の現地時刻のオフセットなし文字列になる |
+| UTC（末尾 `Z`） | 1 日を 24 時間として加算し、`end` は UTC のオフセット付き文字列になる |
+| フローティング | 現地時刻の数字のまま加算し、`end` はオフセットなし文字列になる |
+| `VALUE=DATE`（終日） | 日・週だけの `DURATION`（`P3D`、`P1W` など）が排他的な終了日になる（`DTSTART;VALUE=DATE:20260801` と `DURATION:P3D` なら `end: '2026-08-04'`） |
+
+```ts
+const [event] = eventsFromIcs(
+  [
+    'BEGIN:VEVENT',
+    'UID:overnight',
+    'DTSTART;TZID=America/New_York:20260307T090000',
+    'DURATION:P1D',
+    'SUMMARY:泊まり込み',
+    'END:VEVENT',
+  ].join('\r\n'),
+);
+// event.start === '2026-03-07T09:00:00'
+// event.end === '2026-03-08T09:00:00'
+// （3/8 は DST の開始日のため、実時間の長さは 23 時間）
+```
+
+- `TZID` 付きの `DTSTART` で、終了が DST の巻き戻りによって 2 回現れる現地時刻の 2 回目に
+  当たる場合、`end` は絶対時刻の `Date` になります（オフセットなし文字列は 1 回目を指すため）
+- 長さが 0 以下の `DURATION`（`PT0S`、`-PT30M` など）、解釈できない `DURATION`、終日の
+  VEVENT で時・分・秒を含む `DURATION`（`PT12H` など）は、`DURATION` がないものとして扱います
+
+`eventsToIcs` は `DURATION` を出力せず、終了を常に `DTEND` で書き出します。
+
+### 時間指定シリーズに対する日付形式の値
+
+時間指定（`DTSTART` が日時）の VEVENT に、日付だけの値（`UNTIL=20260705` や `VALUE=DATE`）が
+指定されている場合は、次のように解釈します。「イベントのタイムゾーン」は `TZID` 付きの
+`DTSTART` ならそのタイムゾーン、UTC 形式・フローティングの `DTSTART` なら表示タイムゾーン
+（`timeZone` オプション）です。
+
+| 日付形式の値 | 解釈 |
+| --- | --- |
+| `RRULE` の `UNTIL=20260705` | イベントのタイムゾーンで、その日の終わりまで（その日のオカレンスを含む）。開始時刻や UTC オフセットによって打ち切り位置は変わらない |
+| `EXDATE;VALUE=DATE:20260702` | イベントのタイムゾーンで、その日付に開始するオカレンスを除外する |
+| `RECURRENCE-ID;VALUE=DATE:20260702` | 同じ `UID` のマスターの、その日付に開始するオカレンスを指す。通常のオーバーライド・`STATUS:CANCELLED`・`RANGE=THISANDFUTURE` のいずれにも適用される |
+
+```ts
+const [event] = eventsFromIcs(
+  [
+    'BEGIN:VEVENT',
+    'UID:nightly',
+    'DTSTART;TZID=America/New_York:20260701T210000',
+    'RRULE:FREQ=DAILY;UNTIL=20260705',
+    'EXDATE;VALUE=DATE:20260702',
+    'SUMMARY:夜間バッチ',
+    'END:VEVENT',
+  ].join('\r\n'),
+);
+// event.rrule === 'FREQ=DAILY;UNTIL=20260705T235959Z'（ニューヨークの 7/5 の終わりまで）
+// event.exdates => ['2026-07-02T21:00:00']（ニューヨークの 7/2 21:00 のオカレンス）
+```
+
+`RECURRENCE-ID;VALUE=DATE` を持つ VEVENT の `id` は、日時に読み替える前の値を使った
+「`UID@RECURRENCE-ID の値`」（例: `nightly@20260702`）です。同じ `UID` のマスターが同じ ICS 内に
+ない場合は読み替えず、日付のまま `originalStart` に入ります。終日（`VALUE=DATE` の `DTSTART`）の
+VEVENT では、日付形式の値はそのまま日付として扱います。
 
 ### シリーズ分割（RECURRENCE-ID;RANGE=THISANDFUTURE）
 
@@ -154,8 +273,10 @@ const events = eventsFromIcs(icsText);
   - `rrule` はマスターの値を引き継ぎ、`COUNT` は消化済み回数（分割点より前の
     オカレンス数）を差し引いた残数になる。オーバーライド VEVENT 自体に `RRULE` が
     ある場合はその値を使う
-  - `SUMMARY` / `DTEND` / `LOCATION` / `DESCRIPTION` / `EXDATE` / `RDATE` は
-    オーバーライド VEVENT にあればその値を、なければマスターの値を引き継ぐ
+  - `SUMMARY` / 終了（`DTEND` または `DURATION`）/ `LOCATION` / `DESCRIPTION` / `EXDATE` /
+    `RDATE` は、オーバーライド VEVENT にあればその値を、なければマスターの値を引き継ぐ。
+    終了は [終了の決め方](#終了の決め方dtend--duration) で `end` が決まる場合だけ
+    「ある」ものとして扱う（`DTSTART` 以前の時点の `DTEND` は、ないものとして扱う）
 - **付け替え** — 分割点以降（分割点ちょうどを含む）の通常オーバーライド・`EXDATE`・
   `RDATE` は新シリーズへ付け替えられる。分割点より前のものは旧シリーズに残る
 - **複数の分割** — 同じ `UID` に複数の `RANGE=THISANDFUTURE` がある場合は分割点の
@@ -174,7 +295,9 @@ const events = eventsFromIcs(icsText);
 分割点の日時は `RECURRENCE-ID` の形式に従って解釈されます。`TZID` 付きはそのタイムゾーンの
 現地時刻、UTC（末尾 `Z`）は絶対時刻、フローティングと日付形式（終日）は `UNTIL` の取り込みと
 同じく表示タイムゾーン（`timeZone` オプション、省略時は実行環境のローカルタイムゾーン）で
-解釈されます。
+解釈されます。時間指定のマスターに対する日付形式の `RECURRENCE-ID` は、マスターのその日付に
+開始するオカレンスが分割点になります
+（[時間指定シリーズに対する日付形式の値](#時間指定シリーズに対する日付形式の値) を参照）。
 
 分割結果の 2 系列は独立したイベントのため、`eventsToIcs` ではそれぞれ別の `UID` の
 VEVENT として書き出されます（`RANGE=THISANDFUTURE` は出力されません）。書き出した ICS を
@@ -212,8 +335,8 @@ for (const issue of issues) {
 に閉じない ICS 全体の構造の不正は、`eventsFromIcs` と同様に `eventsFromIcsWithIssues`
 でも `Error` を投げます（`issues` には積まれません）。次の「非対応構文の扱い」の
 「エラーにする」表のうち、`DTSTART` のない VEVENT・無効な `TZID`・解釈できない日時値・
-不正な `RRULE` の 4 つが VEVENT 単位の issue に変換される対象で、残り 2 つ（構造の不正）
-は両 API とも常に `Error` になります。
+不正な `RRULE` の 4 つが VEVENT 単位の issue に
+変換される対象で、残り 2 つ（構造の不正）は両 API とも常に `Error` になります。
 
 ## 非対応構文の扱い
 
@@ -224,10 +347,9 @@ RFC 5545 のうち Koyomi のイベントモデルに対応する表現がない
 
 | 構文 | 扱い |
 | --- | --- |
-| `VTIMEZONE` 定義 | 無視。`TZID` は独自定義ではなく IANA タイムゾーン ID として解釈する（Google カレンダー・Outlook の IANA ID 出力と互換） |
+| `VTIMEZONE` 定義 | 無視。`TZID` は独自定義ではなく IANA タイムゾーン ID として解釈する（Google カレンダー・Outlook の IANA ID 出力と互換）。IANA として無効な `TZID` は [`resolveTimeZone`](#iana-として無効な-tzid-の読み替え) で読み替えられる |
 | `EXRULE` | 無視（RFC 5545 で廃止されたプロパティ） |
 | `VALUE=PERIOD` の `RDATE` | 無視（期間付き RDATE は表現できないため） |
-| `DURATION` | 無視（`DTEND` がなければ `end` なしになり、表示時は `defaultEventMinutes` が適用される） |
 | `VALARM`、`VTODO` / `VJOURNAL` / `VFREEBUSY` などの VEVENT 以外のコンポーネント | 無視 |
 | `DTSTAMP` / `SEQUENCE` / `ORGANIZER` / `ATTENDEE` / `X-` プロパティなどの未対応プロパティ | 無視 |
 | `RECURRENCE-ID` のない同一 `UID` の VEVENT の 2 件目以降 | 無視（最初の 1 件を取り込み、`id` が重複した配列を返さない。`eventsFromIcsWithIssues` では読み飛ばした VEVENT が `issues` に記録される） |
@@ -237,7 +359,7 @@ RFC 5545 のうち Koyomi のイベントモデルに対応する表現がない
 | 条件 | 理由 |
 | --- | --- |
 | `DTSTART` のない VEVENT | 開始日時がないと `CalendarEvent` を構成できない |
-| IANA として無効な `TZID`（Outlook の独自タイムゾーン名等） | 黙って別のタイムゾーンで解釈すると日時が静かにずれるため |
+| IANA として無効で、[`resolveTimeZone`](#iana-として無効な-tzid-の読み替え) でも読み替えられない `TZID`（Outlook が出力する Windows のタイムゾーン名等） | 黙って別のタイムゾーンで解釈すると日時が静かにずれるため |
 | 解釈できない日時値・不正な `RRULE` | 同上 |
 | `':'` のない行、`BEGIN`/`END` の対応が取れないコンポーネント構造 | iCalendar として不正なため |
 
