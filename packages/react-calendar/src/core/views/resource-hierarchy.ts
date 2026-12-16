@@ -49,13 +49,45 @@ function resolvedParentIdOf(
 }
 
 /**
+ * `startId` から親をたどって行き着く循環のうち、配列内で最も先に出現するノードの ID を返す。
+ * 親をたどっても循環に行き着かない場合（呼び出し元の前提では起こらない）は `startId` を返す。
+ */
+function firstCycleMemberAbove(
+  startId: string,
+  byId: ReadonlyMap<string, CalendarResource>,
+  orderOf: ReadonlyMap<string, number>,
+): string {
+  // たどった順の ID と、その位置（同じ ID に戻った位置から末尾までが循環）
+  const path: string[] = [];
+  const positionOf = new Map<string, number>();
+  let currentId: string | undefined = startId;
+  while (currentId !== undefined && !positionOf.has(currentId)) {
+    positionOf.set(currentId, path.length);
+    path.push(currentId);
+    const resource = byId.get(currentId);
+    currentId = resource === undefined ? undefined : resolvedParentIdOf(resource, byId);
+  }
+  if (currentId === undefined) {
+    return startId;
+  }
+  let first = currentId;
+  for (const memberId of path.slice(positionOf.get(currentId) ?? 0)) {
+    if ((orderOf.get(memberId) ?? 0) < (orderOf.get(first) ?? 0)) {
+      first = memberId;
+    }
+  }
+  return first;
+}
+
+/**
  * ID 重複を先勝ちで除いたうえで {@link CalendarResource.parentId} からツリー順
  * （深さ優先の行き掛け順）に並べる。
  *
- * 循環参照（自己参照を除く。2 ノード以上の相互参照）は、`resources` 配列内で
- * 先に出現するノードから強制的にルート化することで、対象リソースを一件も
- * 欠落させずに全て出力する。強制ルート化によって「子として配置されなかった」
- * ノードの `hasChildren` は `false` になる（循環を切られた側）。
+ * 循環参照（自己参照を除く。2 ノード以上の相互参照）は、循環に含まれるノードのうち
+ * `resources` 配列内で先に出現するものを強制的にルート化することで、対象リソースを
+ * 一件も欠落させずに全て出力する。強制ルート化によって「子として配置されなかった」
+ * ノードの `hasChildren` は `false` になる（循環を切られた側）。循環の配下にあるだけの
+ * ノード（循環には含まれない子孫）は、親の子のまま配置される。
  *
  * @param resources - リソース一覧（表示順）
  * @returns ツリー順に並んだエントリ一覧
@@ -136,10 +168,13 @@ export function buildResourceTree(
       traverseFrom(candidate.id);
     }
   }
-  // フェーズ 2: 残り（自然なルートに到達できない循環）を配列順に強制ルート化する
+  // フェーズ 2: 残り（自然なルートに到達できない循環と、その配下のノード）を配列順に処理する。
+  // 残ったノードから親をたどると必ず循環に行き着くので、その循環のうち配列内で先に出現する
+  // ノードを強制ルート化する（循環の配下にあるだけのノードは、親の子のまま配置される）
+  const orderOf = new Map<string, number>(unique.map((candidate, index) => [candidate.id, index]));
   for (const candidate of unique) {
     if (!visited.has(candidate.id)) {
-      traverseFrom(candidate.id);
+      traverseFrom(firstCycleMemberAbove(candidate.id, byId, orderOf));
     }
   }
 
