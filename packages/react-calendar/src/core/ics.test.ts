@@ -534,6 +534,25 @@ describe('eventsFromIcs', () => {
       expect(eventsFromIcs(icsText('BEGIN:VCALENDAR', 'VERSION:2.0', 'END:VCALENDAR'))).toEqual([]);
     });
 
+    it.each([
+      ['空', 'UID:'],
+      ['空白のみ', 'UID:  '],
+    ])('UID の値が%sの VEVENT には出現順の ID を自動生成する', (_label, uidLine) => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART:20260701T010000Z',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          uidLine,
+          'DTSTART:20260702T010000Z',
+          'END:VEVENT',
+        ),
+      );
+      expect(events.map((event) => event.id)).toEqual(['e1', 'ics-event-2']);
+    });
+
     it('UID がない VEVENT には出現順の ID を自動生成する', () => {
       const events = eventsFromIcs(
         icsText('BEGIN:VEVENT', 'DTSTART:20260701T010000Z', 'SUMMARY:A', 'END:VEVENT'),
@@ -617,6 +636,104 @@ describe('eventsFromIcs', () => {
         ),
       );
       expect(events).toEqual([{ id: 'e1', title: 'A', start: '2026-07-01T01:00:00Z' }]);
+    });
+
+    it.each([
+      ['半角スペース', ' '],
+      ['タブ', '\t'],
+    ])('UID・日時・繰り返しの値の末尾の空白（%s）は無視して取り込む', (_label, suffix) => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          `UID:e1${suffix}`,
+          `DTSTART;TZID=Asia/Tokyo:20260701T100000${suffix}`,
+          `DTEND;TZID=Asia/Tokyo:20260701T110000${suffix}`,
+          `RRULE:FREQ=DAILY;COUNT=5${suffix}`,
+          `EXDATE;TZID=Asia/Tokyo:20260702T100000,20260703T100000${suffix}`,
+          `RDATE;TZID=Asia/Tokyo:20260710T100000${suffix}`,
+          'SUMMARY:A',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:e1',
+          `RECURRENCE-ID;TZID=Asia/Tokyo:20260704T100000${suffix}`,
+          'DTSTART;TZID=Asia/Tokyo:20260704T150000',
+          'SUMMARY:B',
+          'END:VEVENT',
+        ),
+      );
+      expect(events).toEqual([
+        {
+          id: 'e1',
+          title: 'A',
+          start: '2026-07-01T10:00:00',
+          end: '2026-07-01T11:00:00',
+          timeZone: TOKYO,
+          rrule: 'FREQ=DAILY;COUNT=5',
+          exdates: ['2026-07-02T10:00:00', '2026-07-03T10:00:00'],
+          rdates: ['2026-07-10T10:00:00'],
+        },
+        {
+          id: 'e1@20260704T100000',
+          title: 'B',
+          start: '2026-07-04T15:00:00',
+          timeZone: TOKYO,
+          recurringEventId: 'e1',
+          originalStart: '2026-07-04T10:00:00',
+        },
+      ]);
+    });
+
+    it('カンマ区切りの EXDATE / RDATE の各値の前後の空白は無視する', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=Asia/Tokyo:20260701T100000',
+          'RRULE:FREQ=DAILY;COUNT=5',
+          'EXDATE;TZID=Asia/Tokyo:20260702T100000, 20260703T100000',
+          'RDATE;TZID=Asia/Tokyo:20260710T100000 , 20260711T100000',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+      );
+      expect(events[0]?.exdates).toEqual(['2026-07-02T10:00:00', '2026-07-03T10:00:00']);
+      expect(events[0]?.rdates).toEqual(['2026-07-10T10:00:00', '2026-07-11T10:00:00']);
+    });
+
+    it('STATUS の値の末尾の空白は無視し、CANCELLED のオーバーライドをマスターの exdates にする', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=Asia/Tokyo:20260701T100000',
+          'RRULE:FREQ=DAILY;COUNT=3',
+          'SUMMARY:A',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'RECURRENCE-ID;TZID=Asia/Tokyo:20260702T100000',
+          'DTSTART;TZID=Asia/Tokyo:20260702T100000',
+          'STATUS:CANCELLED ',
+          'END:VEVENT',
+        ),
+      );
+      expect(events).toHaveLength(1);
+      expect(events[0]?.exdates).toEqual(['2026-07-02T10:00:00']);
+    });
+
+    it('SUMMARY / LOCATION / DESCRIPTION の値の前後の空白は保持する', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART:20260701T010000Z',
+          'SUMMARY: A ',
+          'LOCATION: 会議室 ',
+          'DESCRIPTION: メモ ',
+          'END:VEVENT',
+        ),
+      );
+      expect(events[0]).toMatchObject({ title: ' A ', location: ' 会議室 ', description: ' メモ ' });
     });
   });
 

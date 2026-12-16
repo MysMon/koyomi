@@ -114,6 +114,10 @@ const events = eventsFromIcs(icsText);
 末尾の空白は無視されます。プロパティ名・パラメータ名・パラメータ値（`VALUE=DATE` や
 `RANGE=THISANDFUTURE` など）の大文字小文字は区別しません。
 
+`UID`・日時（`DTSTART` / `DTEND` / `EXDATE` / `RDATE` / `RECURRENCE-ID`）・`DURATION` / `RRULE` /
+`STATUS` の値は、前後の空白を無視して解釈します（カンマ区切りの `EXDATE` / `RDATE` は各値の前後）。
+`SUMMARY` / `LOCATION` / `DESCRIPTION` の値の空白はそのまま保持されます。
+
 ### オプション
 
 | オプション | 既定値 | 説明 |
@@ -164,7 +168,7 @@ Windows のタイムゾーン名と IANA タイムゾーン ID の対応表は K
 
 | iCalendar 側 | Koyomi 側 |
 | --- | --- |
-| `UID` | `id`。`UID` がない VEVENT には出現順の `ics-event-1` のような ID を自動生成する |
+| `UID` | `id`。`UID` がない（値が空のものを含む）VEVENT には出現順の `ics-event-1` のような ID を自動生成する |
 | `SUMMARY` / `LOCATION` / `DESCRIPTION` | `title`（ない場合は空文字）/ `location` / `description` |
 | `VALUE=DATE` の `DTSTART`/`DTEND` | `allDay: true` と `'YYYY-MM-DD'` 文字列 |
 | `DTEND` | `end`。長さを持たない `DTEND` の扱いは [終了の決め方](#終了の決め方dtend--duration) を参照 |

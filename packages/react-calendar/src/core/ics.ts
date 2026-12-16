@@ -703,13 +703,17 @@ function resolveTzid(
   return resolved;
 }
 
-/** DATE / DATE-TIME 値を解析する。値の検証（暦上の実在・時刻の範囲）も行う。 */
+/**
+ * DATE / DATE-TIME 値を解析する。値の検証（暦上の実在・時刻の範囲）も行う。
+ * 値の前後の空白は無視する。
+ */
 function parseIcsDateValue(
-  raw: string,
+  rawValue: string,
   params: ReadonlyMap<string, string>,
   propertyName: string,
   resolveTimeZone: TimeZoneResolver | undefined,
 ): IcsDateValue {
+  const raw = rawValue.trim();
   const dateMatch = DATE_DIGITS_PATTERN.exec(raw);
   if (dateMatch !== null) {
     const [, year, month, day] = dateMatch;
@@ -962,9 +966,12 @@ function collectVEventProperties(
   };
   for (const prop of props) {
     switch (prop.name) {
-      case 'UID':
-        collected.uid = unescapeTextValue(prop.value);
+      case 'UID': {
+        // 値が空の UID は UID がないものとして扱う（ID の自動生成に回す）
+        const uid = unescapeTextValue(prop.value).trim();
+        collected.uid = uid === '' ? undefined : uid;
         break;
+      }
       case 'SUMMARY':
         collected.summary = unescapeTextValue(prop.value);
         break;
@@ -975,7 +982,7 @@ function collectVEventProperties(
         collected.description = unescapeTextValue(prop.value);
         break;
       case 'STATUS':
-        collected.status = prop.value.toUpperCase();
+        collected.status = prop.value.trim().toUpperCase();
         break;
       case 'DTSTART':
         collected.dtstart = parseIcsDateValue(prop.value, prop.params, 'DTSTART', resolveTimeZone);
@@ -987,7 +994,7 @@ function collectVEventProperties(
         collected.duration = parseIcsDuration(prop.value);
         break;
       case 'RRULE':
-        collected.rruleRaw = prop.value;
+        collected.rruleRaw = prop.value.trim();
         break;
       case 'EXDATE':
         for (const value of prop.value.split(',')) {
@@ -1006,7 +1013,7 @@ function collectVEventProperties(
       case 'RECURRENCE-ID':
         collected.recurrenceId = {
           value: parseIcsDateValue(prop.value, prop.params, 'RECURRENCE-ID', resolveTimeZone),
-          raw: prop.value,
+          raw: prop.value.trim(),
           thisAndFuture: prop.params.get('RANGE')?.toUpperCase() === 'THISANDFUTURE',
         };
         break;
