@@ -33,6 +33,20 @@ const RRULE_PREFIX = 'RRULE:';
  */
 const FAKE_UTC_MARGIN_MS = 25 * 60 * 60 * 1000;
 
+/** 1 日のミリ秒数。 */
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * {@link previousOccurrenceStart} が `before` の手前を探す範囲の幅（ミリ秒）。狭い順に試す。
+ * 毎日・毎週のルールは最初の範囲で、毎月・毎年のルールは 2〜3 番目の範囲で見つかる。
+ */
+const PREVIOUS_SEARCH_SPANS_MS: readonly number[] = [
+  2 * DAY_MS,
+  40 * DAY_MS,
+  400 * DAY_MS,
+  3700 * DAY_MS,
+];
+
 /** `'RRULE:'` プレフィックスがあれば剥がす。 */
 function stripRRulePrefix(text: string): string {
   return text.startsWith(RRULE_PREFIX) ? text.slice(RRULE_PREFIX.length) : text;
@@ -690,34 +704,35 @@ export function previousOccurrenceStart(params: {
   before: Date;
 }): Date | null {
   const { rrule, dtstart, timeZone, before } = params;
-  const series = buildFakeUTCRule(rrule, dtstart, timeZone);
-  if (series === null) {
+  // 不正な RRULE は、探す範囲がなくても（before が起点以前でも）ここで Error にする
+  if (buildFakeUTCRule(rrule, dtstart, timeZone) === null) {
     return null;
   }
-  const { rule } = series;
-  const fakeBeforeMs = toFakeUTC(before, timeZone).getTime();
-  // fake-UTC 空間では before 前後のオカレンスの順序が絶対時刻とずれ得るため、
-  // before の近傍を余白付きで列挙し、絶対時刻で before 未満の最大値を選ぶ
-  const nearStart = toRuleTime(series, fakeBeforeMs - FAKE_UTC_MARGIN_MS);
-  const nearEnd = toRuleTime(series, fakeBeforeMs + FAKE_UTC_MARGIN_MS);
-  const candidates = rule.between(nearStart, nearEnd, true);
-  // 近傍にオカレンスがない疎なルール（例: 年次）に備え、探索範囲より前の最後のオカレンスも候補に加える
-  const beforeNear = rule.before(nearStart, false);
-  if (beforeNear !== null) {
-    candidates.push(beforeNear);
-  }
-
-  let latest: Date | null = null;
-  for (const ruleTime of candidates) {
-    const instant = occurrenceInstant(series, ruleTime);
-    if (instant.getTime() >= before.getTime()) {
-      continue; // before ちょうどのオカレンスは含まない（排他）
+  const startMs = dtstart.getTime();
+  /** `[from, to)` に始まるオカレンスのうち最後のもの（絶対時刻順。なければ `null`）。 */
+  const lastIn = (from: number, to: number): Date | null =>
+    expandRecurrence({
+      rrule,
+      dtstart,
+      timeZone,
+      range: { start: new Date(from), end: new Date(to) },
+    }).at(-1) ?? null;
+  // before の手前から、範囲を広げながら探す。起点から before までをすべて列挙すると、
+  // 長く続くシリーズほど遅くなる（展開は範囲の位置によらない時間で済む）
+  let windowEnd = before.getTime();
+  for (const spanMs of PREVIOUS_SEARCH_SPANS_MS) {
+    const windowStart = Math.max(before.getTime() - spanMs, startMs);
+    if (windowStart >= windowEnd) {
+      return null; // 起点まで探し終えた（before が起点以前の場合を含む）
     }
-    if (latest === null || instant.getTime() > latest.getTime()) {
-      latest = instant;
+    const last = lastIn(windowStart, windowEnd);
+    if (last !== null) {
+      return last;
     }
+    windowEnd = windowStart;
   }
-  return latest;
+  // 10 年以上オカレンスのない疎なルール・終了済みのルール: 残りを起点まで 1 回で探す
+  return windowEnd > startMs ? lastIn(startMs, windowEnd) : null;
 }
 
 /**

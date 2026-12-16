@@ -1231,6 +1231,103 @@ describe('previousOccurrenceStart', () => {
     expect(result?.toISOString()).toBe('2026-07-04T00:00:00.000Z');
   });
 
+  describe('起点から遠い before・オカレンスの間隔が長いルール', () => {
+    /** 東京（UTC+9・DST なし）の現地日時を表す Date を作る。 */
+    const tokyo = (isoLocal: string): Date => new Date(`${isoLocal}+09:00`);
+
+    it('26 年前に始まった毎日のシリーズでも、before の直前のオカレンスを返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=DAILY',
+        dtstart: tokyo('2000-01-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2026-07-15T09:00:00'),
+      });
+      expect(result).toEqual(tokyo('2026-07-14T09:00:00'));
+    });
+
+    it('毎年のシリーズでは、1 年近く前のオカレンスを返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=YEARLY',
+        dtstart: tokyo('2000-08-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2026-07-15T09:00:00'),
+      });
+      expect(result).toEqual(tokyo('2025-08-01T09:00:00'));
+    });
+
+    it('うるう日だけのシリーズでは、数年前のオカレンスを返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29',
+        dtstart: tokyo('2000-02-29T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2027-01-01T00:00:00'),
+      });
+      expect(result).toEqual(tokyo('2024-02-29T09:00:00'));
+    });
+
+    it('20 年おきのシリーズでは、10 年以上前のオカレンスを返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=YEARLY;INTERVAL=20',
+        dtstart: tokyo('1980-03-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2036-07-15T09:00:00'),
+      });
+      expect(result).toEqual(tokyo('2020-03-01T09:00:00'));
+    });
+
+    it('UNTIL で遠い過去に終わったシリーズでは、最後のオカレンスを返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=DAILY;UNTIL=20000110T090000Z',
+        dtstart: tokyo('2000-01-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2026-07-15T09:00:00'),
+      });
+      expect(result).toEqual(tokyo('2000-01-10T09:00:00'));
+    });
+
+    it('COUNT で遠い過去に終わったシリーズでは、最後のオカレンスを返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=DAILY;COUNT=3',
+        dtstart: tokyo('2000-01-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2026-07-15T09:00:00'),
+      });
+      expect(result).toEqual(tokyo('2000-01-03T09:00:00'));
+    });
+
+    it('起点がルールに一致せず、before までにオカレンスが 1 つもなければ null を返す', () => {
+      // 2000-01-01 は土曜。最初の金曜（1/7）より前を指す
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=WEEKLY;BYDAY=FR',
+        dtstart: tokyo('2000-01-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2000-01-05T09:00:00'),
+      });
+      expect(result).toBeNull();
+    });
+
+    it('before が起点より前の場合は null を返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=DAILY',
+        dtstart: tokyo('2000-01-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('1999-06-01T09:00:00'),
+      });
+      expect(result).toBeNull();
+    });
+
+    it('before が起点より前でも、不正な RRULE には Error を投げる', () => {
+      expect(() =>
+        previousOccurrenceStart({
+          rrule: 'FOO=BAR',
+          dtstart: tokyo('2000-01-01T09:00:00'),
+          timeZone: TOKYO,
+          before: tokyo('1999-06-01T09:00:00'),
+        }),
+      ).toThrow(Error);
+    });
+  });
+
   it('before が dtstart ちょうどの場合は null を返す', () => {
     const result = previousOccurrenceStart({
       rrule: 'FREQ=DAILY',
