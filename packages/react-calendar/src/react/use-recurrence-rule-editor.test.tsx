@@ -251,6 +251,35 @@ describe('useRecurrenceRuleEditor', () => {
       expect(warn.mock.calls[0]?.[0]).toContain('reset');
       expect(warn.mock.calls[0]?.[0]).toContain('key');
     });
+
+    it('同じ時刻を表す別の Date を start に渡しても警告しない', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { rerender } = renderHook(() =>
+        // レンダーのたびに Date を組み立てる利用側の書き方
+        useRecurrenceRuleEditor({
+          start: new Date(START.getTime()),
+          timeZone: TOKYO,
+          rrule: 'FREQ=DAILY',
+        }),
+      );
+
+      rerender();
+
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('マウント後に異なる時刻の start を渡すと警告する', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { rerender } = renderHook(
+        (props: { start: Date }) =>
+          useRecurrenceRuleEditor({ start: props.start, timeZone: TOKYO, rrule: 'FREQ=DAILY' }),
+        { initialProps: { start: START } },
+      );
+
+      rerender({ start: new Date(START.getTime() + 24 * 60 * 60 * 1000) });
+
+      expect(warn).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('reset による編集対象の切り替え', () => {
