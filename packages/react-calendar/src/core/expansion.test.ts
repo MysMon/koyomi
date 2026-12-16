@@ -10,7 +10,13 @@
  * - 終了: 2026-11-01 02:00（EDT → EST）
  */
 import { describe, expect, it } from 'vitest';
-import { expandEvents, occurrenceKey, resolveOccurrence } from './expansion';
+import {
+  expandEvents,
+  occurrenceKey,
+  resolveEventRange,
+  resolveOccurrence,
+  resolveOverrideOriginalStart,
+} from './expansion';
 import { dateKeyInZone } from './timezone';
 import type { CalendarEvent, EventOccurrence, TimeZoneId } from './types';
 
@@ -1204,6 +1210,73 @@ describe('resolveOccurrence', () => {
       expect(resolved?.start).toEqual(new Date('2026-07-03T18:00:00Z'));
       expect(resolved?.end).toEqual(new Date('2026-07-03T19:00:00Z'));
     });
+
+    describe('マスターとオーバーライドで終日の区分が異なる場合の originalStart', () => {
+      // originalStart はマスターのオカレンスを指すため、終日かどうかはマスターの区分で読む。
+      // expandEvents が返すオカレンスの originalStart と同じ値になる
+      const range = { start: '2026-06-25T00:00:00Z', end: '2026-07-20T00:00:00Z' };
+
+      it('時間指定マスター + 終日オーバーライド → originalStart は元のオカレンスの時刻になる', () => {
+        const master = makeEvent({
+          id: 'timed-master',
+          start: '2026-07-01T09:00:00',
+          end: '2026-07-01T10:00:00',
+          timeZone: TOKYO,
+          rrule: 'FREQ=DAILY;COUNT=5',
+        });
+        const allDayOverride = makeEvent({
+          id: 'all-day-override',
+          start: '2026-07-03',
+          end: '2026-07-04',
+          allDay: true,
+          recurringEventId: 'timed-master',
+          originalStart: new Date('2026-07-03T00:00:00Z'), // 東京 7/3 9:00
+        });
+        const expanded = expand([master, allDayOverride], range).find(
+          (occurrence) => occurrence.eventId === 'all-day-override',
+        );
+        const resolved = resolveOccurrence({
+          event: allDayOverride,
+          occurrenceStart: new Date('2026-07-02T15:00:00Z'), // 東京 7/3 0:00
+          displayTimeZone: TOKYO,
+          defaultEventMinutes: 60,
+          master,
+        });
+        expect(resolved?.originalStart).toEqual(new Date('2026-07-03T00:00:00Z'));
+        expect(resolved?.originalStart).toEqual(expanded?.originalStart);
+      });
+
+      it('終日マスター + 時間指定オーバーライド → originalStart は元の日付の表示 TZ の 0:00 になる', () => {
+        // マスターはニューヨークの終日、表示は東京
+        const master = makeEvent({
+          id: 'all-day-master',
+          start: '2026-07-01',
+          allDay: true,
+          timeZone: NY,
+          rrule: 'FREQ=DAILY;COUNT=5',
+        });
+        const timedOverride = makeEvent({
+          id: 'timed-override',
+          start: new Date('2026-07-03T14:00:00Z'), // NY 7/3 10:00
+          end: new Date('2026-07-03T15:00:00Z'),
+          timeZone: NY,
+          recurringEventId: 'all-day-master',
+          originalStart: '2026-07-03',
+        });
+        const expanded = expand([master, timedOverride], range).find(
+          (occurrence) => occurrence.eventId === 'timed-override',
+        );
+        const resolved = resolveOccurrence({
+          event: timedOverride,
+          occurrenceStart: new Date('2026-07-03T14:00:00Z'),
+          displayTimeZone: TOKYO,
+          defaultEventMinutes: 60,
+          master,
+        });
+        expect(resolved?.originalStart).toEqual(new Date('2026-07-02T15:00:00Z')); // 東京 7/3 0:00
+        expect(resolved?.originalStart).toEqual(expanded?.originalStart);
+      });
+    });
   });
 
   describe('終日イベント', () => {
@@ -1248,5 +1321,258 @@ describe('resolveOccurrence', () => {
       expect(inNy).not.toBeNull();
       expect(inNy?.end).toEqual(new Date('2026-07-09T04:00:00Z'));
     });
+  });
+});
+
+describe('resolveOverrideOriginalStart', () => {
+  const allDayMaster = makeEvent({
+    id: 'all-day-master',
+    start: '2026-07-01',
+    allDay: true,
+    timeZone: NY,
+    rrule: 'FREQ=DAILY;COUNT=5',
+  });
+  const timedMaster = makeEvent({
+    id: 'timed-master',
+    start: '2026-07-01T10:00:00',
+    timeZone: NY,
+    rrule: 'FREQ=DAILY;COUNT=5',
+  });
+
+  it('終日マスター + 日付キーの originalStart → その日付キーと、表示 TZ の 0:00 を返す', () => {
+    const override = makeEvent({
+      id: 'ov',
+      start: '2026-07-10',
+      allDay: true,
+      recurringEventId: 'all-day-master',
+      originalStart: '2026-07-03',
+    });
+    expect(
+      resolveOverrideOriginalStart({
+        override,
+        originalStart: '2026-07-03',
+        master: allDayMaster,
+        displayTimeZone: TOKYO,
+      }),
+    ).toEqual({ allDay: true, key: '2026-07-03', start: new Date('2026-07-02T15:00:00Z') });
+  });
+
+  it('終日マスター + Date の originalStart → マスターのタイムゾーンでの日付を読む（表示 TZ の日付ではない）', () => {
+    const override = makeEvent({
+      id: 'ov',
+      start: '2026-07-10',
+      allDay: true,
+      recurringEventId: 'all-day-master',
+      originalStart: new Date('2026-07-02T20:00:00Z'),
+    });
+    // 2026-07-02T20:00Z は NY では 7/2 16:00、東京では 7/3 5:00
+    expect(
+      resolveOverrideOriginalStart({
+        override,
+        originalStart: new Date('2026-07-02T20:00:00Z'),
+        master: allDayMaster,
+        displayTimeZone: TOKYO,
+      }),
+    ).toEqual({ allDay: true, key: '2026-07-02', start: new Date('2026-07-01T15:00:00Z') });
+  });
+
+  it('オーバーライドが timeZone を持つ → マスターのタイムゾーンより優先して日付を読む', () => {
+    const override = makeEvent({
+      id: 'ov',
+      start: '2026-07-10',
+      allDay: true,
+      timeZone: TOKYO,
+      recurringEventId: 'all-day-master',
+      originalStart: new Date('2026-07-02T20:00:00Z'),
+    });
+    const resolved = resolveOverrideOriginalStart({
+      override,
+      originalStart: new Date('2026-07-02T20:00:00Z'),
+      master: allDayMaster,
+      displayTimeZone: NY,
+    });
+    // 東京では 7/3。開始は表示 TZ（NY）の 7/3 0:00
+    expect(resolved).toEqual({
+      allDay: true,
+      key: '2026-07-03',
+      start: new Date('2026-07-03T04:00:00Z'),
+    });
+  });
+
+  it('時間指定マスター + 終日オーバーライド → originalStart を時刻として読む', () => {
+    const override = makeEvent({
+      id: 'ov',
+      start: '2026-07-03',
+      allDay: true,
+      recurringEventId: 'timed-master',
+      originalStart: '2026-07-03T10:00:00',
+    });
+    expect(
+      resolveOverrideOriginalStart({
+        override,
+        originalStart: '2026-07-03T10:00:00',
+        master: timedMaster,
+        displayTimeZone: TOKYO,
+      }),
+    ).toEqual({ allDay: false, start: new Date('2026-07-03T14:00:00Z') }); // NY 10:00 EDT
+  });
+
+  it('マスターが分からない → オーバーライド自身の終日の区分とタイムゾーン（なければ表示 TZ）で読む', () => {
+    const override = makeEvent({
+      id: 'ov',
+      start: '2026-07-09',
+      allDay: true,
+      recurringEventId: 'missing',
+      originalStart: '2026-07-08',
+    });
+    expect(
+      resolveOverrideOriginalStart({
+        override,
+        originalStart: '2026-07-08',
+        master: undefined,
+        displayTimeZone: TOKYO,
+      }),
+    ).toEqual({ allDay: true, key: '2026-07-08', start: new Date('2026-07-07T15:00:00Z') });
+  });
+});
+
+describe('resolveEventRange', () => {
+  describe('時間指定', () => {
+    it('start / end をそのまま絶対時刻の範囲にする', () => {
+      expect(
+        resolveEventRange(
+          { start: '2026-07-10T09:00:00', end: '2026-07-10T10:30:00' },
+          { displayTimeZone: TOKYO, defaultEventMinutes: 60 },
+        ),
+      ).toEqual({
+        start: new Date('2026-07-10T00:00:00Z'),
+        end: new Date('2026-07-10T01:30:00Z'),
+      });
+    });
+
+    it('end を省略すると defaultEventMinutes 分の長さになる', () => {
+      expect(
+        resolveEventRange(
+          { start: '2026-07-10T09:00:00' },
+          { displayTimeZone: TOKYO, defaultEventMinutes: 45 },
+        ),
+      ).toEqual({
+        start: new Date('2026-07-10T00:00:00Z'),
+        end: new Date('2026-07-10T00:45:00Z'),
+      });
+    });
+
+    it('オフセットなしの日時文字列は、イベントの timeZone の現地時刻として読む', () => {
+      expect(
+        resolveEventRange(
+          { start: '2026-07-10T09:00:00', end: '2026-07-10T10:00:00', timeZone: NY },
+          { displayTimeZone: TOKYO, defaultEventMinutes: 60 },
+        ),
+      ).toEqual({
+        start: new Date('2026-07-10T13:00:00Z'),
+        end: new Date('2026-07-10T14:00:00Z'),
+      });
+    });
+  });
+
+  describe('終日', () => {
+    it('end を省略すると、表示タイムゾーンのその日の 0:00 から翌日 0:00 までになる', () => {
+      expect(
+        resolveEventRange(
+          { start: '2026-07-10', allDay: true },
+          { displayTimeZone: TOKYO, defaultEventMinutes: 60 },
+        ),
+      ).toEqual({
+        start: new Date('2026-07-09T15:00:00Z'),
+        end: new Date('2026-07-10T15:00:00Z'),
+      });
+    });
+
+    it('end（排他）までの日数分の長さになる', () => {
+      expect(
+        resolveEventRange(
+          { start: '2026-07-10', end: '2026-07-13', allDay: true },
+          { displayTimeZone: TOKYO, defaultEventMinutes: 60 },
+        ),
+      ).toEqual({
+        start: new Date('2026-07-09T15:00:00Z'),
+        end: new Date('2026-07-12T15:00:00Z'),
+      });
+    });
+
+    it('イベントの timeZone を持っていても、表示タイムゾーンの 0:00 から始まる', () => {
+      expect(
+        resolveEventRange(
+          { start: '2026-07-10', allDay: true, timeZone: NY },
+          { displayTimeZone: TOKYO, defaultEventMinutes: 60 },
+        ),
+      ).toEqual({
+        start: new Date('2026-07-09T15:00:00Z'),
+        end: new Date('2026-07-10T15:00:00Z'),
+      });
+    });
+
+    it('絶対時刻（Date）の start は、イベントの timeZone での日付として読む', () => {
+      // ニューヨーク 7/10 0:00（= 04:00Z。東京では 7/10 13:00）
+      expect(
+        resolveEventRange(
+          { start: new Date('2026-07-10T04:00:00Z'), allDay: true, timeZone: NY },
+          { displayTimeZone: TOKYO, defaultEventMinutes: 60 },
+        ),
+      ).toEqual({
+        start: new Date('2026-07-09T15:00:00Z'),
+        end: new Date('2026-07-10T15:00:00Z'),
+      });
+    });
+
+    it('夏時間の切り替え日をまたいでも、表示タイムゾーンの 0:00 から 0:00 までになる', () => {
+      // ニューヨークは 2026-03-08 に夏時間へ切り替わる（その日は 23 時間）
+      expect(
+        resolveEventRange(
+          { start: '2026-03-08', end: '2026-03-10', allDay: true },
+          { displayTimeZone: NY, defaultEventMinutes: 60 },
+        ),
+      ).toEqual({
+        start: new Date('2026-03-08T05:00:00Z'),
+        end: new Date('2026-03-10T04:00:00Z'),
+      });
+    });
+  });
+
+  describe('expandEvents との一致', () => {
+    const cases: readonly CalendarEvent[] = [
+      makeEvent({ id: 'timed', start: '2026-07-10T09:00:00', end: '2026-07-10T10:30:00' }),
+      makeEvent({ id: 'timed-no-end', start: '2026-07-10T09:00:00' }),
+      makeEvent({ id: 'timed-ny', start: '2026-07-10T09:00:00', timeZone: NY }),
+      makeEvent({ id: 'allday', start: '2026-07-10', allDay: true }),
+      makeEvent({ id: 'allday-multi', start: '2026-07-10', end: '2026-07-13', allDay: true }),
+      makeEvent({ id: 'allday-ny', start: '2026-07-10', allDay: true, timeZone: NY }),
+      makeEvent({
+        id: 'allday-ny-date',
+        start: new Date('2026-07-10T04:00:00Z'),
+        end: new Date('2026-07-12T04:00:00Z'),
+        allDay: true,
+        timeZone: NY,
+      }),
+    ];
+
+    it.each(cases.map((event) => [event.id, event] as const))(
+      '%s: 単発イベントのオカレンスの start / end と同じ範囲を返す',
+      (_id, event) => {
+        for (const displayTimeZone of [TOKYO, NY]) {
+          const [occurrence] = expand(
+            [event],
+            { start: '2026-07-01T00:00:00Z', end: '2026-08-01T00:00:00Z' },
+            displayTimeZone,
+            60,
+          );
+          expect(occurrence).toBeDefined();
+          expect(resolveEventRange(event, { displayTimeZone, defaultEventMinutes: 60 })).toEqual({
+            start: occurrence?.start,
+            end: occurrence?.end,
+          });
+        }
+      },
+    );
   });
 });

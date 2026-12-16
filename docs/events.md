@@ -121,6 +121,10 @@ const twoDaysMs = 2 * 24 * 60 * 60 * 1000;
 （範囲が空であるため）`getOccurrences` が返すオカレンス一覧には決して含まれず、
 どのビューにも表示されません。
 
+日時として解釈できない値（`'2026-13-45'` や空文字など）を `start` / `end` / `exdates` /
+`rdates` / `originalStart` に渡した場合、`createEvent` / `updateEvent` はイベント ID と
+フィールド名を含む `Error` を投げ、イベント一覧は変更されません。
+
 ## リソース
 
 `CalendarResource` は会議室・設備・担当者など、予定の割当先を表す型です。`CalendarEvent.resourceId`（単一割当）または `CalendarEvent.resourceIds`（[複数リソース割当](#複数リソース割当resourceids)）でイベントをリソースに割り当てます。リソース/タイムラインビューで使用します。

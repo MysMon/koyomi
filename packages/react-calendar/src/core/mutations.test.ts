@@ -10,6 +10,9 @@
  *
  * America/New_York の 2026 年の DST:
  * - 開始: 2026-03-08 02:00（EST(UTC-5) → EDT(UTC-4)、9:00 は 14:00Z → 13:00Z になる）
+ * - 終了: 2026-11-01 02:00（EDT(UTC-4) → EST(UTC-5)、9:00 は 13:00Z → 14:00Z になる）
+ *
+ * Australia/Sydney の 2026 年 7 月は AEST（UTC+10。東京より 1 時間進んでいる）。
  */
 import { describe, expect, it } from 'vitest';
 import { expandEvents } from './expansion';
@@ -39,6 +42,7 @@ import type { CalendarEvent, CalendarEventInput, CalendarEventPatch } from './ty
 
 const TOKYO = 'Asia/Tokyo';
 const NY = 'America/New_York';
+const SYDNEY = 'Australia/Sydney';
 
 /** 決定的な ID 採番（gen-1, gen-2, …）を行うテスト用コンテキストを作る。 */
 function makeContext(partial: Partial<MutationContext> = {}): MutationContext {
@@ -117,6 +121,35 @@ const JULY_RANGE = {
   start: new Date('2026-06-30T00:00:00Z'),
   end: new Date('2026-08-01T00:00:00Z'),
 };
+
+/** イベント集合を展開したオカレンス一覧を返す（既定は東京表示・7 月全体）。 */
+function expandAll(
+  events: readonly CalendarEvent[],
+  displayTimeZone: string = TOKYO,
+  range: { start: Date; end: Date } = JULY_RANGE,
+) {
+  return expandEvents({ events, range, displayTimeZone, defaultEventMinutes: 60 });
+}
+
+/** イベント集合を展開し、オカレンスの開始 ISO 文字列の一覧を返す。 */
+function expandStarts(
+  events: readonly CalendarEvent[],
+  displayTimeZone: string = TOKYO,
+  range: { start: Date; end: Date } = JULY_RANGE,
+): string[] {
+  return expandAll(events, displayTimeZone, range).map((occurrence) =>
+    occurrence.start.toISOString(),
+  );
+}
+
+/** イベント集合を展開し、`イベント ID@開始 ISO 文字列` の一覧を返す。 */
+function expandKeys(
+  events: readonly CalendarEvent[],
+  displayTimeZone: string = TOKYO,
+  range: { start: Date; end: Date } = JULY_RANGE,
+): string[] {
+  return expandAll(events, displayTimeZone, range).map((occurrence) => occurrence.key);
+}
 
 describe('applyPatch', () => {
   it('patch に存在するキーの値で上書きし、存在しないキーは変更しない', () => {
@@ -3559,5 +3592,1600 @@ describe('duplicateEventIn / duplicateEventInWithChanges', () => {
     );
     expect(result.changes).toEqual([{ after: result.created, index: 1 }]);
     expect(applyEventChangeEntries(result.events, result.changes, 'before')).toEqual(events);
+  });
+});
+
+describe("updateEventIn: scope 'all' で日時を変えるパッチ", () => {
+  // パッチの start / end / allDay は「対象オカレンスの新しい範囲」を表す。シリーズ全体が
+  // 対象オカレンスと同じだけ（イベントのタイムゾーンの現地時刻の差で）動く
+  const third = new Date('2026-07-03T00:00:00Z'); // 3 回目のオカレンス（東京 7/3 9:00）
+
+  /** 毎朝 9:00〜10:00 JST・7/1〜7/5 の 5 回。 */
+  function makeFiveDays(overrides: Partial<CalendarEvent> = {}): CalendarEvent {
+    return makeMaster({ rrule: 'FREQ=DAILY;COUNT=5', ...overrides });
+  }
+
+  it('最初以外のオカレンスを 1 時間後ろへ動かす → 全オカレンスが 1 時間後ろへ動く', () => {
+    const result = moveOccurrenceIn(
+      [makeFiveDays()],
+      'master-1',
+      { occurrenceStart: third, newStart: new Date('2026-07-03T01:00:00Z'), scope: 'all' },
+      makeContext(),
+    );
+    expect(result).toEqual([
+      makeFiveDays({
+        start: new Date('2026-07-01T01:00:00Z'),
+        end: new Date('2026-07-01T02:00:00Z'),
+      }),
+    ]);
+    expect(expandStarts(result)).toEqual([
+      '2026-07-01T01:00:00.000Z',
+      '2026-07-02T01:00:00.000Z',
+      '2026-07-03T01:00:00.000Z',
+      '2026-07-04T01:00:00.000Z',
+      '2026-07-05T01:00:00.000Z',
+    ]);
+  });
+
+  it('最初のオカレンスを対象にしたパッチ → マスターへそのまま適用した結果と同じになる', () => {
+    const master = makeFiveDays({ start: '2026-07-01T09:00:00', end: '2026-07-01T10:00:00' });
+    const patch = { start: '2026-07-01T10:00:00', end: '2026-07-01T11:00:00' };
+    const result = updateEventIn(
+      [master],
+      'master-1',
+      patch,
+      { occurrenceStart: new Date('2026-07-01T00:00:00Z'), scope: 'all' },
+      makeContext(),
+    );
+    // 日時文字列の表記もパッチのまま保たれる
+    expect(result).toEqual([{ ...master, ...patch }]);
+  });
+
+  it('end だけのパッチ（リサイズ） → 起点は動かず、全オカレンスの長さが変わる', () => {
+    const result = updateEventIn(
+      [makeFiveDays()],
+      'master-1',
+      { end: new Date('2026-07-03T02:00:00Z') }, // 3 回目を 9:00〜11:00 にする
+      { occurrenceStart: third, scope: 'all' },
+      makeContext(),
+    );
+    const updated = findById(result, 'master-1');
+    expect(updated.start).toEqual(new Date('2026-07-01T00:00:00Z'));
+    expect(updated.end).toEqual(new Date('2026-07-01T02:00:00Z'));
+    const twoHours = 2 * 60 * 60 * 1000;
+    expect(expandAll(result).map((o) => o.end.getTime() - o.start.getTime())).toEqual([
+      twoHours,
+      twoHours,
+      twoHours,
+      twoHours,
+      twoHours,
+    ]);
+  });
+
+  it('occurrenceStart を伴わない更新（target 省略） → start はマスターの値をそのまま置き換える', () => {
+    const result = updateEventIn(
+      [makeFiveDays()],
+      'master-1',
+      { start: new Date('2026-07-03T01:00:00Z'), end: new Date('2026-07-03T02:00:00Z') },
+      undefined,
+      makeContext(),
+    );
+    expect(result).toEqual([
+      makeFiveDays({
+        start: new Date('2026-07-03T01:00:00Z'),
+        end: new Date('2026-07-03T02:00:00Z'),
+      }),
+    ]);
+  });
+
+  it('終日シリーズの最初以外のオカレンスを 2 日後ろへ動かす → 全オカレンスが 2 日後ろへ動く', () => {
+    const master: CalendarEvent = {
+      id: 'all-day',
+      title: '終日',
+      start: '2026-07-01',
+      allDay: true,
+      rrule: 'FREQ=DAILY;COUNT=5',
+    };
+    const result = updateEventIn(
+      [master],
+      'all-day',
+      { start: '2026-07-05', end: '2026-07-06' }, // 7/3 のオカレンスを 7/5 へ
+      { occurrenceStart: new Date('2026-07-02T15:00:00Z'), scope: 'all' },
+      makeContext(),
+    );
+    expect(findById(result, 'all-day')).toMatchObject({ start: '2026-07-03', end: '2026-07-04' });
+    // 東京の 7/3〜7/7 の 0:00
+    expect(expandStarts(result)).toEqual([
+      '2026-07-02T15:00:00.000Z',
+      '2026-07-03T15:00:00.000Z',
+      '2026-07-04T15:00:00.000Z',
+      '2026-07-05T15:00:00.000Z',
+      '2026-07-06T15:00:00.000Z',
+    ]);
+  });
+
+  it('終日シリーズの最初以外のオカレンスを 2 日間へ伸ばす → 起点は動かず、全オカレンスが 2 日間になる', () => {
+    const master: CalendarEvent = {
+      id: 'all-day',
+      title: '終日',
+      start: '2026-07-01',
+      allDay: true,
+      rrule: 'FREQ=DAILY;COUNT=5',
+    };
+    const result = updateEventIn(
+      [master],
+      'all-day',
+      { start: '2026-07-03', end: '2026-07-05' },
+      { occurrenceStart: new Date('2026-07-02T15:00:00Z'), scope: 'all' },
+      makeContext(),
+    );
+    expect(findById(result, 'all-day')).toMatchObject({ start: '2026-07-01', end: '2026-07-03' });
+    const occurrences = expandAll(result);
+    expect(occurrences[0]?.start.toISOString()).toBe('2026-06-30T15:00:00.000Z');
+    expect(occurrences[0]?.end.toISOString()).toBe('2026-07-02T15:00:00.000Z');
+    expect(occurrences).toHaveLength(5);
+  });
+
+  it('DST 開始をまたぐシリーズ（ニューヨーク）でも、全オカレンスが現地時刻で同じだけ動く', () => {
+    // 毎朝 9:00 NY・3/6〜3/10。3/8 に夏時間へ切り替わる（9:00 は 14:00Z → 13:00Z）
+    const master: CalendarEvent = {
+      id: 'ny',
+      title: 'NY 朝会',
+      start: new Date('2026-03-06T14:00:00Z'),
+      end: new Date('2026-03-06T15:00:00Z'),
+      timeZone: NY,
+      rrule: 'FREQ=DAILY;COUNT=5',
+    };
+    // 切替後の 3/9 9:00 EDT（13:00Z）を 10:00 EDT（14:00Z）へ
+    const result = moveOccurrenceIn(
+      [master],
+      'ny',
+      {
+        occurrenceStart: new Date('2026-03-09T13:00:00Z'),
+        newStart: new Date('2026-03-09T14:00:00Z'),
+        scope: 'all',
+      },
+      makeContext(),
+    );
+    const march = {
+      start: new Date('2026-03-01T00:00:00Z'),
+      end: new Date('2026-04-01T00:00:00Z'),
+    };
+    // 切替前の回も現地 10:00（EST なので 15:00Z）になる
+    expect(expandStarts(result, TOKYO, march)).toEqual([
+      '2026-03-06T15:00:00.000Z',
+      '2026-03-07T15:00:00.000Z',
+      '2026-03-08T14:00:00.000Z',
+      '2026-03-09T14:00:00.000Z',
+      '2026-03-10T14:00:00.000Z',
+    ]);
+  });
+
+  it('DST 終了をまたぐシリーズ（ニューヨーク）でも、全オカレンスが現地時刻で同じだけ動く', () => {
+    // 毎朝 9:00 NY・10/30〜11/3。11/1 に標準時へ戻る（9:00 は 13:00Z → 14:00Z）
+    const master: CalendarEvent = {
+      id: 'ny',
+      title: 'NY 朝会',
+      start: new Date('2026-10-30T13:00:00Z'),
+      end: new Date('2026-10-30T14:00:00Z'),
+      timeZone: NY,
+      rrule: 'FREQ=DAILY;COUNT=5',
+    };
+    // 切替後の 11/2 9:00 EST（14:00Z）を 8:00 EST（13:00Z）へ
+    const result = moveOccurrenceIn(
+      [master],
+      'ny',
+      {
+        occurrenceStart: new Date('2026-11-02T14:00:00Z'),
+        newStart: new Date('2026-11-02T13:00:00Z'),
+        scope: 'all',
+      },
+      makeContext(),
+    );
+    const autumn = {
+      start: new Date('2026-10-25T00:00:00Z'),
+      end: new Date('2026-11-10T00:00:00Z'),
+    };
+    // 切替前の回も現地 8:00（EDT なので 12:00Z）になる
+    expect(expandStarts(result, TOKYO, autumn)).toEqual([
+      '2026-10-30T12:00:00.000Z',
+      '2026-10-31T12:00:00.000Z',
+      '2026-11-01T13:00:00.000Z',
+      '2026-11-02T13:00:00.000Z',
+      '2026-11-03T13:00:00.000Z',
+    ]);
+  });
+
+  it('表示タイムゾーンより東のイベントタイムゾーン（シドニー）でも、日と時刻の両方の移動が全オカレンスへ及ぶ', () => {
+    // 毎朝 9:00 シドニー（前日 23:00Z）・7/1〜7/5
+    const master: CalendarEvent = {
+      id: 'sydney',
+      title: 'シドニー朝会',
+      start: new Date('2026-06-30T23:00:00Z'),
+      end: new Date('2026-07-01T00:00:00Z'),
+      timeZone: SYDNEY,
+      rrule: 'FREQ=DAILY;COUNT=5',
+    };
+    // 7/3 9:00 を翌日の 8:00（7/3 22:00Z）へ
+    const result = moveOccurrenceIn(
+      [master],
+      'sydney',
+      {
+        occurrenceStart: new Date('2026-07-02T23:00:00Z'),
+        newStart: new Date('2026-07-03T22:00:00Z'),
+        scope: 'all',
+      },
+      makeContext(),
+    );
+    expect(expandStarts(result)).toEqual([
+      '2026-07-01T22:00:00.000Z',
+      '2026-07-02T22:00:00.000Z',
+      '2026-07-03T22:00:00.000Z',
+      '2026-07-04T22:00:00.000Z',
+      '2026-07-05T22:00:00.000Z',
+    ]);
+  });
+
+  it('オーバーライドの ID で指定する → 本来の開始からの差でシリーズが動き、オーバーライド自身の日時は変わらない', () => {
+    // ov-3 は 7/3 9:00 のオカレンスを 11:00〜12:00 へ移動済み。パッチは 12:00〜13:00
+    const result = updateEventIn(
+      [makeFiveDays(), makeOverride()],
+      'ov-3',
+      { start: new Date('2026-07-03T03:00:00Z'), end: new Date('2026-07-03T04:00:00Z') },
+      { occurrenceStart: new Date('2026-07-03T02:00:00Z'), scope: 'all' },
+      makeContext(),
+    );
+    // 本来の 9:00 → 12:00（+3 時間）
+    expect(findById(result, 'master-1').start).toEqual(new Date('2026-07-01T03:00:00Z'));
+    // 置き換える対象（originalStart）だけがシリーズに追従する
+    expect(findById(result, 'ov-3')).toEqual(
+      makeOverride({ originalStart: new Date('2026-07-03T03:00:00Z') }),
+    );
+    expect(expandStarts(result)).toEqual([
+      '2026-07-01T03:00:00.000Z',
+      '2026-07-02T03:00:00.000Z',
+      '2026-07-03T02:00:00.000Z', // オーバーライド（11:00 のまま）
+      '2026-07-04T03:00:00.000Z',
+      '2026-07-05T03:00:00.000Z',
+    ]);
+  });
+});
+
+describe('シリーズ全体の移動に伴う EXDATE・RDATE・originalStart・UNTIL', () => {
+  const first = new Date('2026-07-01T00:00:00Z'); // 最初のオカレンス（東京 7/1 9:00）
+  const third = new Date('2026-07-03T00:00:00Z');
+
+  /** 毎朝 9:00〜10:00 JST・7/1〜7/5 の 5 回。 */
+  function makeFiveDays(overrides: Partial<CalendarEvent> = {}): CalendarEvent {
+    return makeMaster({ rrule: 'FREQ=DAILY;COUNT=5', ...overrides });
+  }
+
+  /** 対象オカレンスを 1 時間後ろへ動かすパッチ。 */
+  function oneHourLater(occurrenceStart: Date): CalendarEventPatch {
+    return {
+      start: new Date(occurrenceStart.getTime() + 60 * 60 * 1000),
+      end: new Date(occurrenceStart.getTime() + 2 * 60 * 60 * 1000),
+    };
+  }
+
+  it.each(['all', 'thisAndFollowing'] as const)(
+    "最初のオカレンスを '%s' で動かす → EXDATE も同じだけ動き、除外が保たれる",
+    (scope) => {
+      const master = makeFiveDays({ exdates: [new Date('2026-07-02T00:00:00Z')] });
+      const result = updateEventIn(
+        [master],
+        'master-1',
+        oneHourLater(first),
+        { occurrenceStart: first, scope },
+        makeContext(),
+      );
+      expect(result).toHaveLength(1); // 新しいシリーズは作られない
+      expect(findById(result, 'master-1').exdates).toEqual([new Date('2026-07-02T01:00:00Z')]);
+      expect(expandStarts(result)).toEqual([
+        '2026-07-01T01:00:00.000Z',
+        '2026-07-03T01:00:00.000Z',
+        '2026-07-04T01:00:00.000Z',
+        '2026-07-05T01:00:00.000Z',
+      ]);
+    },
+  );
+
+  it("'all' で動かす → オーバーライドの originalStart も同じだけ動き、置換が保たれる", () => {
+    // 7/3 のオカレンスを 14:00 へ移動済み
+    const override = makeOverride({
+      start: new Date('2026-07-03T05:00:00Z'),
+      end: new Date('2026-07-03T06:00:00Z'),
+    });
+    const result = updateEventIn(
+      [makeFiveDays(), override],
+      'master-1',
+      oneHourLater(first),
+      { occurrenceStart: first, scope: 'all' },
+      makeContext(),
+    );
+    expect(findById(result, 'ov-3')).toEqual({
+      ...override,
+      originalStart: new Date('2026-07-03T01:00:00Z'),
+    });
+    // 7/3 はオーバーライドの 1 件だけ（シリーズの 10:00 と二重にならない）
+    expect(expandStarts(result)).toEqual([
+      '2026-07-01T01:00:00.000Z',
+      '2026-07-02T01:00:00.000Z',
+      '2026-07-03T05:00:00.000Z',
+      '2026-07-04T01:00:00.000Z',
+      '2026-07-05T01:00:00.000Z',
+    ]);
+  });
+
+  it("'all' で動かす → RDATE も同じだけ動く", () => {
+    const master = makeFiveDays({ rdates: [new Date('2026-07-08T05:00:00Z')] }); // 東京 7/8 14:00
+    const result = updateEventIn(
+      [master],
+      'master-1',
+      oneHourLater(third),
+      { occurrenceStart: third, scope: 'all' },
+      makeContext(),
+    );
+    expect(findById(result, 'master-1').rdates).toEqual([new Date('2026-07-08T06:00:00Z')]);
+  });
+
+  it('パッチが exdates / rdates を指定する → その値をそのまま使い、動かさない', () => {
+    const master = makeFiveDays({
+      exdates: [new Date('2026-07-02T00:00:00Z')],
+      rdates: [new Date('2026-07-08T05:00:00Z')],
+    });
+    const exdates = [new Date('2026-07-04T01:00:00Z')];
+    const result = updateEventIn(
+      [master],
+      'master-1',
+      { ...oneHourLater(first), exdates, rdates: undefined },
+      { occurrenceStart: first, scope: 'all' },
+      makeContext(),
+    );
+    const updated = findById(result, 'master-1');
+    expect(updated.exdates).toEqual(exdates);
+    expect(Object.hasOwn(updated, 'rdates')).toBe(false);
+  });
+
+  it('終日シリーズを日単位で動かす → 日付キーの EXDATE・RDATE・originalStart が同じ日数だけ動く', () => {
+    const master: CalendarEvent = {
+      id: 'all-day',
+      title: '終日',
+      start: '2026-07-01',
+      allDay: true,
+      rrule: 'FREQ=DAILY;COUNT=5',
+      exdates: ['2026-07-02'],
+      rdates: ['2026-07-10'],
+    };
+    const override: CalendarEvent = {
+      id: 'all-day-ov',
+      title: '変更済み',
+      start: '2026-07-20',
+      allDay: true,
+      recurringEventId: 'all-day',
+      originalStart: '2026-07-04',
+    };
+    const result = updateEventIn(
+      [master, override],
+      'all-day',
+      { start: '2026-07-03', end: '2026-07-04' }, // 7/1 のオカレンスを 2 日後ろへ
+      { occurrenceStart: new Date('2026-06-30T15:00:00Z'), scope: 'all' },
+      makeContext(),
+    );
+    expect(findById(result, 'all-day')).toMatchObject({
+      start: '2026-07-03',
+      exdates: ['2026-07-04'],
+      rdates: ['2026-07-12'],
+    });
+    expect(findById(result, 'all-day-ov').originalStart).toBe('2026-07-06');
+  });
+
+  describe('RDATE のみのシリーズ', () => {
+    /** 9:00〜10:00 JST の 7/1 起点 + 臨時回 7/3・7/5・7/8。 */
+    function makeRdateOnly(overrides: Partial<CalendarEvent> = {}): CalendarEvent {
+      return {
+        id: 'rdate-only',
+        title: '臨時',
+        start: new Date('2026-07-01T00:00:00Z'),
+        end: new Date('2026-07-01T01:00:00Z'),
+        timeZone: TOKYO,
+        rdates: [
+          new Date('2026-07-03T00:00:00Z'),
+          new Date('2026-07-05T00:00:00Z'),
+          new Date('2026-07-08T00:00:00Z'),
+        ],
+        ...overrides,
+      };
+    }
+
+    it("途中のオカレンスを 'thisAndFollowing' で動かす → それ以降の RDATE も同じだけ動く", () => {
+      const result = moveOccurrenceIn(
+        [makeRdateOnly()],
+        'rdate-only',
+        {
+          occurrenceStart: third,
+          newStart: new Date('2026-07-03T01:00:00Z'),
+          scope: 'thisAndFollowing',
+        },
+        makeContext(),
+      );
+      expect(expandStarts(result)).toEqual([
+        '2026-07-01T00:00:00.000Z',
+        '2026-07-03T01:00:00.000Z',
+        '2026-07-05T01:00:00.000Z',
+        '2026-07-08T01:00:00.000Z',
+      ]);
+    });
+
+    it("途中のオカレンスを 'thisAndFollowing' で動かす → それ以降の EXDATE・originalStart も同じだけ動く", () => {
+      const override: CalendarEvent = {
+        id: 'rdate-ov',
+        title: '変更済み',
+        start: new Date('2026-07-08T05:00:00Z'),
+        end: new Date('2026-07-08T06:00:00Z'),
+        timeZone: TOKYO,
+        recurringEventId: 'rdate-only',
+        originalStart: new Date('2026-07-08T00:00:00Z'),
+      };
+      const result = moveOccurrenceIn(
+        [makeRdateOnly({ exdates: [new Date('2026-07-05T00:00:00Z')] }), override],
+        'rdate-only',
+        {
+          occurrenceStart: third,
+          newStart: new Date('2026-07-03T01:00:00Z'),
+          scope: 'thisAndFollowing',
+        },
+        makeContext(),
+      );
+      expect(findById(result, 'gen-1').exdates).toEqual([new Date('2026-07-05T01:00:00Z')]);
+      expect(findById(result, 'rdate-ov').originalStart).toEqual(new Date('2026-07-08T01:00:00Z'));
+      // 7/5 は除外のまま、7/8 はオーバーライドの 1 件だけ
+      expect(expandStarts(result)).toEqual([
+        '2026-07-01T00:00:00.000Z',
+        '2026-07-03T01:00:00.000Z',
+        '2026-07-08T05:00:00.000Z',
+      ]);
+    });
+
+    it.each(['all', 'thisAndFollowing'] as const)(
+      "最初のオカレンスを '%s' で動かす → すべての RDATE が同じだけ動く",
+      (scope) => {
+        const result = moveOccurrenceIn(
+          [makeRdateOnly()],
+          'rdate-only',
+          { occurrenceStart: first, newStart: new Date('2026-07-01T01:00:00Z'), scope },
+          makeContext(),
+        );
+        expect(result).toHaveLength(1);
+        expect(expandStarts(result)).toEqual([
+          '2026-07-01T01:00:00.000Z',
+          '2026-07-03T01:00:00.000Z',
+          '2026-07-05T01:00:00.000Z',
+          '2026-07-08T01:00:00.000Z',
+        ]);
+      },
+    );
+  });
+
+  describe('UNTIL', () => {
+    /** 毎朝 9:00 JST・UNTIL が最後のオカレンス（7/5 9:00）ちょうどのシリーズ。 */
+    function makeUntilMaster(): CalendarEvent {
+      return makeMaster({ rrule: 'FREQ=DAILY;UNTIL=20260705T090000Z' });
+    }
+
+    it("'all' で後ろの時刻へ動かす → UNTIL も動き、最後のオカレンスが残る", () => {
+      const result = moveOccurrenceIn(
+        [makeUntilMaster()],
+        'master-1',
+        { occurrenceStart: first, newStart: new Date('2026-07-01T01:00:00Z'), scope: 'all' },
+        makeContext(),
+      );
+      expect(findById(result, 'master-1').rrule).toBe('FREQ=DAILY;UNTIL=20260705T100000Z');
+      expect(expandStarts(result)).toHaveLength(5);
+    });
+
+    it("'thisAndFollowing' で後ろの時刻へ動かす → 新シリーズの UNTIL も動き、最後のオカレンスが残る", () => {
+      const result = moveOccurrenceIn(
+        [makeUntilMaster()],
+        'master-1',
+        {
+          occurrenceStart: third,
+          newStart: new Date('2026-07-03T01:00:00Z'),
+          scope: 'thisAndFollowing',
+        },
+        makeContext(),
+      );
+      expect(expandStarts(result)).toEqual([
+        '2026-07-01T00:00:00.000Z',
+        '2026-07-02T00:00:00.000Z',
+        '2026-07-03T01:00:00.000Z',
+        '2026-07-04T01:00:00.000Z',
+        '2026-07-05T01:00:00.000Z',
+      ]);
+    });
+
+    it("'all' で前の日へ動かす → UNTIL も前へ動き、オカレンスが増えない", () => {
+      const result = moveOccurrenceIn(
+        [makeUntilMaster()],
+        'master-1',
+        { occurrenceStart: third, newStart: new Date('2026-07-02T00:00:00Z'), scope: 'all' },
+        makeContext(),
+      );
+      expect(expandStarts(result)).toEqual([
+        '2026-06-30T00:00:00.000Z',
+        '2026-07-01T00:00:00.000Z',
+        '2026-07-02T00:00:00.000Z',
+        '2026-07-03T00:00:00.000Z',
+        '2026-07-04T00:00:00.000Z',
+      ]);
+    });
+
+    it('終日シリーズの日付のみの UNTIL → 日単位の移動では日付のみの形式のまま動く', () => {
+      const master: CalendarEvent = {
+        id: 'all-day',
+        title: '終日',
+        start: '2026-07-01',
+        allDay: true,
+        rrule: 'FREQ=DAILY;UNTIL=20260705',
+      };
+      const result = updateEventIn(
+        [master],
+        'all-day',
+        { start: '2026-07-05', end: '2026-07-06' }, // 7/3 以降を 2 日後ろへ
+        { occurrenceStart: new Date('2026-07-02T15:00:00Z'), scope: 'thisAndFollowing' },
+        makeContext(),
+      );
+      expect(findById(result, 'gen-1').rrule).toBe('FREQ=DAILY;UNTIL=20260707');
+      // 旧シリーズ 7/1・7/2、新シリーズ 7/5・7/6・7/7（東京の 0:00）
+      expect(expandStarts(result)).toEqual([
+        '2026-06-30T15:00:00.000Z',
+        '2026-07-01T15:00:00.000Z',
+        '2026-07-04T15:00:00.000Z',
+        '2026-07-05T15:00:00.000Z',
+        '2026-07-06T15:00:00.000Z',
+      ]);
+    });
+  });
+});
+
+describe('曜日・日・時刻を固定するルールを持つシリーズの移動', () => {
+  /** 毎週月曜 9:00〜10:00 JST・7/6, 13, 20, 27 の 4 回。 */
+  function makeWeekly(overrides: Partial<CalendarEvent> = {}): CalendarEvent {
+    return {
+      id: 'weekly',
+      title: '週次',
+      start: new Date('2026-07-06T00:00:00Z'),
+      end: new Date('2026-07-06T01:00:00Z'),
+      timeZone: TOKYO,
+      rrule: 'FREQ=WEEKLY;BYDAY=MO;COUNT=4',
+      ...overrides,
+    };
+  }
+
+  const summer = { start: new Date('2026-06-25T00:00:00Z'), end: new Date('2026-10-01T00:00:00Z') };
+
+  it("毎週月曜の途中のオカレンスを 'thisAndFollowing' で火曜へ動かす → それ以降が毎週火曜になる", () => {
+    const result = moveOccurrenceIn(
+      [makeWeekly()],
+      'weekly',
+      {
+        occurrenceStart: new Date('2026-07-13T00:00:00Z'),
+        newStart: new Date('2026-07-14T00:00:00Z'),
+        scope: 'thisAndFollowing',
+      },
+      makeContext(),
+    );
+    expect(findById(result, 'gen-1').rrule).toBe('FREQ=WEEKLY;BYDAY=TU;COUNT=3');
+    expect(expandStarts(result)).toEqual([
+      '2026-07-06T00:00:00.000Z',
+      '2026-07-14T00:00:00.000Z',
+      '2026-07-21T00:00:00.000Z',
+      '2026-07-28T00:00:00.000Z',
+    ]);
+  });
+
+  it("毎週月曜の最初のオカレンスを 'all' で火曜へ動かす → 全オカレンスが火曜になる", () => {
+    const result = moveOccurrenceIn(
+      [makeWeekly()],
+      'weekly',
+      {
+        occurrenceStart: new Date('2026-07-06T00:00:00Z'),
+        newStart: new Date('2026-07-07T00:00:00Z'),
+        scope: 'all',
+      },
+      makeContext(),
+    );
+    expect(findById(result, 'weekly').rrule).toBe('FREQ=WEEKLY;BYDAY=TU;COUNT=4');
+    expect(expandStarts(result)).toEqual([
+      '2026-07-07T00:00:00.000Z',
+      '2026-07-14T00:00:00.000Z',
+      '2026-07-21T00:00:00.000Z',
+      '2026-07-28T00:00:00.000Z',
+    ]);
+  });
+
+  it('終日の毎週月曜を 2 日後ろへ動かす → 毎週水曜になる', () => {
+    const master: CalendarEvent = {
+      id: 'weekly-all-day',
+      title: '終日の週次',
+      start: '2026-07-06',
+      allDay: true,
+      rrule: 'FREQ=WEEKLY;BYDAY=MO;COUNT=4',
+    };
+    const result = updateEventIn(
+      [master],
+      'weekly-all-day',
+      { start: '2026-07-15', end: '2026-07-16' }, // 7/13(月) のオカレンスを 7/15(水) へ
+      { occurrenceStart: new Date('2026-07-12T15:00:00Z'), scope: 'all' },
+      makeContext(),
+    );
+    expect(findById(result, 'weekly-all-day')).toMatchObject({
+      start: '2026-07-08',
+      rrule: 'FREQ=WEEKLY;BYDAY=WE;COUNT=4',
+    });
+    // 東京の 7/8・15・22・29 の 0:00
+    expect(expandStarts(result)).toEqual([
+      '2026-07-07T15:00:00.000Z',
+      '2026-07-14T15:00:00.000Z',
+      '2026-07-21T15:00:00.000Z',
+      '2026-07-28T15:00:00.000Z',
+    ]);
+  });
+
+  it('毎月 15 日を 16 日へ動かす → 毎月 16 日になる', () => {
+    const master = makeWeekly({
+      id: 'monthly',
+      start: new Date('2026-07-15T00:00:00Z'),
+      end: new Date('2026-07-15T01:00:00Z'),
+      rrule: 'FREQ=MONTHLY;BYMONTHDAY=15;COUNT=2',
+    });
+    const result = moveOccurrenceIn(
+      [master],
+      'monthly',
+      {
+        occurrenceStart: new Date('2026-07-15T00:00:00Z'),
+        newStart: new Date('2026-07-16T00:00:00Z'),
+        scope: 'all',
+      },
+      makeContext(),
+    );
+    expect(findById(result, 'monthly').rrule).toBe('FREQ=MONTHLY;BYMONTHDAY=16;COUNT=2');
+    expect(expandStarts(result, TOKYO, summer)).toEqual([
+      '2026-07-16T00:00:00.000Z',
+      '2026-08-16T00:00:00.000Z',
+    ]);
+  });
+
+  it('毎月第 2 火曜を第 3 金曜の日へ動かす → 毎月第 3 金曜になる', () => {
+    const master = makeWeekly({
+      id: 'monthly',
+      start: new Date('2026-07-14T00:00:00Z'), // 7/14 は第 2 火曜
+      end: new Date('2026-07-14T01:00:00Z'),
+      rrule: 'FREQ=MONTHLY;BYDAY=2TU;COUNT=2',
+    });
+    const result = moveOccurrenceIn(
+      [master],
+      'monthly',
+      {
+        occurrenceStart: new Date('2026-07-14T00:00:00Z'),
+        newStart: new Date('2026-07-17T00:00:00Z'), // 第 3 金曜
+        scope: 'all',
+      },
+      makeContext(),
+    );
+    expect(findById(result, 'monthly').rrule).toBe('FREQ=MONTHLY;BYDAY=3FR;COUNT=2');
+    expect(expandStarts(result, TOKYO, summer)).toEqual([
+      '2026-07-17T00:00:00.000Z',
+      '2026-08-21T00:00:00.000Z', // 8 月の第 3 金曜
+    ]);
+  });
+
+  it('毎年 7 月 15 日を 8 月 2 日へ動かす → 毎年 8 月 2 日になる', () => {
+    const master = makeWeekly({
+      id: 'yearly',
+      start: new Date('2026-07-15T00:00:00Z'),
+      end: new Date('2026-07-15T01:00:00Z'),
+      rrule: 'FREQ=YEARLY;BYMONTH=7;BYMONTHDAY=15;COUNT=2',
+    });
+    const result = moveOccurrenceIn(
+      [master],
+      'yearly',
+      {
+        occurrenceStart: new Date('2026-07-15T00:00:00Z'),
+        newStart: new Date('2026-08-02T00:00:00Z'),
+        scope: 'all',
+      },
+      makeContext(),
+    );
+    expect(findById(result, 'yearly')).toMatchObject({
+      start: new Date('2026-08-02T00:00:00Z'),
+      rrule: 'FREQ=YEARLY;BYMONTH=8;BYMONTHDAY=2;COUNT=2',
+    });
+  });
+
+  it('時刻を固定するルール（BYHOUR / BYMINUTE）を別の時刻へ動かす → 固定する時刻も移動先になる', () => {
+    const master = makeMaster({ rrule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0;COUNT=3' });
+    const result = moveOccurrenceIn(
+      [master],
+      'master-1',
+      {
+        occurrenceStart: new Date('2026-07-02T00:00:00Z'),
+        newStart: new Date('2026-07-02T01:30:00Z'), // 東京 10:30
+        scope: 'all',
+      },
+      makeContext(),
+    );
+    expect(findById(result, 'master-1').rrule).toBe('FREQ=DAILY;BYHOUR=10;BYMINUTE=30;COUNT=3');
+    expect(expandStarts(result)).toEqual([
+      '2026-07-01T01:30:00.000Z',
+      '2026-07-02T01:30:00.000Z',
+      '2026-07-03T01:30:00.000Z',
+    ]);
+  });
+
+  describe('曜日・日の判定に使うタイムゾーン', () => {
+    /** 毎週月曜 20:00 NY（東京では火曜 9:00）・7/6, 13, 20, 27 の 4 回。 */
+    function makeNyWeekly(): CalendarEvent {
+      return {
+        id: 'ny-weekly',
+        title: 'NY 週次',
+        start: new Date('2026-07-07T00:00:00Z'),
+        end: new Date('2026-07-07T01:00:00Z'),
+        timeZone: NY,
+        rrule: 'FREQ=WEEKLY;BYDAY=MO;COUNT=4',
+      };
+    }
+
+    it('イベントのタイムゾーンで曜日が変わる移動 → 表示タイムゾーンでは同じ日でも曜日を回す', () => {
+      // NY 月曜 20:00 → NY 火曜 1:00（東京では火曜 9:00 → 火曜 14:00 で同じ日）
+      const result = moveOccurrenceIn(
+        [makeNyWeekly()],
+        'ny-weekly',
+        {
+          occurrenceStart: new Date('2026-07-14T00:00:00Z'),
+          newStart: new Date('2026-07-14T05:00:00Z'),
+          scope: 'thisAndFollowing',
+        },
+        makeContext(),
+      );
+      expect(findById(result, 'gen-1').rrule).toBe('FREQ=WEEKLY;BYDAY=TU;COUNT=3');
+      expect(expandStarts(result)).toEqual([
+        '2026-07-07T00:00:00.000Z',
+        '2026-07-14T05:00:00.000Z',
+        '2026-07-21T05:00:00.000Z',
+        '2026-07-28T05:00:00.000Z',
+      ]);
+    });
+
+    it('イベントのタイムゾーンで曜日が変わらない移動 → 表示タイムゾーンでは日が変わっても曜日を回さない', () => {
+      // NY 月曜 20:00 → NY 月曜 9:00（東京では火曜 9:00 → 月曜 22:00 で前の日）
+      const result = moveOccurrenceIn(
+        [makeNyWeekly()],
+        'ny-weekly',
+        {
+          occurrenceStart: new Date('2026-07-14T00:00:00Z'),
+          newStart: new Date('2026-07-13T13:00:00Z'),
+          scope: 'thisAndFollowing',
+        },
+        makeContext(),
+      );
+      expect(findById(result, 'gen-1').rrule).toBe('FREQ=WEEKLY;BYDAY=MO;COUNT=3');
+      expect(expandStarts(result)).toEqual([
+        '2026-07-07T00:00:00.000Z',
+        '2026-07-13T13:00:00.000Z',
+        '2026-07-20T13:00:00.000Z',
+        '2026-07-27T13:00:00.000Z',
+      ]);
+    });
+
+    it('表示タイムゾーンより東のイベントタイムゾーン（シドニー）の毎月 1 日 → イベントのタイムゾーンの日で一致を判定する', () => {
+      // シドニー 7/1 0:30（東京ではまだ 6/30 23:30）の毎月 1 日
+      const master: CalendarEvent = {
+        id: 'sydney-monthly',
+        title: '月初',
+        start: new Date('2026-06-30T14:30:00Z'),
+        end: new Date('2026-06-30T15:30:00Z'),
+        timeZone: SYDNEY,
+        rrule: 'FREQ=MONTHLY;BYMONTHDAY=1;COUNT=2',
+      };
+      // シドニー 7/2 0:30 へ
+      const result = moveOccurrenceIn(
+        [master],
+        'sydney-monthly',
+        {
+          occurrenceStart: new Date('2026-06-30T14:30:00Z'),
+          newStart: new Date('2026-07-01T14:30:00Z'),
+          scope: 'all',
+        },
+        makeContext(),
+      );
+      expect(findById(result, 'sydney-monthly').rrule).toBe('FREQ=MONTHLY;BYMONTHDAY=2;COUNT=2');
+      expect(expandStarts(result, TOKYO, summer)).toEqual([
+        '2026-07-01T14:30:00.000Z',
+        '2026-08-01T14:30:00.000Z',
+      ]);
+    });
+  });
+
+  it('パッチが rrule を指定する → その rrule をそのまま使う', () => {
+    const result = updateEventIn(
+      [makeWeekly()],
+      'weekly',
+      {
+        start: new Date('2026-07-07T00:00:00Z'),
+        end: new Date('2026-07-07T01:00:00Z'),
+        rrule: 'FREQ=WEEKLY;BYDAY=FR;COUNT=4',
+      },
+      { occurrenceStart: new Date('2026-07-06T00:00:00Z'), scope: 'all' },
+      makeContext(),
+    );
+    expect(findById(result, 'weekly').rrule).toBe('FREQ=WEEKLY;BYDAY=FR;COUNT=4');
+  });
+
+  it('動かせない形のルール（BYSETPOS）を別の日へ動かす → 例外を投げず、ルールはそのまま残る', () => {
+    const rrule = 'FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=1;COUNT=3'; // 毎月最初の平日
+    const master = makeMaster({ rrule });
+    const result = moveOccurrenceIn(
+      [master],
+      'master-1',
+      {
+        occurrenceStart: new Date('2026-07-01T00:00:00Z'),
+        newStart: new Date('2026-07-02T00:00:00Z'),
+        scope: 'all',
+      },
+      makeContext(),
+    );
+    expect(findById(result, 'master-1')).toMatchObject({
+      start: new Date('2026-07-02T00:00:00Z'),
+      rrule,
+    });
+  });
+});
+
+describe('時間指定 ⇔ 終日の変換をシリーズへ適用する', () => {
+  /** 終日・毎日・7/1〜7/6（7/5 は除外済み）。 */
+  function makeAllDayMaster(overrides: Partial<CalendarEvent> = {}): CalendarEvent {
+    return {
+      id: 'm',
+      title: '終日',
+      start: '2026-07-01',
+      allDay: true,
+      rrule: 'FREQ=DAILY;COUNT=6',
+      exdates: ['2026-07-05'],
+      ...overrides,
+    };
+  }
+
+  /** 終日シリーズの 7/4 を変更済みのオーバーライド。 */
+  function makeAllDayOverride(): CalendarEvent {
+    return {
+      id: 'ov',
+      title: '特別回',
+      start: '2026-07-04',
+      end: '2026-07-05',
+      allDay: true,
+      recurringEventId: 'm',
+      originalStart: '2026-07-04',
+    };
+  }
+
+  it("終日 → 時間指定を 'thisAndFollowing' で適用する → 引き継ぐ EXDATE・originalStart が新しい時刻の時点になる", () => {
+    const result = updateEventIn(
+      [makeAllDayMaster(), makeAllDayOverride()],
+      'm',
+      {
+        start: new Date('2026-07-03T01:00:00Z'), // 東京 7/3 10:00
+        end: new Date('2026-07-03T02:00:00Z'),
+        allDay: false,
+      },
+      { occurrenceStart: new Date('2026-07-02T15:00:00Z'), scope: 'thisAndFollowing' },
+      makeContext(),
+    );
+    expect(findById(result, 'gen-1').exdates).toEqual([new Date('2026-07-05T01:00:00Z')]);
+    expect(findById(result, 'ov').originalStart).toEqual(new Date('2026-07-04T01:00:00Z'));
+    // 7/4 はオーバーライドの 1 件だけ、7/5 は除外のまま
+    expect(expandKeys(result)).toEqual([
+      'm@2026-06-30T15:00:00.000Z',
+      'm@2026-07-01T15:00:00.000Z',
+      'gen-1@2026-07-03T01:00:00.000Z',
+      'ov@2026-07-03T15:00:00.000Z',
+      'gen-1@2026-07-06T01:00:00.000Z',
+    ]);
+  });
+
+  it("終日 → 時間指定を 'all' で適用する → EXDATE・RDATE・originalStart が新しい時刻の時点になる", () => {
+    const result = updateEventIn(
+      [makeAllDayMaster({ rdates: ['2026-07-10'] }), makeAllDayOverride()],
+      'm',
+      {
+        start: new Date('2026-07-01T01:00:00Z'), // 東京 7/1 10:00
+        end: new Date('2026-07-01T02:00:00Z'),
+        allDay: false,
+      },
+      { occurrenceStart: new Date('2026-06-30T15:00:00Z'), scope: 'all' },
+      makeContext(),
+    );
+    const updated = findById(result, 'm');
+    expect(updated.exdates).toEqual([new Date('2026-07-05T01:00:00Z')]);
+    expect(updated.rdates).toEqual([new Date('2026-07-10T01:00:00Z')]);
+    expect(findById(result, 'ov').originalStart).toEqual(new Date('2026-07-04T01:00:00Z'));
+    expect(expandKeys(result)).toEqual([
+      'm@2026-07-01T01:00:00.000Z',
+      'm@2026-07-02T01:00:00.000Z',
+      'm@2026-07-03T01:00:00.000Z',
+      'ov@2026-07-03T15:00:00.000Z',
+      'm@2026-07-06T01:00:00.000Z',
+      'm@2026-07-10T01:00:00.000Z',
+    ]);
+  });
+
+  it("時間指定 → 終日を 'all' で適用する → EXDATE・RDATE・originalStart が日付キーになる", () => {
+    const master = makeMaster({
+      rrule: 'FREQ=DAILY;COUNT=6',
+      exdates: [new Date('2026-07-05T00:00:00Z')],
+      // シリーズの時刻（9:00）より早い時刻の臨時回（東京 7/9 6:00）も、その日の日付になる
+      rdates: [new Date('2026-07-08T21:00:00Z')],
+    });
+    const override = makeOverride({
+      id: 'ov-4',
+      start: new Date('2026-07-04T02:00:00Z'),
+      end: new Date('2026-07-04T03:00:00Z'),
+      originalStart: new Date('2026-07-04T00:00:00Z'),
+    });
+    const result = updateEventIn(
+      [master, override],
+      'master-1',
+      { start: '2026-07-01', end: '2026-07-02', allDay: true },
+      { occurrenceStart: new Date('2026-07-01T00:00:00Z'), scope: 'all' },
+      makeContext(),
+    );
+    expect(findById(result, 'master-1')).toMatchObject({
+      start: '2026-07-01',
+      end: '2026-07-02',
+      allDay: true,
+      exdates: ['2026-07-05'],
+      rdates: ['2026-07-09'],
+    });
+    expect(findById(result, 'ov-4').originalStart).toBe('2026-07-04');
+    expect(expandKeys(result)).toEqual([
+      'master-1@2026-06-30T15:00:00.000Z',
+      'master-1@2026-07-01T15:00:00.000Z',
+      'master-1@2026-07-02T15:00:00.000Z',
+      'ov-4@2026-07-04T02:00:00.000Z',
+      'master-1@2026-07-05T15:00:00.000Z',
+      'master-1@2026-07-08T15:00:00.000Z',
+    ]);
+  });
+
+  it("時間指定 → 終日を 'thisAndFollowing' で適用した後、引き継いだオーバーライドを削除する → 表示タイムゾーンが違っても同じ日が除外される", () => {
+    // イベントは東京、表示はニューヨーク
+    const master: CalendarEvent = {
+      id: 'm',
+      title: '朝会',
+      start: '2026-07-01T09:00:00',
+      end: '2026-07-01T10:00:00',
+      timeZone: TOKYO,
+      rrule: 'FREQ=DAILY;COUNT=6',
+    };
+    const override: CalendarEvent = {
+      id: 'ov',
+      title: '朝会（移動済み）',
+      start: '2026-07-05T14:00:00',
+      end: '2026-07-05T15:00:00',
+      timeZone: TOKYO,
+      recurringEventId: 'm',
+      originalStart: '2026-07-05T09:00:00',
+    };
+    const context = makeContext({ displayTimeZone: NY });
+    const converted = updateEventIn(
+      [master, override],
+      'm',
+      { start: '2026-07-03', end: '2026-07-04', allDay: true },
+      { occurrenceStart: new Date('2026-07-03T00:00:00Z'), scope: 'thisAndFollowing' },
+      context,
+    );
+    expect(findById(converted, 'ov').originalStart).toBe('2026-07-05');
+    expect(expandKeys(converted, NY)).toEqual([
+      'm@2026-07-01T00:00:00.000Z',
+      'm@2026-07-02T00:00:00.000Z',
+      'gen-1@2026-07-03T04:00:00.000Z',
+      'gen-1@2026-07-04T04:00:00.000Z',
+      'ov@2026-07-05T05:00:00.000Z',
+      'gen-1@2026-07-06T04:00:00.000Z',
+    ]);
+    const deleted = deleteEventIn(converted, 'ov', undefined, context);
+    expect(expandKeys(deleted, NY)).toEqual([
+      'm@2026-07-01T00:00:00.000Z',
+      'm@2026-07-02T00:00:00.000Z',
+      'gen-1@2026-07-03T04:00:00.000Z',
+      'gen-1@2026-07-04T04:00:00.000Z',
+      'gen-1@2026-07-06T04:00:00.000Z',
+    ]);
+  });
+
+  it('日付のみの UNTIL を持つ終日シリーズを時間指定へ変換する → UNTIL が新しい時刻まで延び、最後の日のオカレンスが残る', () => {
+    const master: CalendarEvent = {
+      id: 'm',
+      title: '終日',
+      start: '2026-07-01',
+      allDay: true,
+      rrule: 'FREQ=DAILY;UNTIL=20260704',
+    };
+    const result = updateEventIn(
+      [master],
+      'm',
+      {
+        start: new Date('2026-07-01T01:00:00Z'), // 東京 7/1 10:00
+        end: new Date('2026-07-01T02:00:00Z'),
+        allDay: false,
+      },
+      { occurrenceStart: new Date('2026-06-30T15:00:00Z'), scope: 'all' },
+      makeContext(),
+    );
+    expect(findById(result, 'm').rrule).toBe('FREQ=DAILY;UNTIL=20260704T100000Z');
+    expect(expandStarts(result)).toEqual([
+      '2026-07-01T01:00:00.000Z',
+      '2026-07-02T01:00:00.000Z',
+      '2026-07-03T01:00:00.000Z',
+      '2026-07-04T01:00:00.000Z',
+    ]);
+  });
+});
+
+describe('終日マスターのオーバーライドが持つ Date の originalStart', () => {
+  // 展開（expandEvents）と同じく「オーバーライド TZ → マスター TZ → 表示 TZ」で日付を読む。
+  // イベントはニューヨーク、表示は東京。2026-07-02T20:00Z は NY では 7/2、東京では 7/3
+  const master: CalendarEvent = {
+    id: 'ny-all-day',
+    title: '終日',
+    start: '2026-07-01',
+    allDay: true,
+    timeZone: NY,
+    rrule: 'FREQ=DAILY;COUNT=3',
+  };
+  const override: CalendarEvent = {
+    id: 'ny-all-day-ov',
+    title: '変更済み',
+    start: '2026-07-02',
+    allDay: true,
+    recurringEventId: 'ny-all-day',
+    originalStart: new Date('2026-07-02T20:00:00Z'),
+  };
+
+  it('展開は 7/2 のオカレンスをオーバーライドで置き換える', () => {
+    expect(expandKeys([master, override])).toEqual([
+      'ny-all-day@2026-06-30T15:00:00.000Z',
+      'ny-all-day-ov@2026-07-01T15:00:00.000Z',
+      'ny-all-day@2026-07-02T15:00:00.000Z',
+    ]);
+  });
+
+  it('オーバーライドを削除する → 展開が置き換えていた 7/2 が除外される', () => {
+    const result = deleteEventIn([master, override], 'ny-all-day-ov', undefined, makeContext());
+    expect(findById(result, 'ny-all-day').exdates).toEqual(['2026-07-02']);
+    expect(expandKeys(result)).toEqual([
+      'ny-all-day@2026-06-30T15:00:00.000Z',
+      'ny-all-day@2026-07-02T15:00:00.000Z',
+    ]);
+  });
+
+  it("7/2 のオカレンスを 'this' で再変更する → 既存のオーバーライドに適用され、重複して作られない", () => {
+    const result = updateEventIn(
+      [master, override],
+      'ny-all-day',
+      { title: '再変更' },
+      { occurrenceStart: new Date('2026-07-01T15:00:00Z'), scope: 'this' }, // 東京 7/2 0:00
+      makeContext(),
+    );
+    expect(result).toHaveLength(2);
+    expect(findById(result, 'ny-all-day-ov').title).toBe('再変更');
+  });
+});
+
+describe("'thisAndFollowing' の分割で残り回数がない場合", () => {
+  it('COUNT を使い切った後の RDATE で分割する → 新しいイベントは rrule を持たず、対象のオカレンスが残る', () => {
+    // 7/1〜7/3 の 3 回 + 臨時回 7/10
+    const master = makeMaster({
+      title: '旧',
+      rrule: 'FREQ=DAILY;COUNT=3',
+      rdates: [new Date('2026-07-10T00:00:00Z')],
+    });
+    const result = updateEventIn(
+      [master],
+      'master-1',
+      { title: '新' },
+      { occurrenceStart: new Date('2026-07-10T00:00:00Z'), scope: 'thisAndFollowing' },
+      makeContext(),
+    );
+    expect(Object.hasOwn(findById(result, 'gen-1'), 'rrule')).toBe(false);
+    expect(
+      result.map((event) => event.rrule ?? '').filter((rule) => rule.includes('COUNT=0')),
+    ).toEqual([]);
+    expect(expandAll(result).map((o) => `${o.event.title}@${o.start.toISOString()}`)).toEqual([
+      '旧@2026-07-01T00:00:00.000Z',
+      '旧@2026-07-02T00:00:00.000Z',
+      '旧@2026-07-03T00:00:00.000Z',
+      '新@2026-07-10T00:00:00.000Z',
+    ]);
+  });
+});
+
+describe("scope 'this' で作るオーバーライドが継承するフィールド", () => {
+  it('overlap / constraint を含む、識別と繰り返し以外のフィールドをマスターから継承する', () => {
+    const master = makeMaster({
+      overlap: false,
+      constraint: 'businessHours',
+      exdates: [new Date('2026-07-02T00:00:00Z')],
+      rdates: [new Date('2026-07-20T00:00:00Z')],
+    });
+    const result = updateEventIn(
+      [master],
+      'master-1',
+      { title: '会議（変更）' },
+      { occurrenceStart: new Date('2026-07-03T00:00:00Z'), scope: 'this' },
+      makeContext(),
+    );
+    expect(findById(result, 'gen-1')).toEqual({
+      id: 'gen-1',
+      title: '会議（変更）',
+      start: new Date('2026-07-03T00:00:00Z'),
+      end: new Date('2026-07-03T01:00:00Z'),
+      timeZone: TOKYO,
+      color: '#3b82f6',
+      location: '会議室A',
+      description: '毎朝の定例',
+      editable: true,
+      overlap: false,
+      constraint: 'businessHours',
+      extendedProps: { team: 'dev' },
+      recurringEventId: 'master-1',
+      originalStart: new Date('2026-07-03T00:00:00Z'),
+    });
+  });
+});
+
+describe("'thisAndFollowing' の対象より前にオカレンスがないシリーズ", () => {
+  // 起点（7/1 水曜）がルール（毎週金曜）に一致しないため、最初のオカレンスは 7/3
+  const firstFriday = new Date('2026-07-03T00:00:00Z');
+
+  /** 起点が水曜の「毎週金曜 9:00 JST・3 回」。 */
+  function makeFridays(overrides: Partial<CalendarEvent> = {}): CalendarEvent {
+    return makeMaster({ title: '金曜会', rrule: 'FREQ=WEEKLY;BYDAY=FR;COUNT=3', ...overrides });
+  }
+
+  it('最初のオカレンスから削除する → シリーズ全体を削除する（オカレンスのないマスターを残さない）', () => {
+    const result = deleteEventIn(
+      [makeFridays()],
+      'master-1',
+      { occurrenceStart: firstFriday, scope: 'thisAndFollowing' },
+      makeContext(),
+    );
+    expect(result).toEqual([]);
+  });
+
+  it('最初のオカレンスから更新する → 分割せず、シリーズ全体へ適用する', () => {
+    const result = updateEventIn(
+      [makeFridays()],
+      'master-1',
+      { title: '金曜会（改）' },
+      { occurrenceStart: firstFriday, scope: 'thisAndFollowing' },
+      makeContext(),
+    );
+    expect(result).toEqual([makeFridays({ title: '金曜会（改）' })]);
+  });
+
+  it('終日シリーズでも、最初のオカレンスから削除するとシリーズ全体を削除する', () => {
+    const master: CalendarEvent = {
+      id: 'all-day-fridays',
+      title: '金曜の終日',
+      start: '2026-07-01',
+      allDay: true,
+      rrule: 'FREQ=WEEKLY;BYDAY=FR;COUNT=3',
+    };
+    const result = deleteEventIn(
+      [master],
+      'all-day-fridays',
+      { occurrenceStart: new Date('2026-07-02T15:00:00Z'), scope: 'thisAndFollowing' }, // 東京 7/3 0:00
+      makeContext(),
+    );
+    expect(result).toEqual([]);
+  });
+
+  it('対象より前に RDATE のオカレンスがある → 最初のオカレンスとは扱わず、それより前を残す', () => {
+    const master = makeFridays({ rdates: [new Date('2026-07-02T00:00:00Z')] });
+    const result = deleteEventIn(
+      [master],
+      'master-1',
+      { occurrenceStart: firstFriday, scope: 'thisAndFollowing' },
+      makeContext(),
+    );
+    expect(result).toHaveLength(1);
+    expect(expandStarts(result)).toEqual(['2026-07-02T00:00:00.000Z']);
+  });
+});
+
+describe('日時フィールドの検証', () => {
+  const single: CalendarEvent = {
+    id: 'e',
+    title: '予定',
+    start: new Date('2026-07-01T00:00:00Z'),
+    end: new Date('2026-07-01T01:00:00Z'),
+  };
+
+  it.each([
+    ['start', { start: 'garbage' }, "イベント 'bad' の start が不正です: 'garbage'"],
+    [
+      'end',
+      { end: '2026-13-01T09:00:00' },
+      "イベント 'bad' の end が不正です: '2026-13-01T09:00:00'",
+    ],
+    [
+      'exdates',
+      { exdates: [new Date('2026-07-02T00:00:00Z'), 'x'] },
+      "イベント 'bad' の exdates が不正です: 'x'",
+    ],
+    ['rdates', { rdates: ['2026-07-02T25:00:00'] }, "イベント 'bad' の rdates が不正です"],
+    [
+      'originalStart',
+      { originalStart: '7/3' },
+      "イベント 'bad' の originalStart が不正です: '7/3'",
+    ],
+  ] as const)(
+    'createEventIn: 解釈できない %s → イベント ID を含む Error を投げる',
+    (_field, fields, message) => {
+      expect(() =>
+        createEventIn(
+          [],
+          { id: 'bad', title: '壊れた予定', start: new Date('2026-07-01T00:00:00Z'), ...fields },
+          makeContext(),
+        ),
+      ).toThrow(message);
+    },
+  );
+
+  it('createEventIn: 無効な Date の start → Error を投げる', () => {
+    expect(() =>
+      createEventIn([], { title: '壊れた予定', start: new Date(Number.NaN) }, makeContext()),
+    ).toThrow("イベント 'gen-1' の start が不正です");
+  });
+
+  it.each([
+    ['start', { start: 'garbage' }, "イベント 'e' の start が不正です: 'garbage'"],
+    ['end', { end: new Date(Number.NaN) }, "イベント 'e' の end が不正です"],
+    ['exdates', { exdates: ['x'] }, "イベント 'e' の exdates が不正です: 'x'"],
+    ['rdates', { rdates: ['x'] }, "イベント 'e' の rdates が不正です: 'x'"],
+    ['originalStart', { originalStart: 'x' }, "イベント 'e' の originalStart が不正です: 'x'"],
+  ] as const)(
+    'updateEventIn: 解釈できない %s のパッチ → イベント ID を含む Error を投げ、適用しない',
+    (_field, patch, message) => {
+      expect(() => updateEventIn([single], 'e', patch, undefined, makeContext())).toThrow(message);
+    },
+  );
+
+  it('updateEventIn: 値が undefined のキー（フィールドの削除） → 検証の対象にせず適用する', () => {
+    const result = updateEventIn([single], 'e', undefinedPatch('end'), undefined, makeContext());
+    expect(Object.hasOwn(findById(result, 'e'), 'end')).toBe(false);
+  });
+});
+
+describe('start だけを指定するパッチ', () => {
+  // 対象オカレンスの新しい範囲は [patch.start, オカレンスの元の終了)。元の終了が新しい開始より
+  // 後でない場合に限り、オカレンスの長さを保つ（終了 = 新しい開始 + 元の長さ）
+  const third = new Date('2026-07-03T00:00:00Z'); // 東京 7/3 9:00〜10:00（終了は 01:00Z）
+  const scopes = ['this', 'thisAndFollowing', 'all'] as const;
+
+  /** 指定した開始時刻のオカレンスの `[開始, 終了]` を ISO 文字列で返す。 */
+  function rangeStartingAt(events: readonly CalendarEvent[], start: string): string[] {
+    const found = expandAll(events).find((o) => o.start.toISOString() === start);
+    if (found === undefined) {
+      throw new Error(`テスト対象のオカレンスが見つかりません: ${start}`);
+    }
+    return [found.start.toISOString(), found.end.toISOString()];
+  }
+
+  describe.each(scopes)("scope '%s'", (scope) => {
+    it('新しい開始が元の終了より前 → 終了は元の終了のまま', () => {
+      const result = updateEventIn(
+        [makeMaster()],
+        'master-1',
+        { start: new Date('2026-07-03T00:59:00Z') },
+        { occurrenceStart: third, scope },
+        makeContext(),
+      );
+      expect(rangeStartingAt(result, '2026-07-03T00:59:00.000Z')).toEqual([
+        '2026-07-03T00:59:00.000Z',
+        '2026-07-03T01:00:00.000Z',
+      ]);
+    });
+
+    it('新しい開始が元の終了ちょうど → 元の長さ（1 時間）を保つ', () => {
+      const result = updateEventIn(
+        [makeMaster()],
+        'master-1',
+        { start: new Date('2026-07-03T01:00:00Z') },
+        { occurrenceStart: third, scope },
+        makeContext(),
+      );
+      expect(rangeStartingAt(result, '2026-07-03T01:00:00.000Z')).toEqual([
+        '2026-07-03T01:00:00.000Z',
+        '2026-07-03T02:00:00.000Z',
+      ]);
+    });
+
+    it('新しい開始が元の終了より後 → 元の長さ（1 時間）を保つ', () => {
+      const result = updateEventIn(
+        [makeMaster()],
+        'master-1',
+        { start: new Date('2026-07-03T01:30:00Z') },
+        { occurrenceStart: third, scope },
+        makeContext(),
+      );
+      expect(rangeStartingAt(result, '2026-07-03T01:30:00.000Z')).toEqual([
+        '2026-07-03T01:30:00.000Z',
+        '2026-07-03T02:30:00.000Z',
+      ]);
+    });
+
+    it('終日（2 日間）で新しい開始日が元の終了日以降 → 元の日数（2 日間）を保つ', () => {
+      // 毎週水曜から 2 日間（7/1〜7/2、7/8〜7/9、…）。7/8 の回の終了日（排他）は 7/10
+      const master: CalendarEvent = {
+        id: 'all-day',
+        title: '終日',
+        start: '2026-07-01',
+        end: '2026-07-03',
+        allDay: true,
+        rrule: 'FREQ=WEEKLY;COUNT=3',
+      };
+      const target = { occurrenceStart: new Date('2026-07-07T15:00:00Z'), scope }; // 東京 7/8 0:00
+      const context = makeContext();
+      // 元の終了日より前（7/9）: 終了日は 7/10 のまま（1 日間になる）
+      expect(
+        rangeStartingAt(
+          updateEventIn([master], 'all-day', { start: '2026-07-09' }, target, context),
+          '2026-07-08T15:00:00.000Z',
+        ),
+      ).toEqual(['2026-07-08T15:00:00.000Z', '2026-07-09T15:00:00.000Z']);
+      // 元の終了日ちょうど（7/10）: 2 日間を保ち 7/12 まで
+      expect(
+        rangeStartingAt(
+          updateEventIn([master], 'all-day', { start: '2026-07-10' }, target, context),
+          '2026-07-09T15:00:00.000Z',
+        ),
+      ).toEqual(['2026-07-09T15:00:00.000Z', '2026-07-11T15:00:00.000Z']);
+    });
+  });
+
+  it("9:00〜9:30 のシリーズを 'thisAndFollowing' で 10:00 へ動かす → 新シリーズは 10:00〜10:30 になる", () => {
+    const master: CalendarEvent = {
+      id: 'm',
+      title: '短い定例',
+      start: '2026-07-01T09:00:00',
+      end: '2026-07-01T09:30:00',
+      timeZone: TOKYO,
+      rrule: 'FREQ=DAILY;COUNT=5',
+    };
+    const result = updateEventIn(
+      [master],
+      'm',
+      { start: '2026-07-03T10:00:00' },
+      { occurrenceStart: third, scope: 'thisAndFollowing' },
+      makeContext(),
+    );
+    expect(findById(result, 'gen-1').start).toBe('2026-07-03T10:00:00');
+    expect(
+      expandAll(result)
+        .filter((o) => o.eventId === 'gen-1')
+        .map((o) => [o.start.toISOString(), o.end.toISOString()]),
+    ).toEqual([
+      ['2026-07-03T01:00:00.000Z', '2026-07-03T01:30:00.000Z'],
+      ['2026-07-04T01:00:00.000Z', '2026-07-04T01:30:00.000Z'],
+      ['2026-07-05T01:00:00.000Z', '2026-07-05T01:30:00.000Z'],
+    ]);
+  });
+
+  it.each([
+    ['マスターの ID + 本来の開始時刻', 'master-1', new Date('2026-07-03T00:00:00Z')],
+    ['オーバーライドの ID', 'ov-3', new Date('2026-07-03T02:00:00Z')],
+  ] as const)(
+    "オーバーライド済みのオカレンス（%s）を 'this' で終了以降へ動かす → オーバーライドの長さを保つ",
+    (_label, id, occurrenceStart) => {
+      // ov-3 は 11:00〜12:00（02:00Z〜03:00Z）。新しい開始は 12:00
+      const result = updateEventIn(
+        [makeMaster(), makeOverride()],
+        id,
+        { start: new Date('2026-07-03T03:00:00Z') },
+        { occurrenceStart, scope: 'this' },
+        makeContext(),
+      );
+      expect(findById(result, 'ov-3')).toEqual(
+        makeOverride({
+          start: new Date('2026-07-03T03:00:00Z'),
+          end: new Date('2026-07-03T04:00:00Z'),
+        }),
+      );
+    },
+  );
+});
+
+describe('シリーズの移動で動かす日時値の表記', () => {
+  // 動かした値は元の値と同じ表記で保つ（オフセットなしの日時文字列は文字列のまま、Date は Date のまま、
+  // 終日の日付キーは日付キーのまま）
+  const third = new Date('2026-07-03T00:00:00Z'); // 東京 7/3 9:00
+  /** 対象オカレンス（7/3 9:00〜10:00）を 10:00〜11:00 へ動かすパッチ。 */
+  const oneHourLater = { start: '2026-07-03T10:00:00', end: '2026-07-03T11:00:00' };
+
+  /** 毎朝 9:00〜10:00（東京の現地時刻の文字列）・7/1〜7/5。7/4 は除外、7/10 は臨時回。 */
+  function makeLocalStringMaster(): CalendarEvent {
+    return {
+      id: 'local',
+      title: '朝会',
+      start: '2026-07-01T09:00:00',
+      end: '2026-07-01T10:00:00',
+      timeZone: TOKYO,
+      rrule: 'FREQ=DAILY;COUNT=5',
+      exdates: ['2026-07-04T09:00:00'],
+      rdates: ['2026-07-10T09:00:00'],
+    };
+  }
+
+  /** 7/5 のオカレンスを 14:00 へ移動済みのオーバーライド。 */
+  function makeLocalStringOverride(): CalendarEvent {
+    return {
+      id: 'local-ov',
+      title: '朝会（移動済み）',
+      start: '2026-07-05T14:00:00',
+      end: '2026-07-05T15:00:00',
+      timeZone: TOKYO,
+      recurringEventId: 'local',
+      originalStart: '2026-07-05T09:00:00',
+    };
+  }
+
+  it("オフセットなしの日時文字列を 'thisAndFollowing' で動かす → EXDATE・RDATE・originalStart は同じ表記のまま動く", () => {
+    const result = updateEventIn(
+      [makeLocalStringMaster(), makeLocalStringOverride()],
+      'local',
+      oneHourLater,
+      { occurrenceStart: third, scope: 'thisAndFollowing' },
+      makeContext(),
+    );
+    expect(findById(result, 'gen-1')).toMatchObject({
+      start: '2026-07-03T10:00:00',
+      end: '2026-07-03T11:00:00',
+      exdates: ['2026-07-04T10:00:00'],
+      rdates: ['2026-07-10T10:00:00'],
+    });
+    expect(findById(result, 'local-ov').originalStart).toBe('2026-07-05T10:00:00');
+    expect(expandKeys(result)).toEqual([
+      'local@2026-07-01T00:00:00.000Z',
+      'local@2026-07-02T00:00:00.000Z',
+      'gen-1@2026-07-03T01:00:00.000Z',
+      'local-ov@2026-07-05T05:00:00.000Z',
+      'gen-1@2026-07-10T01:00:00.000Z',
+    ]);
+  });
+
+  it("オフセットなしの日時文字列を 'all' で動かす → start・end・EXDATE・RDATE・originalStart は同じ表記のまま動く", () => {
+    const result = updateEventIn(
+      [makeLocalStringMaster(), makeLocalStringOverride()],
+      'local',
+      oneHourLater,
+      { occurrenceStart: third, scope: 'all' },
+      makeContext(),
+    );
+    expect(findById(result, 'local')).toEqual({
+      ...makeLocalStringMaster(),
+      start: '2026-07-01T10:00:00',
+      end: '2026-07-01T11:00:00',
+      exdates: ['2026-07-04T10:00:00'],
+      rdates: ['2026-07-10T10:00:00'],
+    });
+    expect(findById(result, 'local-ov')).toEqual({
+      ...makeLocalStringOverride(),
+      originalStart: '2026-07-05T10:00:00',
+    });
+  });
+
+  it('表記の異なる値が混ざった EXDATE → Date は Date、オフセットなしは現地時刻の文字列、オフセット付きは UTC の文字列になる', () => {
+    const master = makeMaster({
+      rrule: 'FREQ=DAILY;COUNT=5',
+      exdates: [
+        new Date('2026-07-02T00:00:00Z'),
+        '2026-07-03T09:00:00',
+        '2026-07-04T09:00:00+09:00',
+        '2026-07-05T00:00:00Z',
+      ],
+    });
+    const result = moveOccurrenceIn(
+      [master],
+      'master-1',
+      {
+        occurrenceStart: new Date('2026-07-01T00:00:00Z'),
+        newStart: new Date('2026-07-01T01:00:00Z'),
+        scope: 'all',
+      },
+      makeContext(),
+    );
+    expect(findById(result, 'master-1').exdates).toEqual([
+      new Date('2026-07-02T01:00:00Z'),
+      '2026-07-03T10:00:00',
+      '2026-07-04T01:00:00.000Z',
+      '2026-07-05T01:00:00.000Z',
+    ]);
+    expect(expandStarts(result)).toEqual(['2026-07-01T01:00:00.000Z']);
+  });
+
+  it('DST 開始をまたぐ現地時刻の文字列（ニューヨーク） → 切替後の値も現地時刻で同じだけ動く', () => {
+    // 毎朝 9:00 NY・3/6〜3/10。3/8 に夏時間へ切り替わる。切替後の 3/9 は除外済み
+    const master: CalendarEvent = {
+      id: 'ny',
+      title: 'NY 朝会',
+      start: '2026-03-06T09:00:00',
+      end: '2026-03-06T10:00:00',
+      timeZone: NY,
+      rrule: 'FREQ=DAILY;COUNT=5',
+      exdates: ['2026-03-09T09:00:00'],
+    };
+    // 切替前の 3/7 9:00 EST（14:00Z）を 10:00 EST（15:00Z）へ
+    const result = moveOccurrenceIn(
+      [master],
+      'ny',
+      {
+        occurrenceStart: new Date('2026-03-07T14:00:00Z'),
+        newStart: new Date('2026-03-07T15:00:00Z'),
+        scope: 'all',
+      },
+      makeContext(),
+    );
+    expect(findById(result, 'ny')).toMatchObject({
+      start: '2026-03-06T10:00:00',
+      end: '2026-03-06T11:00:00',
+      exdates: ['2026-03-09T10:00:00'],
+    });
+    const march = {
+      start: new Date('2026-03-01T00:00:00Z'),
+      end: new Date('2026-04-01T00:00:00Z'),
+    };
+    expect(expandStarts(result, TOKYO, march)).toEqual([
+      '2026-03-06T15:00:00.000Z',
+      '2026-03-07T15:00:00.000Z',
+      '2026-03-08T14:00:00.000Z',
+      '2026-03-10T14:00:00.000Z',
+    ]);
+  });
+
+  it('終日シリーズの Date の EXDATE・originalStart を日単位で動かす → Date のまま、移動先の日の 0:00 になる', () => {
+    const master: CalendarEvent = {
+      id: 'all-day',
+      title: '終日',
+      start: '2026-07-01',
+      allDay: true,
+      rrule: 'FREQ=DAILY;COUNT=5',
+      exdates: [new Date('2026-07-01T15:00:00Z')], // 東京 7/2 0:00
+    };
+    const override: CalendarEvent = {
+      id: 'all-day-ov',
+      title: '変更済み',
+      start: '2026-07-20',
+      allDay: true,
+      recurringEventId: 'all-day',
+      originalStart: new Date('2026-07-03T15:00:00Z'), // 東京 7/4 0:00
+    };
+    const result = updateEventIn(
+      [master, override],
+      'all-day',
+      { start: '2026-07-03', end: '2026-07-04' }, // 7/1 のオカレンスを 2 日後ろへ
+      { occurrenceStart: new Date('2026-06-30T15:00:00Z'), scope: 'all' },
+      makeContext(),
+    );
+    expect(findById(result, 'all-day').exdates).toEqual([new Date('2026-07-03T15:00:00Z')]); // 東京 7/4
+    expect(findById(result, 'all-day-ov').originalStart).toEqual(new Date('2026-07-05T15:00:00Z')); // 東京 7/6
+    // 7/3〜7/7 のうち 7/4 は除外、7/6 はオーバーライド（7/20 へ移動済み）
+    expect(expandKeys(result)).toEqual([
+      'all-day@2026-07-02T15:00:00.000Z',
+      'all-day@2026-07-04T15:00:00.000Z',
+      'all-day@2026-07-06T15:00:00.000Z',
+      'all-day-ov@2026-07-19T15:00:00.000Z',
+    ]);
   });
 });

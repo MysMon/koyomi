@@ -36,8 +36,8 @@ const occurrences = calendar.getOccurrences({
 // occurrences は 7/1・7/2・7/3 の 3 回（DTSTART = start の 2026-07-01T09:00 JST）
 ```
 
-不正な RRULE（`FREQ` の欠落や不正な値など）を指定して `createEvent` を呼ぶと
-例外が投げられます。
+不正な RRULE（`FREQ` の欠落や不正な値、1 未満の `INTERVAL`、0 以上の整数でない
+`COUNT` など）を指定して `createEvent` を呼ぶと例外が投げられます。
 
 ```ts
 import { createCalendar } from '@koyomi-cal/react';
@@ -323,7 +323,7 @@ import type {
   TimeZoneId,
   Weekday,
 } from '@koyomi-cal/react';
-import { dateFromKey, dateKeyInZone, getWallClock, useRecurrenceRuleEditor, weekdayInZone } from '@koyomi-cal/react';
+import { addDaysInZone, dateFromKey, dateKeyInZone, getWallClock, useRecurrenceRuleEditor, weekdayInZone } from '@koyomi-cal/react';
 import { type ReactElement, useEffect, useId, useRef } from 'react';
 
 /** 繰り返し頻度 select の選択肢一覧。 */
@@ -557,7 +557,9 @@ function RecurrenceEndFields(props: RecurrenceEndFieldsProps): ReactElement {
                 if (value === '') {
                   return;
                 }
-                onChange({ type: 'until', until: dateFromKey(value, timeZone) });
+                // 選んだ日のオカレンスまで含めるため、その日の終わりを終了にする
+                const nextDay = addDaysInZone(dateFromKey(value, timeZone), 1, timeZone);
+                onChange({ type: 'until', until: new Date(nextDay.getTime() - 1) });
               }}
             />
           )}
@@ -881,9 +883,11 @@ expandRecurrence({
 - **`BYMONTH`**: 対象月による絞り込み
 - **`BYWEEKNO`**: ISO 8601 の週番号（`WKST=MO` が前提）。ISO 週 1 の月曜が前年 12 月に属する年もその年の週として正しく展開されます
 - **`BYSETPOS`**: `BYDAY` 等が生成した候補集合内での順序選択（正負・複数値の指定も可）。例えば `BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1` は「月内の最終平日」を表します
-- **`BYHOUR`** / **`BYMINUTE`** / **`BYSECOND`**: 時刻による絞り込み
+- **`BYHOUR`** / **`BYMINUTE`** / **`BYSECOND`**: 時刻による絞り込み。`FREQ=HOURLY` / `MINUTELY` / `SECONDLY` で、開始時刻から `INTERVAL` 刻みに進んでも指定の時・分・秒に一致しない組み合わせ（例: 10:00 開始の `FREQ=HOURLY;INTERVAL=2;BYHOUR=9`）は、オカレンスを 1 件も生成しません（エラーにはなりません）
 - **`WKST`**: 週の開始曜日（既定 `MO`）。`INTERVAL` を伴う `WEEKLY` の週境界に影響します（[週の開始曜日（weekStartsOn）と WKST](#週の開始曜日weekstartsonと-wkst) 参照）
-- **`COUNT`** / **`UNTIL`**: 終了条件（両者は排他。`UNTIL` の現地時刻としての解釈は [タイムゾーンとの関係](#タイムゾーンとの関係) 参照）
+- **`COUNT`** / **`UNTIL`**: 終了条件（両者は排他。`UNTIL` の現地時刻としての解釈は [タイムゾーンとの関係](#タイムゾーンとの関係) 参照）。`COUNT` は 0 以上の整数で、`COUNT=0` はオカレンスを 1 件も生成しません
+
+開始時刻の秒未満（ミリ秒）は、`FREQ` によらずすべてのオカレンスで維持されます。`UNTIL` は秒単位の値のため、ミリ秒を持つ開始時刻と秒単位で同時刻の `UNTIL` は、その時刻のオカレンスを含みません（オカレンスの方が `UNTIL` より後になるため）。
 
 これは「繰り返しルールエディタ（構造化状態での編集）」節で説明した構造化編集の対応範囲（`FREQ=DAILY/WEEKLY/MONTHLY/YEARLY`・`INTERVAL`・`BYDAY`・`BYMONTHDAY`（単一値）・`COUNT`/`UNTIL` のみ）より広いものです。エディタの対応範囲外の RRULE（`BYSETPOS`・`BYMONTH`・`BYYEARDAY`・`BYWEEKNO` などを含むもの）は `parseRecurrenceRule` が `kind: 'unsupported'` として元の文字列をそのまま保持し構造化編集の対象外にしますが、展開そのもの（`getOccurrences` を含む表示・移動・削除などカレンダー全体の基盤）は上記の範囲内であれば正しく行われます。ICS インポートなどで外部からこれらの RRULE を持つ予定を取り込んだ場合も、オカレンスの展開・操作は通常どおり機能し、構造化エディタでの再編集のみが対応外になります。
 
@@ -897,6 +901,12 @@ expandRecurrence({
 
 - `occurrenceStart` — 対象オカレンスの**本来の**開始時刻。既にオーバーライド済みのオカレンスの場合は、移動・変更される前の元の開始時刻（`originalStart`）を渡す（オーバーライドで移動済みの現在の開始時刻ではない点に注意）
 - `scope` — `'this'`（この予定のみ）/ `'thisAndFollowing'`（これ以降のすべて）/ `'all'`（すべて）
+
+スコープを指定した `updateEvent` では、`patch` の `start` / `end` / `allDay` はどのスコープでも
+**対象オカレンスの新しい範囲**を表します。`start` だけを指定した場合、終了は対象オカレンスの
+元の終了のままで、元の終了が新しい開始より後でないときに限り元の長さを保ちます（終了 =
+新しい開始 + 元の長さ。オーバーライドを直接変更する場合も同じです）。`'thisAndFollowing'` / `'all'` では、
+対象オカレンスが動いた分だけシリーズが動きます（[シリーズを動かすパッチ](#シリーズを動かすパッチ) 参照）。
 
 単発イベント（`rrule` も `recurringEventId` も持たないイベント）に対して `target` を
 明示的に渡しても無視され、`updateEvent` は `patch` をそのまま適用し、`deleteEvent` は
@@ -957,8 +967,9 @@ calendar.updateEvent(override!.id, { title: '朝会（社内向け）' });
 `id` にオーバーライド自身の ID を渡した場合、`scope: 'this'`（または
 `target` 省略）は**そのオーバーライドを直接変更**します。一方 `scope:
 'thisAndFollowing'` / `'all'` を指定すると**親シリーズに対して適用**され、
-`'thisAndFollowing'` の分割点にはそのオーバーライドの `originalStart`
-が使われます。
+対象オカレンスにはそのオーバーライドの `originalStart` が使われます
+（`'thisAndFollowing'` の分割点、およびシリーズを動かす量の基準になります。
+オーバーライド自身の `start` / `end` は変わりません）。
 
 ### scope: 'thisAndFollowing' — これ以降のすべて
 
@@ -966,21 +977,24 @@ calendar.updateEvent(override!.id, { title: '朝会（社内向け）' });
 **新しい繰り返しイベント（新しい ID）として分割**します。`COUNT` が
 指定されている場合は消化済み回数を差し引いた値を新シリーズに引き継ぎます
 （消化済み回数は RRULE 由来のオカレンスだけを数え、`rdates` による臨時回は
-数えません）。分割の起点オカレンスが既にオーバーライド済みの場合、パッチで
-`end` を指定しない限り、そのオーバーライドの長さが新シリーズの予定の長さに
-なります。
-対象オカレンス以降（`>=`）の EXDATE・オーバーライドは新シリーズに付け替えられます。
-パッチが開始日時を変える場合、付け替えられる EXDATE・RDATE とオーバーライドの
-`originalStart` も同じ現地時刻差（終日は同じ日数）だけ移動し、除外・置換が
+数えません。`COUNT` の回数を使い切った後の臨時回で分割した場合のように残りの回数が
+ないときは、新しいイベントは `rrule` を持ちません）。新シリーズの予定の長さは、パッチで
+`start` / `end` を指定しない限りマスターの予定の長さになります。分割の起点オカレンスが既に
+オーバーライド済みでも、そのオーバーライドの開始・長さは引き継ぎません（ドラッグ＆ドロップに
+よる移動は、動かしたオカレンスの長さを保つ `end` をパッチに含めます）。
+対象オカレンス以降（`>=`）の EXDATE・RDATE・オーバーライドは新シリーズに付け替えられます。
+パッチが対象オカレンスの開始日時を変える場合、付け替えられる EXDATE・RDATE とオーバーライドの
+`originalStart`、新シリーズの `UNTIL` も同じ現地時刻差（終日は同じ日数）だけ移動し、除外・置換が
 新シリーズの対応するオカレンスに効き続けます（オーバーライド自身の
-`start` / `end` は変わりません）。
+`start` / `end` は変わりません。[シリーズを動かすパッチ](#シリーズを動かすパッチ) 参照）。
 
 対象オカレンスが `rdates` 由来（RRULE のパターン外の臨時回）の場合も同様に
 分割でき、新シリーズの起点（`INTERVAL` などの位相の基準）はその分割点になります。
 分割点ちょうどの RDATE は新シリーズの `start` が表すため引き継がれません。
 
-**対象が最初のオカレンスの場合は `'all'` と同じ扱い**になり、シリーズ分割は
-起きません。ICS の `RECURRENCE-ID;RANGE=THISANDFUTURE` インポートも同じ意味論でシリーズを
+**対象が最初のオカレンスの場合（対象より前にオカレンスがない場合）は `'all'` と同じ扱い**に
+なり、シリーズ分割は起きません。`start` が RRULE に一致せず、最初のオカレンスが `start` より
+後にあるシリーズで、その最初のオカレンスを対象にした場合も同じです。ICS の `RECURRENCE-ID;RANGE=THISANDFUTURE` インポートも同じ意味論でシリーズを
 分割します（詳細は [iCalendar（ICS）入出力: シリーズ分割](./ics.md#シリーズ分割recurrence-idrangethisandfuture) を参照）。
 
 ```ts
@@ -1063,8 +1077,16 @@ const newSeries = events.find((e) => e.id !== 'standup' && e.recurringEventId ==
 
 ### scope: 'all' — すべて
 
-マスターのイベント自体を直接変更します。既存のオーバーライドはそのまま
-維持されます。
+シリーズ全体を変更します。`title` などの日時以外のフィールドは、マスターのイベントに
+そのまま適用されます。`start` / `end` / `allDay` は対象オカレンス（`occurrenceStart`）の
+新しい範囲として扱われ、対象オカレンスが動いた分だけシリーズ全体が動きます
+（[シリーズを動かすパッチ](#シリーズを動かすパッチ) 参照）。対象が最初のオカレンスなら、
+マスターの `start` / `end` はパッチの値そのものになります。既存のオーバーライドはそのまま
+維持されます（シリーズを動かした場合は、置き換える対象を指す `originalStart` だけが
+シリーズに追従します）。
+
+`target` を省略した `updateEvent(id, patch)` は、対象オカレンスを基準にした読み替えを行わず、
+マスターのフィールドをパッチの値でそのまま置き換えます。
 
 ```ts
 import { createCalendar } from '@koyomi-cal/react';
@@ -1094,7 +1116,59 @@ const events = calendar.getEvents();
 // events.find(e => e.id === 'standup').title === '朝会（改称）'
 // 既存のオーバーライドは維持される: 
 // events.find(e => e.recurringEventId === 'standup').title === '朝会（7/2 特別回）'
+
+// 7/3 のオカレンス（9:00）を 10:00 へ動かすと、シリーズ全体が 1 時間後ろへ動く
+calendar.updateEvent(
+  'standup',
+  { start: '2026-07-03T10:00:00' },
+  { occurrenceStart: new Date('2026-07-03T00:00:00Z'), scope: 'all' },
+);
+// calendar.getEvents().find(e => e.id === 'standup').start === '2026-07-01T10:00:00'
 ```
+
+### シリーズを動かすパッチ
+
+`'thisAndFollowing'` / `'all'` のパッチが対象オカレンスの開始日時を変える場合、対象オカレンスが
+動いた分（イベントのタイムゾーンにおける現地時刻の差。終日は日数）だけ、シリーズ
+（`'thisAndFollowing'` では新シリーズ、`'all'` ではシリーズ全体）のすべてのオカレンスが動きます。
+DST の切り替えをまたぐシリーズでも、各オカレンスは現地時刻で同じだけ動きます。
+
+シリーズに付随する次の値も同じだけ動き、除外・置換は対応するオカレンスに効き続けます。
+
+- `exdates` / `rdates`
+- オーバーライドの `originalStart`（オーバーライド自身の `start` / `end` は変わりません）
+- RRULE の `UNTIL`
+
+動かした値は元の値と同じ表記になります（`Date` は `Date`、オフセットなしの日時文字列は
+オフセットなしの日時文字列、日付のみの文字列は日付のみの文字列。オフセット付きの日時文字列は
+UTC の日時文字列になります）。
+
+日・曜日・時刻を固定する RRULE の部分は、次の形に限り移動に合わせて書き換えられます。
+
+| RRULE の形 | 書き換え |
+| --- | --- |
+| `FREQ=WEEKLY` の `BYDAY`（`MO,WE` のような序数なしの曜日） | 動かした日数だけ、すべての曜日をずらす（`INTERVAL` が 2 以上の場合は、移動で週の境界（`WKST`）をまたぐ曜日とまたがない曜日が混ざらないときに限る） |
+| `FREQ=MONTHLY` の単一の `BYMONTHDAY`（正の値で、対象オカレンスの日と一致するもの） | 移動先の日にする |
+| `FREQ=MONTHLY` の単一の序数付き `BYDAY`（`2TU` / `-1FR` など、対象オカレンスと一致するもの） | 移動先の日付の「第 n 何曜日」にする（月末から数える指定は月末から数えたまま） |
+| `FREQ=YEARLY` の単一の `BYMONTH` + 単一の `BYMONTHDAY`（対象オカレンスの月日と一致するもの） | 移動先の月日にする |
+| 単一値の `BYHOUR` / `BYMINUTE` / `BYSECOND`（対象オカレンスの時刻と一致するもの） | 移動先の時・分・秒にする |
+| `FREQ=HOURLY` / `MINUTELY` / `SECONDLY` の `BYHOUR`（時間単位の移動） | すべての値を同じ時間数だけずらす |
+
+これ以外の形（`BYSETPOS`・`BYWEEKNO`・`BYYEARDAY`、複数の `BYMONTHDAY`、月末から数える
+`BYMONTHDAY`、複数の序数付き `BYDAY`、`FREQ=DAILY` の `BYDAY` など）を含む RRULE は、
+書き換えられる部分も含めて元のまま残ります（`UNTIL` だけが動きます）。この場合、RRULE は
+元の日・曜日・時刻を指したままになるため、移動後の RRULE をパッチの `rrule` に指定して
+ください。パッチが `rrule` / `exdates` / `rdates` を含む場合は、その値がそのまま使われ、
+移動に合わせた書き換えは行われません。
+
+月・年単位の周期（`FREQ=MONTHLY` / `YEARLY`）は月によって日数が異なるため、オカレンスを別の月へ
+またいで動かすと、同じ日数だけ動かした `start`・`exdates`・`rdates`・`originalStart` が、移動後の
+シリーズのオカレンスの日と数日ずれることがあります（`'all'` で最初以外のオカレンスを動かしたときに、
+対象オカレンスが移動先の日付からずれる、最初のオカレンスが 1 か月後ろになる、など）。
+
+時間指定 ⇔ 終日を切り替えるパッチ（`allDay` の変更）では、シリーズに付随する `exdates` /
+`rdates` / `originalStart` も切り替え後の形に書き換えられます（終日へは日付のみの文字列、
+時間指定へは新しい開始時刻を持つ `Date`）。
 
 ### 削除のスコープ
 
@@ -1106,8 +1180,8 @@ const events = calendar.getEvents();
   ライド済みのオカレンスの場合は、そのオーバーライドを取り除いて元オカレンスの EXDATE
   に追加する
 - `scope: 'thisAndFollowing'` — 対象オカレンスの直前で繰り返しを打ち切り、対象
-  オカレンス以降のオーバーライド・EXDATE を取り除く。対象が最初のオカレンスなら
-  繰り返し全体を削除する
+  オカレンス以降のオーバーライド・EXDATE・RDATE を取り除く。対象が最初のオカレンスなら
+  （対象より前にオカレンスがなければ）繰り返し全体を削除する
 
 `id` にオーバーライドの ID を渡した場合、`scope: 'this'`（または `target`
 省略）は**そのオーバーライドを取り除き、元オカレンス（`originalStart`）を親の
@@ -1288,6 +1362,12 @@ const starts = expandRecurrence({
 
 `UNTIL` を指定する際は、打ち切りたいオカレンスの**イベント TZ での現地時刻**を
 `YYYYMMDDTHHMMSSZ` 形式でそのまま書く、と考えると分かりやすいです。
+
+オカレンスの現地時刻が DST の切り替えに当たる日は、
+[存在しない時刻・曖昧な時刻の解決規則](./timezones.md#存在しない時刻曖昧な時刻の解決規則dst)
+に従います。存在しない時刻は直後の実在する時刻に繰り上げられ、2 回現れる時刻は早い方に
+なります。シリーズの開始が 2 回現れる時刻の 2 回目（切替後）にある場合は、初回のオカレンスが
+その開始時刻そのものになります。
 
 ## 関連ページ
 

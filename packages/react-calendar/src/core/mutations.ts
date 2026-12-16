@@ -14,10 +14,24 @@
  *   既にオーバーライド済みのオカレンスへの再変更は、そのオーバーライドに直接適用する。
  * - **これ以降（`thisAndFollowing`）** — 元の繰り返しを対象オカレンスの直前で打ち切り
  *   （UNTIL 設定）、対象オカレンス以降を新しい繰り返しイベントとして分割する。
- *   `COUNT` は消化済み回数を差し引いて引き継ぐ。対象オカレンス以降の
- *   オーバーライド・EXDATE は新イベントに付け替える。
- *   対象が最初のオカレンスの場合は「すべての予定」と同じ扱いになる。
- * - **すべて（`all`）** — 元イベント自体を変更する。既存のオーバーライドは維持される。
+ *   `COUNT` は消化済み回数を差し引いて引き継ぐ（残りがなければ新イベントは `rrule` を
+ *   持たない）。対象オカレンス以降のオーバーライド・EXDATE・RDATE は新イベントに付け替える。
+ *   対象より前にオカレンスがない場合は「すべての予定」と同じ扱いになる。
+ * - **すべて（`all`）** — シリーズ全体を変更する。既存のオーバーライドは維持される。
+ *
+ * ## 繰り返しのスコープにおける日時のパッチ
+ *
+ * どのスコープでも、patch の `start` / `end` / `allDay` は「対象オカレンスの新しい範囲」を表す。
+ *
+ * - `start` だけを指定した場合、終了は対象オカレンスの元の終了のまま。元の終了が新しい開始より
+ *   後でないときだけ、オカレンスの元の長さを保つ（終了 = 新しい開始 + 元の長さ）
+ * - `thisAndFollowing` / `all` では、対象オカレンスが動いた分（イベントのタイムゾーンの
+ *   現地時刻の差。終日は日数）だけシリーズ全体が動く。EXDATE・RDATE・オーバーライドの
+ *   `originalStart`・`UNTIL` も同じだけ動かし、曜日・日・時刻を固定する RRULE の部分は
+ *   {@link shiftRRule} が扱える形に限って書き換える。patch が `rrule` / `exdates` /
+ *   `rdates` を含む場合は、その値をそのまま使う
+ * - 時間指定 ⇔ 終日の変換では、引き継ぐ EXDATE・RDATE・`originalStart` を変換後の形
+ *   （終日は日付キー、時間指定は絶対時刻）へ書き換える
  *
  * ## パッチ適用規則
  *
@@ -26,12 +40,19 @@
  * 変更しない。この規則は {@link applyPatch} として実装されている。
  */
 
-import { countOccurrencesBefore, normalizeRRuleString, truncateRRule } from './recurrence';
+import { resolveOverrideOriginalStart } from './expansion';
+import {
+  countOccurrencesBefore,
+  fromFakeUTC,
+  normalizeRRuleString,
+  previousOccurrenceStart,
+  truncateRRule,
+} from './recurrence';
+import { shiftRRule } from './rrule-shift';
 import {
   addDaysInZone,
   dateFromKey,
   dateKeyInZone,
-  fromWallClock,
   getWallClock,
   isValidTimeZone,
   parseDateValue,
@@ -111,6 +132,9 @@ const REQUIRED_KEYS: ReadonlySet<string> = new Set(['id', 'title', 'start']);
 
 /** RRULE 文字列中の COUNT パラメータ（大文字小文字を区別しない）。 */
 const COUNT_PATTERN = /COUNT=(\d+)/i;
+
+/** 日時文字列の末尾のオフセット（`Z` または `±hh:mm`）。 */
+const OFFSET_SUFFIX_PATTERN = /(?:Z|[+-]\d{2}:\d{2})$/;
 
 /**
  * イベントにパッチを適用した新しいイベントを返す。
@@ -252,32 +276,38 @@ function parseOriginalStart(
     return null;
   }
   // originalStart はマスターのオカレンスを指すため、終日かどうかの解釈も
-  // オーバーライド自身ではなくマスターの区分に従う（expansion.ts の展開時と同じ。
-  // 時間指定の繰り返しを終日化したオーバーライドでも時刻として解釈する）
-  return parseDateValue(
-    event.originalStart,
-    resolveTimeZone(event, context, master),
-    (master ?? event).allDay ?? false,
-  );
+  // オーバーライド自身ではなくマスターの区分に従う（時間指定の繰り返しを終日化した
+  // オーバーライドでも時刻として解釈する）。展開（expansion.ts）と同じ関数で読む
+  return resolveOverrideOriginalStart({
+    override: event,
+    originalStart: event.originalStart,
+    master,
+    displayTimeZone: context.displayTimeZone,
+  }).start;
 }
 
 /**
  * 終日マスターに属するオーバーライドの本来の日付キーを返す。
  *
- * 内部生成する `originalStart` は日付キー文字列だが、既存データとの互換のため
- * `Date` も受け付ける。`Date` は {@link EventOccurrence.originalStart} と同じ
- * 「表示タイムゾーンへ投影済みの 0:00」として日付キーを取り出す。
+ * `originalStart` は展開（expansion.ts）と同じ {@link resolveOverrideOriginalStart} で読む
+ * （日付キー文字列はそのまま、`Date` は「オーバーライド TZ → マスター TZ → 表示 TZ」の
+ * 順で最初に定まるタイムゾーンにおける日付）。`originalStart` を持たない場合は現在の開始で代用する。
  */
 function overrideAllDayAnchorKey(
   event: CalendarEvent,
   context: MutationReadContext,
   master: CalendarEvent,
 ): string {
-  if (event.originalStart instanceof Date) {
-    return dateKeyInZone(event.originalStart, context.displayTimeZone);
-  }
   if (event.originalStart !== undefined) {
-    return allDayKeyFromValue(event.originalStart, resolveTimeZone(event, context, master));
+    const resolved = resolveOverrideOriginalStart({
+      override: event,
+      originalStart: event.originalStart,
+      master,
+      displayTimeZone: context.displayTimeZone,
+    });
+    return resolved.allDay
+      ? resolved.key
+      : dateKeyInZone(resolved.start, resolveTimeZone(event, context, master));
   }
   if (event.allDay === true) {
     return allDayKeyFromValue(event.start, resolveTimeZone(event, context, master));
@@ -409,25 +439,228 @@ function wallMsInZone(instant: Date, timeZone: TimeZoneId): number {
 }
 
 /**
- * 絶対時刻を、指定タイムゾーンの現地時刻基準で `wallDeltaMs` ミリ秒だけ平行移動する。
+ * シリーズの日時値の読み方。
  *
- * DST を跨いでも現地時刻の差が保たれる（シリーズ分割で付け替える EXDATE・RDATE・
- * `originalStart` を、新シリーズの各オカレンスと同じだけ動かすために使う）。
+ * 終日シリーズは日付キー、時間指定シリーズは絶対時刻で各オカレンスを識別する。
+ * `timeZone` は日時文字列・`Date` を現地の日付・時刻として読むためのタイムゾーン。
  */
-function shiftInZone(instant: Date, wallDeltaMs: number, timeZone: TimeZoneId): Date {
-  const shifted = new Date(wallMsInZone(instant, timeZone) + wallDeltaMs);
-  return fromWallClock(
-    {
-      year: shifted.getUTCFullYear(),
-      month: shifted.getUTCMonth() + 1,
-      day: shifted.getUTCDate(),
-      hours: shifted.getUTCHours(),
-      minutes: shifted.getUTCMinutes(),
-      seconds: shifted.getUTCSeconds(),
-      milliseconds: shifted.getUTCMilliseconds(),
+interface SeriesFrame {
+  /** 終日シリーズか。 */
+  allDay: boolean;
+  /** 日時値の解釈に使うタイムゾーン。 */
+  timeZone: TimeZoneId;
+}
+
+/** イベントが表すシリーズの日時値の読み方を返す。 */
+function frameOf(event: CalendarEvent, context: MutationReadContext): SeriesFrame {
+  return { allDay: event.allDay ?? false, timeZone: resolveTimeZone(event, context) };
+}
+
+/** RRULE の評価に使うタイムゾーン（終日は日付キー演算用の基準タイムゾーン）。 */
+function ruleZoneOf(frame: SeriesFrame): TimeZoneId {
+  return frame.allDay ? DATE_KEY_ZONE : frame.timeZone;
+}
+
+/**
+ * シリーズ内の日時値（`start` / EXDATE / RDATE）を、オカレンスの前後・一致を比べるための
+ * 時点へ変換する。時間指定は絶対時刻、終日は日付キーを基準タイムゾーンの 0:00 に置いた時刻。
+ * RRULE の評価（{@link ruleZoneOf} のタイムゾーン）にもこの時点をそのまま使う。
+ */
+function seriesPoint(value: Date | string, frame: SeriesFrame): Date {
+  return frame.allDay
+    ? dateFromKey(allDayKeyFromValue(value, frame.timeZone), DATE_KEY_ZONE)
+    : parseDateValue(value, frame.timeZone, false);
+}
+
+/** 操作対象のオカレンス（表示上の開始時刻）を {@link seriesPoint} と同じ時点へ変換する。 */
+function targetPoint(
+  occurrenceStart: Date,
+  frame: SeriesFrame,
+  context: MutationReadContext,
+): Date {
+  return frame.allDay
+    ? dateFromKey(targetAllDayKey(occurrenceStart, context), DATE_KEY_ZONE)
+    : occurrenceStart;
+}
+
+/** オーバーライドが置き換える元オカレンスを {@link seriesPoint} と同じ時点へ変換する。 */
+function overrideAnchorPoint(
+  event: CalendarEvent,
+  master: CalendarEvent,
+  frame: SeriesFrame,
+  context: MutationReadContext,
+): Date {
+  return frame.allDay
+    ? dateFromKey(overrideAllDayAnchorKey(event, context, master), DATE_KEY_ZONE)
+    : overrideAnchor(event, context, master);
+}
+
+/** 時点の現地日時を、UTC の成分に載せたミリ秒として返す（終日は日付キーの 0:00）。 */
+function pointWallMs(point: Date, frame: SeriesFrame): number {
+  return frame.allDay ? point.getTime() : wallMsInZone(point, frame.timeZone);
+}
+
+/** 現地日時のミリ秒を、その日の 0:00 へ切り捨てる。 */
+function floorToDayMs(wallMs: number): number {
+  return Math.floor(wallMs / DAY_MS) * DAY_MS;
+}
+
+/** 2 桁ゼロ埋め。 */
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+/**
+ * 絶対時刻を、元の値（`like`）と同じ表記の日時値にする。
+ *
+ * - `Date`（および元の値がない場合）— `Date`
+ * - オフセットなしの日時文字列 — `timeZone` の現地時刻を表すオフセットなしの日時文字列
+ *   （`'YYYY-MM-DDTHH:mm:ss'`。ミリ秒があれば小数秒を付ける）
+ * - 日付のみの文字列 — 現地の 0:00 ちょうどなら日付のみ、そうでなければオフセットなしの日時文字列
+ * - オフセット付きの日時文字列 — UTC（`Z`）の日時文字列
+ */
+function formatInstantLike(
+  instant: Date,
+  like: Date | string | undefined,
+  timeZone: TimeZoneId,
+): Date | string {
+  if (typeof like !== 'string') {
+    return instant;
+  }
+  if (OFFSET_SUFFIX_PATTERN.test(like)) {
+    return instant.toISOString();
+  }
+  const wall = getWallClock(instant, timeZone);
+  const key = dateKeyInZone(instant, timeZone);
+  const atMidnight =
+    wall.hours === 0 && wall.minutes === 0 && wall.seconds === 0 && wall.milliseconds === 0;
+  const fraction = wall.milliseconds === 0 ? '' : `.${String(wall.milliseconds).padStart(3, '0')}`;
+  const text =
+    !like.includes('T') && atMidnight
+      ? key
+      : `${key}T${pad2(wall.hours)}:${pad2(wall.minutes)}:${pad2(wall.seconds)}${fraction}`;
+  // 秋の DST 切替で 2 回現れる現地時刻の遅い方は、オフセットなしの文字列では表せない
+  return parseDateValue(text, timeZone, false).getTime() === instant.getTime() ? text : instant;
+}
+
+/**
+ * シリーズ全体の移動。対象オカレンスの移動を、シリーズ内のすべての日時値へ及ぼす。
+ *
+ * 移動量は対象オカレンスの現地日時の差で、移動後の値は移動後のシリーズの読み方
+ * （終日は日付、時間指定は絶対時刻）に合う値にする。「すべて」の変更と「これ以降」の分割が、
+ * `start`・EXDATE・RDATE・オーバーライドの `originalStart`・RRULE を同じだけ動かすために共有する。
+ *
+ * 動かした値は元の値と同じ表記で表す（{@link SeriesShift.formatPoint}）。時間指定 ⇔ 終日の
+ * 変換では元の表記を保てないため、終日へは日付キー、時間指定へは `Date` にする。
+ */
+interface SeriesShift {
+  /** 移動も読み方の変更もなく、値を書き換える必要がない。 */
+  readonly identity: boolean;
+  /**
+   * 移動後のシリーズの時点（{@link seriesPoint} と同じ形）を、元の値（`like`）と同じ表記の
+   * 日時値にする。`zone` はその値を読むタイムゾーン（省略時は移動後のシリーズのタイムゾーン）。
+   *
+   * - 終日のまま: 日付キー文字列は日付キー、`Date` は `zone` におけるその日の 0:00 の `Date`
+   * - 時間指定のまま: {@link formatInstantLike}
+   */
+  formatPoint: (point: Date, like?: Date | string, zone?: TimeZoneId) => Date | string;
+  /**
+   * 移動前のシリーズの時点を、移動後のシリーズの日時値へ変換する
+   * （`like` / `zone` は {@link SeriesShift.formatPoint} と同じ）。
+   */
+  mapPoint: (point: Date, like?: Date | string, zone?: TimeZoneId) => Date | string;
+  /** 移動前のシリーズの日時値を、移動後のシリーズの日時値へ変換する（書き換え不要なら同じ値を返す）。 */
+  mapValue: (value: Date | string) => Date | string;
+  /** 日時値の一覧を変換する（変換後に同じ文字列になった値は 1 つにまとめる）。 */
+  mapValues: (values: readonly (Date | string)[]) => (Date | string)[];
+  /**
+   * RRULE を移動に合わせて書き換える（{@link shiftRRule}）。
+   * `seriesStart` は移動前のシリーズの起点（省略時は対象オカレンス自身が起点）。
+   */
+  shiftRule: (rrule: string, seriesStart?: Date) => string;
+}
+
+/**
+ * {@link SeriesShift} を作る。
+ *
+ * @param from - 移動前のシリーズの読み方
+ * @param to - 移動後のシリーズの読み方
+ * @param fromWallMs - 対象オカレンスの移動前の現地日時（{@link pointWallMs}）
+ * @param toWallMs - 対象オカレンスの移動後の現地日時（{@link pointWallMs}）
+ */
+function createSeriesShift(
+  from: SeriesFrame,
+  to: SeriesFrame,
+  fromWallMs: number,
+  toWallMs: number,
+): SeriesShift {
+  const identity =
+    from.allDay === to.allDay && from.timeZone === to.timeZone && fromWallMs === toWallMs;
+  const dayDeltaMs = floorToDayMs(toWallMs) - floorToDayMs(fromWallMs);
+  const formatPoint = (
+    point: Date,
+    like?: Date | string,
+    zone: TimeZoneId = to.timeZone,
+  ): Date | string => {
+    if (to.allDay) {
+      const key = dateKeyInZone(point, DATE_KEY_ZONE);
+      return from.allDay && like instanceof Date ? dateFromKey(key, zone) : key;
+    }
+    return from.allDay ? point : formatInstantLike(point, like, zone);
+  };
+  const mapPoint = (point: Date, like?: Date | string, zone?: TimeZoneId): Date | string => {
+    const wallMs = pointWallMs(point, from);
+    const moved = to.allDay
+      ? // 終日へは「その値の現地の日付 + 動かした日数」で移す。時刻の差をそのまま足すと、
+        // シリーズの時刻より早い時刻の値（臨時回の RDATE など）が前日の日付になってしまう
+        new Date(floorToDayMs(wallMs) + dayDeltaMs)
+      : // 現地時刻の差で平行移動する（DST をまたいでも、各オカレンスと同じだけ動く）
+        fromFakeUTC(new Date(wallMs + (toWallMs - fromWallMs)), to.timeZone);
+    return formatPoint(moved, like, zone);
+  };
+  const mapValue = (value: Date | string): Date | string =>
+    identity ? value : mapPoint(seriesPoint(value, from), value);
+  return {
+    identity,
+    formatPoint,
+    mapPoint,
+    mapValue,
+    mapValues: (values) => {
+      const mapped: (Date | string)[] = [];
+      for (const value of values) {
+        const next = mapValue(value);
+        if (!identity && typeof next === 'string' && mapped.includes(next)) {
+          continue;
+        }
+        mapped.push(next);
+      }
+      return mapped;
     },
-    timeZone,
-  );
+    shiftRule: (rrule, seriesStart) =>
+      shiftRRule(
+        rrule,
+        new Date(fromWallMs),
+        new Date(toWallMs),
+        new Date(seriesStart === undefined ? fromWallMs : pointWallMs(seriesStart, from)),
+      ),
+  };
+}
+
+/**
+ * オーバーライドの `originalStart` を、シリーズの移動に追従させた値を返す。
+ *
+ * 元の `originalStart` と同じ表記にする。読むタイムゾーンは展開と同じ
+ * 「オーバーライド TZ → （移動後の）マスター TZ → 表示 TZ」。
+ *
+ * @param anchor - 移動前の元オカレンス（{@link overrideAnchorPoint}）
+ */
+function shiftedOriginalStart(
+  event: CalendarEvent,
+  anchor: Date,
+  shift: SeriesShift,
+  toFrame: SeriesFrame,
+): Date | string {
+  return shift.mapPoint(anchor, event.originalStart, event.timeZone ?? toFrame.timeZone);
 }
 
 /** `id` のイベントに patch を適用した新しい配列を返す。 */
@@ -440,32 +673,107 @@ function mapPatch(
 }
 
 /**
+ * オカレンス（またはオカレンスを表すイベント）へ patch を適用する。
+ *
+ * {@link applyPatch} に、`start` だけを指定した patch の扱いを加えたもの。終了は元の値の
+ * ままだが、元の終了が新しい開始より後でない場合は元の長さを保つ（終了 = 新しい開始 +
+ * 元の長さ）。終日かどうかが同時に変わって元の長さを引き継げない場合は `end` を外し、
+ * 既定の長さに任せる。
+ *
+ * @param base - patch 適用前のオカレンス（`start` / `end` が対象オカレンスの範囲）
+ * @param master - `base` がオーバーライドの場合の親イベント（タイムゾーンの解釈に使う）
+ */
+function applyOccurrencePatch(
+  base: CalendarEvent,
+  patch: CalendarEventPatch,
+  context: MutationReadContext,
+  master?: CalendarEvent,
+): CalendarEvent {
+  const patched = applyPatch(base, patch);
+  if (patch.start === undefined || Object.hasOwn(patch, 'end') || patched.end === undefined) {
+    return patched;
+  }
+  const timeZone = resolveTimeZone(patched, context, master);
+  const allDay = patched.allDay ?? false;
+  const keepsKind = (base.allDay ?? false) === allDay;
+  const { end: _staleEnd, ...withoutEnd } = patched;
+  if (allDay) {
+    const startKey = allDayKeyFromValue(patched.start, timeZone);
+    if (allDayKeyFromValue(patched.end, timeZone) > startKey) {
+      return patched;
+    }
+    const days = keepsKind ? occurrenceDayCount(base, context, master) : 0;
+    return days > 0 ? { ...withoutEnd, end: addDaysToKey(startKey, days) } : withoutEnd;
+  }
+  const startTime = parseDateValue(patched.start, timeZone, false).getTime();
+  if (parseDateValue(patched.end, timeZone, false).getTime() > startTime) {
+    return patched;
+  }
+  const durationMs = keepsKind ? occurrenceDurationMs(base, context, master) : 0;
+  return durationMs > 0 ? { ...withoutEnd, end: new Date(startTime + durationMs) } : withoutEnd;
+}
+
+/**
+ * マスターを「指定した時点のオカレンス 1 回分」として表したイベントを返す。
+ *
+ * `start` はその時点、`end` は開始＋マスターのオカレンス 1 回分の長さ（マスターが `end` を
+ * 持つ場合のみ）。patch が表す「対象オカレンスの新しい範囲」を求める土台に使う。
+ */
+function occurrenceView(
+  master: CalendarEvent,
+  point: Date,
+  frame: SeriesFrame,
+  context: MutationReadContext,
+): CalendarEvent {
+  if (frame.allDay) {
+    const startKey = dateKeyInZone(point, DATE_KEY_ZONE);
+    const view: CalendarEvent = { ...master, start: startKey };
+    if (master.end !== undefined) {
+      view.end = addDaysToKey(startKey, occurrenceDayCount(master, context));
+    }
+    return view;
+  }
+  const view: CalendarEvent = { ...master, start: new Date(point.getTime()) };
+  if (master.end !== undefined) {
+    view.end = new Date(point.getTime() + occurrenceDurationMs(master, context));
+  }
+  return view;
+}
+
+/**
  * 分割後の新シリーズが引き継ぐ RRULE を作る。
  *
  * `COUNT` があれば消化済み回数（分割点より前のオカレンス数）を差し引いた値に置き換え、
- * それ以外（`UNTIL` など）は元の文字列をそのまま返す。
+ * それ以外（`UNTIL` など）は元の文字列をそのまま返す。残り回数がない場合（`COUNT` を
+ * 使い切った後の RDATE で分割したとき）は、引き継ぐルールがないので `undefined` を返す。
  */
 function remainingRRule(
   rrule: string,
   dtstart: Date,
   timeZone: TimeZoneId,
   splitPoint: Date,
-): string {
+): string | undefined {
   const match = COUNT_PATTERN.exec(rrule);
   if (match === null || match[1] === undefined) {
     // COUNT なし: UNTIL などの終了条件はそのまま引き継ぐ
     return rrule;
   }
   const consumed = countOccurrencesBefore({ rrule, dtstart, timeZone, before: splitPoint });
+  const remaining = Number(match[1]) - consumed;
+  if (remaining <= 0) {
+    return undefined;
+  }
   // COUNT は RRULE 内で一意のパラメータなので、文字列置換で安全に更新できる
-  return rrule.replace(COUNT_PATTERN, `COUNT=${Number(match[1]) - consumed}`);
+  return rrule.replace(COUNT_PATTERN, `COUNT=${remaining}`);
 }
 
 /**
- * マスターの表示系フィールドを継承したオーバーライドイベントを構築する。
+ * マスターのフィールドを継承したオーバーライドイベントを構築する。
  *
- * `rrule` / `exdates` は継承しない。`start` は `patch.start`（なければオカレンスの開始）、
- * `end` は `patch.end`（なければオカレンスの開始＋マスターのオカレンス 1 回分の長さ）になる。
+ * 識別（`id` / `recurringEventId` / `originalStart`）・繰り返し（`rrule` / `exdates` /
+ * `rdates`）・日時（`start` / `end`）以外のフィールドは、すべてマスターから継承する。
+ * `start` は `patch.start`（なければオカレンスの開始）、`end` は `patch.end`（なければ
+ * オカレンスの開始＋マスターのオカレンス 1 回分の長さ。{@link applyOccurrencePatch}）になる。
  */
 function buildOverride(
   master: CalendarEvent,
@@ -473,56 +781,39 @@ function buildOverride(
   occurrenceStart: Date,
   context: MutationContext,
 ): CalendarEvent {
-  const base: CalendarEvent = (() => {
-    if (master.allDay === true) {
-      const startKey = targetAllDayKey(occurrenceStart, context);
-      return {
-        id: context.generateId(),
-        title: master.title,
-        start: startKey,
-        end: addDaysToKey(startKey, occurrenceDayCount(master, context)),
-        recurringEventId: master.id,
-        originalStart: startKey,
-      };
-    }
-    return {
-      id: context.generateId(),
-      title: master.title,
-      start: new Date(occurrenceStart.getTime()),
-      end: new Date(occurrenceStart.getTime() + occurrenceDurationMs(master, context)),
+  const {
+    id: _id,
+    start: _start,
+    end: _end,
+    rrule: _rrule,
+    exdates: _exdates,
+    rdates: _rdates,
+    recurringEventId: _recurringEventId,
+    originalStart: _originalStart,
+    ...inherited
+  } = master;
+  const id = context.generateId();
+  if (master.allDay === true) {
+    const startKey = targetAllDayKey(occurrenceStart, context);
+    const base: CalendarEvent = {
+      ...inherited,
+      id,
+      start: startKey,
+      end: addDaysToKey(startKey, occurrenceDayCount(master, context)),
       recurringEventId: master.id,
-      originalStart: new Date(occurrenceStart.getTime()),
+      originalStart: startKey,
     };
-  })();
-  // 表示系フィールドの継承（存在するもののみコピーする）
-  if (master.allDay !== undefined) {
-    base.allDay = master.allDay;
+    return applyOccurrencePatch(base, patch, context, master);
   }
-  if (master.timeZone !== undefined) {
-    base.timeZone = master.timeZone;
-  }
-  if (master.color !== undefined) {
-    base.color = master.color;
-  }
-  if (master.resourceId !== undefined) {
-    base.resourceId = master.resourceId;
-  }
-  if (master.resourceIds !== undefined) {
-    base.resourceIds = master.resourceIds;
-  }
-  if (master.location !== undefined) {
-    base.location = master.location;
-  }
-  if (master.description !== undefined) {
-    base.description = master.description;
-  }
-  if (master.editable !== undefined) {
-    base.editable = master.editable;
-  }
-  if (master.extendedProps !== undefined) {
-    base.extendedProps = master.extendedProps;
-  }
-  return applyPatch(base, patch);
+  const base: CalendarEvent = {
+    ...inherited,
+    id,
+    start: new Date(occurrenceStart.getTime()),
+    end: new Date(occurrenceStart.getTime() + occurrenceDurationMs(master, context)),
+    recurringEventId: master.id,
+    originalStart: new Date(occurrenceStart.getTime()),
+  };
+  return applyOccurrencePatch(base, patch, context, master);
 }
 
 /**
@@ -539,208 +830,259 @@ function updateThisOccurrence(
 ): CalendarEvent[] {
   const existing = findOverrideFor(events, master, occurrenceStart, context);
   if (existing !== undefined) {
-    return mapPatch(events, existing.id, patch);
+    return events.map((event) =>
+      event.id === existing.id ? applyOccurrencePatch(event, patch, context, master) : event,
+    );
   }
   return [...events, buildOverride(master, patch, occurrenceStart, context)];
 }
 
-/** 終日 RRULE シリーズを日付キー基準で「これ以降」に分割する。 */
-function splitAllDaySeries(
-  events: readonly CalendarEvent[],
+/**
+ * シリーズ全体を動かした後のマスターの `start` / `end` を、patch 適用済みの対象オカレンス
+ * （`probe`）から求める。対象が最初のオカレンスでない場合に使う。
+ *
+ * - `start` — マスターの起点を、対象オカレンスと同じだけ動かした値
+ * - `end` — 対象オカレンスの新しい長さを、動かした起点に足した値。対象オカレンスが動かず
+ *   patch が `end` も含まない場合は、マスターの `end` をそのまま保つ
+ *
+ * どちらもマスターの元の値と同じ表記にする（{@link SeriesShift.formatPoint}）。
+ */
+function moveSeriesRange(
+  probe: CalendarEvent,
   master: CalendarEvent,
-  rrule: string,
   patch: CalendarEventPatch,
-  splitPoint: Date,
-  context: MutationContext,
-): CalendarEvent[] {
-  const timeZone = resolveTimeZone(master, context);
-  const masterStartKey = allDayKeyFromValue(master.start, timeZone);
-  const splitKey = targetAllDayKey(splitPoint, context);
-  if (splitKey === masterStartKey) {
-    return mapPatch(events, master.id, patch);
+  shift: SeriesShift,
+  toFrame: SeriesFrame,
+  context: MutationReadContext,
+): CalendarEvent {
+  const { end: _targetEnd, ...withoutEnd } = probe;
+  const start = shift.mapValue(master.start);
+  const moved: CalendarEvent = { ...withoutEnd, start };
+  if (probe.end === undefined) {
+    return moved;
   }
-
-  // patch が開始日を動かす場合、付け替える EXDATE・RDATE・オーバーライドの
-  // originalStart も同じ暦日数だけ移動して、除外・置換の対応を保つ。
-  // 移動量は「開始を分割点に置いたマスターへ patch を適用した結果」から求める
-  const probe = applyPatch({ ...master, start: splitKey }, patch);
-  const probeKey = allDayKeyFromValue(probe.start, resolveTimeZone(probe, context));
-  const dayDelta = Math.round(
-    (dateFromKey(probeKey, DATE_KEY_ZONE).getTime() -
-      dateFromKey(splitKey, DATE_KEY_ZONE).getTime()) /
-      DAY_MS,
-  );
-  /** 引き継ぐ日付値を新シリーズの日付へ移動する（移動がなければそのまま）。 */
-  const shiftKey = (value: Date | string): Date | string =>
-    dayDelta === 0 ? value : addDaysToKey(allDayKeyFromValue(value, timeZone), dayDelta);
-
-  const oldExdates: (Date | string)[] = [];
-  const movedExdates: (Date | string)[] = [];
-  for (const exdate of master.exdates ?? []) {
-    if (allDayKeyFromValue(exdate, timeZone) < splitKey) {
-      oldExdates.push(exdate);
-    } else {
-      movedExdates.push(shiftKey(exdate));
-    }
+  if (shift.identity && !Object.hasOwn(patch, 'end')) {
+    return master.end === undefined ? moved : { ...moved, end: master.end };
   }
-  const oldRdates: (Date | string)[] = [];
-  const movedRdates: (Date | string)[] = [];
-  for (const rdate of master.rdates ?? []) {
-    const key = allDayKeyFromValue(rdate, timeZone);
-    if (key < splitKey) {
-      oldRdates.push(rdate);
-    } else if (key > splitKey) {
-      movedRdates.push(shiftKey(rdate));
-    }
-    // 分割点ちょうどの RDATE は新シリーズの start が表すため引き継がない
-    // （patch で日付を変えたとき、元の日に重複したオカレンスが残るのを防ぐ）
+  // マスターが end を持たない場合は、patch が指定した end の表記に合わせる
+  const like = master.end ?? probe.end;
+  if (toFrame.allDay) {
+    const endKey = addDaysToKey(
+      allDayKeyFromValue(start, toFrame.timeZone),
+      occurrenceDayCount(probe, context),
+    );
+    return { ...moved, end: shift.formatPoint(dateFromKey(endKey, DATE_KEY_ZONE), like) };
   }
-
-  const recurrenceStart = dateFromKey(masterStartKey, DATE_KEY_ZONE);
-  const recurrenceSplit = dateFromKey(splitKey, DATE_KEY_ZONE);
-  const truncated = truncateRRule({
-    rrule,
-    dtstart: recurrenceStart,
-    timeZone: DATE_KEY_ZONE,
-    until: recurrenceSplit,
-  });
-  const oldMaster = withRdates(withExdates({ ...master, rrule: truncated }, oldExdates), oldRdates);
-
-  const newId = context.generateId();
-  const base = withRdates(
-    withExdates(
-      {
-        ...master,
-        id: newId,
-        start: splitKey,
-        rrule: remainingRRule(rrule, recurrenceStart, DATE_KEY_ZONE, recurrenceSplit),
-      },
-      movedExdates,
-    ),
-    movedRdates,
-  );
-  if (master.end !== undefined) {
-    base.end = addDaysToKey(splitKey, occurrenceDayCount(master, context));
-  }
-  const created = applyPatch(base, patch);
-
-  // 分割点以降（>=）のオーバーライドは新シリーズに付け替える。
-  // patch が開始日を動かした場合は originalStart も同じ日数だけ移動して、
-  // 新シリーズのオカレンスとの置換の対応を保つ（オーバーライド自身の start/end は変えない）
-  const reassigned = events.map((event) => {
-    if (event.id === master.id) {
-      return oldMaster;
-    }
-    if (event.recurringEventId !== master.id) {
-      return event;
-    }
-    const anchorKey = overrideAllDayAnchorKey(event, context, master);
-    if (anchorKey < splitKey) {
-      return event;
-    }
-    return dayDelta === 0
-      ? { ...event, recurringEventId: newId }
-      : { ...event, recurringEventId: newId, originalStart: addDaysToKey(anchorKey, dayDelta) };
-  });
-  return [...reassigned, created];
+  const startTime = parseDateValue(start, toFrame.timeZone, false).getTime();
+  const end = new Date(startTime + occurrenceDurationMs(probe, context));
+  return { ...moved, end: shift.formatPoint(end, like) };
 }
 
 /**
- * `scope: 'thisAndFollowing'` の更新（シリーズ分割）。
+ * シリーズ全体（`scope: 'all'`、および対象より前にオカレンスがない `'thisAndFollowing'`）へ
+ * patch を適用する。
  *
- * - 分割点が最初のオカレンス（dtstart と一致）なら `'all'` と同じ扱い
+ * patch の `start` / `end` / `allDay` は対象オカレンスの新しい範囲を表す。対象オカレンスが
+ * 動いた分だけ、マスターの `start`・EXDATE・RDATE・オーバーライドの `originalStart`・RRULE を
+ * 動かす（{@link SeriesShift}）。オーバーライド自身の `start` / `end` は変えない。
+ *
+ * - patch が `start` / `end` / `allDay` のいずれも含まない場合は、マスターへそのまま適用する
+ * - 対象がマスターの起点（`start`）と一致する場合、`start` / `end` は patch の値がそのまま入る
+ * - patch が `rrule` / `exdates` / `rdates` を含む場合は、その値をそのまま使う
+ */
+function patchWholeSeries(
+  events: readonly CalendarEvent[],
+  master: CalendarEvent,
+  patch: CalendarEventPatch,
+  occurrenceStart: Date,
+  context: MutationReadContext,
+): CalendarEvent[] {
+  if (
+    !Object.hasOwn(patch, 'start') &&
+    !Object.hasOwn(patch, 'end') &&
+    !Object.hasOwn(patch, 'allDay')
+  ) {
+    return mapPatch(events, master.id, patch);
+  }
+  const fromFrame = frameOf(master, context);
+  const startPoint = seriesPoint(master.start, fromFrame);
+  const target = targetPoint(occurrenceStart, fromFrame, context);
+  const targetsStart = target.getTime() === startPoint.getTime();
+  const probe = applyOccurrencePatch(
+    targetsStart ? master : occurrenceView(master, target, fromFrame, context),
+    patch,
+    context,
+  );
+  const toFrame = frameOf(probe, context);
+  const shift = createSeriesShift(
+    fromFrame,
+    toFrame,
+    pointWallMs(target, fromFrame),
+    pointWallMs(seriesPoint(probe.start, toFrame), toFrame),
+  );
+
+  let updated = targetsStart
+    ? probe
+    : moveSeriesRange(probe, master, patch, shift, toFrame, context);
+  if (!shift.identity) {
+    if (!Object.hasOwn(patch, 'exdates')) {
+      updated = withExdates(updated, shift.mapValues(master.exdates ?? []));
+    }
+    if (!Object.hasOwn(patch, 'rdates')) {
+      updated = withRdates(updated, shift.mapValues(master.rdates ?? []));
+    }
+    if (!Object.hasOwn(patch, 'rrule') && master.rrule !== undefined) {
+      updated = { ...updated, rrule: shift.shiftRule(master.rrule, startPoint) };
+    }
+  }
+  return events.map((event) => {
+    if (event.id === master.id) {
+      return updated;
+    }
+    if (shift.identity || event.recurringEventId !== master.id) {
+      return event;
+    }
+    // 置き換える対象（originalStart）だけをシリーズに追従させる
+    const anchor = overrideAnchorPoint(event, master, fromFrame, context);
+    return { ...event, originalStart: shiftedOriginalStart(event, anchor, shift, toFrame) };
+  });
+}
+
+/**
+ * 分割点より前にシリーズのオカレンスがないか（対象が最初のオカレンスか）を判定する。
+ *
+ * マスターの起点（`start`）と一致する場合に加えて、起点がルールに一致せず最初のオカレンスが
+ * 起点より後にあるシリーズで、その最初のオカレンスを指した場合も該当する。
+ */
+function isFirstOccurrence(
+  master: CalendarEvent,
+  frame: SeriesFrame,
+  startPoint: Date,
+  splitPoint: Date,
+): boolean {
+  const splitTime = splitPoint.getTime();
+  if (splitTime === startPoint.getTime()) {
+    return true;
+  }
+  if ((master.rdates ?? []).some((rdate) => seriesPoint(rdate, frame).getTime() < splitTime)) {
+    return false;
+  }
+  if (master.rrule === undefined) {
+    // RDATE のみのシリーズは起点自身がオカレンスになる
+    return startPoint.getTime() > splitTime;
+  }
+  return (
+    previousOccurrenceStart({
+      rrule: master.rrule,
+      dtstart: startPoint,
+      timeZone: ruleZoneOf(frame),
+      before: splitPoint,
+    }) === null
+  );
+}
+
+/**
+ * `scope: 'thisAndFollowing'` の更新（シリーズ分割）。RRULE のシリーズ・RDATE のみの
+ * シリーズ、終日・時間指定のいずれにも使う。
+ *
+ * - 分割点より前にオカレンスがなければ `'all'` と同じ扱い（{@link patchWholeSeries}）
  * - 旧シリーズは分割点の直前で UNTIL 打ち切り（patch は適用しない）
- * - 新シリーズは分割点から始まり、`COUNT` は残数を引き継ぎ、patch を適用する
- * - 分割点以降（`>=`）の EXDATE・RDATE とオーバーライドは新シリーズに付け替える
- * - 付け替えは `recurringEventId` の変更のみで、オーバーライド自身の内容には patch を適用しない
- *   （分割点ちょうどのオカレンスが既にオーバーライドされている場合、その内容を保ったまま新シリーズへ移る）
+ * - 新シリーズは分割点から始まり、`COUNT` は残数を引き継ぎ（残りがなければ `rrule` を
+ *   持たない）、patch を適用する
+ * - 分割点以降（`>=`）の EXDATE・RDATE とオーバーライドは新シリーズに付け替える。
+ *   patch が対象オカレンスを動かす場合・終日かどうかを変える場合は、付け替える値と
+ *   新シリーズの RRULE も同じだけ動かす（{@link SeriesShift}）
+ * - オーバーライドの付け替えは `recurringEventId`（と、動かす場合の `originalStart`）の変更のみで、
+ *   オーバーライド自身の内容には patch を適用しない（分割点ちょうどのオカレンスが既に
+ *   オーバーライドされている場合、その内容を保ったまま新シリーズへ移る）
  */
 function splitSeries(
   events: readonly CalendarEvent[],
   master: CalendarEvent,
-  rrule: string,
   patch: CalendarEventPatch,
-  splitPoint: Date,
+  occurrenceStart: Date,
   context: MutationContext,
 ): CalendarEvent[] {
-  if (master.allDay === true) {
-    return splitAllDaySeries(events, master, rrule, patch, splitPoint, context);
+  const fromFrame = frameOf(master, context);
+  const ruleZone = ruleZoneOf(fromFrame);
+  const startPoint = seriesPoint(master.start, fromFrame);
+  const splitPoint = targetPoint(occurrenceStart, fromFrame, context);
+  if (isFirstOccurrence(master, fromFrame, startPoint, splitPoint)) {
+    return patchWholeSeries(events, master, patch, occurrenceStart, context);
   }
-  const masterStart = parseStart(master, context);
-  if (splitPoint.getTime() === masterStart.getTime()) {
-    return mapPatch(events, master.id, patch);
-  }
-
-  const timeZone = resolveTimeZone(master, context);
-  const allDay = master.allDay ?? false;
   const splitTime = splitPoint.getTime();
 
-  // patch が開始時刻を動かす場合、付け替える EXDATE・RDATE・オーバーライドの
-  // originalStart も同じ現地時刻差で平行移動して、除外・置換の対応を保つ。
-  // 移動量は「開始を分割点に置いたマスターへ patch を適用した結果」から求める
-  const probeStart = parseStart(
-    applyPatch({ ...master, start: new Date(splitTime) }, patch),
+  // 「開始を分割点に置いたマスター」へ patch を適用した結果が、新シリーズの土台になる。
+  // 対象オカレンスが動いた分だけ、付け替える値も動かす
+  const probe = applyOccurrencePatch(
+    occurrenceView(master, splitPoint, fromFrame, context),
+    patch,
     context,
   );
-  const wallDelta = wallMsInZone(probeStart, timeZone) - wallMsInZone(splitPoint, timeZone);
-  /** 引き継ぐ日時値を新シリーズの時刻へ平行移動する（移動がなければそのまま）。 */
-  const shiftValue = (value: Date | string): Date | string =>
-    wallDelta === 0
-      ? value
-      : shiftInZone(parseDateValue(value, timeZone, allDay), wallDelta, timeZone);
+  const toFrame = frameOf(probe, context);
+  const shift = createSeriesShift(
+    fromFrame,
+    toFrame,
+    pointWallMs(splitPoint, fromFrame),
+    pointWallMs(seriesPoint(probe.start, toFrame), toFrame),
+  );
 
   // EXDATE を分割点で振り分ける（分割点ちょうどは新シリーズへ）
   const oldExdates: (Date | string)[] = [];
   const movedExdates: (Date | string)[] = [];
   for (const exdate of master.exdates ?? []) {
-    const time = parseDateValue(exdate, timeZone, allDay).getTime();
-    if (time < splitTime) {
-      oldExdates.push(exdate);
-    } else {
-      movedExdates.push(shiftValue(exdate));
-    }
+    (seriesPoint(exdate, fromFrame).getTime() < splitTime ? oldExdates : movedExdates).push(exdate);
   }
-
   // RDATE も EXDATE と対称に分割点で振り分ける（分割点より後は新シリーズへ）
   const oldRdates: (Date | string)[] = [];
   const movedRdates: (Date | string)[] = [];
   for (const rdate of master.rdates ?? []) {
-    const time = parseDateValue(rdate, timeZone, allDay).getTime();
+    const time = seriesPoint(rdate, fromFrame).getTime();
     if (time < splitTime) {
       oldRdates.push(rdate);
     } else if (time > splitTime) {
-      movedRdates.push(shiftValue(rdate));
+      movedRdates.push(rdate);
     }
     // 分割点ちょうどの RDATE は新シリーズの start が表すため引き継がない
-    // （patch で時刻を変えたとき、元の時刻に重複したオカレンスが残るのを防ぐ）
+    // （patch で日時を変えたとき、元の日時に重複したオカレンスが残るのを防ぐ）
   }
 
   // 旧シリーズ: 分割点の直前で打ち切り。patch は適用しない
-  const truncated = truncateRRule({ rrule, dtstart: masterStart, timeZone, until: splitPoint });
-  const oldMaster = withRdates(withExdates({ ...master, rrule: truncated }, oldExdates), oldRdates);
+  const truncated: CalendarEvent =
+    master.rrule === undefined
+      ? master
+      : {
+          ...master,
+          rrule: truncateRRule({
+            rrule: master.rrule,
+            dtstart: startPoint,
+            timeZone: ruleZone,
+            until: splitPoint,
+          }),
+        };
+  const oldMaster = withRdates(withExdates(truncated, oldExdates), oldRdates);
 
-  // 新シリーズ: 分割点から始まり、COUNT は残数を引き継ぎ、patch を適用する
+  // 新シリーズ: 分割点から始まり、COUNT は残数を引き継ぐ。patch が rrule / exdates / rdates を
+  // 含む場合は patch の値（probe に適用済み）をそのまま使う
   const newId = context.generateId();
-  const base = withRdates(
-    withExdates(
-      {
-        ...master,
-        id: newId,
-        start: new Date(splitTime),
-        rrule: remainingRRule(rrule, masterStart, timeZone, splitPoint),
-      },
-      movedExdates,
-    ),
-    movedRdates,
-  );
-  if (master.end !== undefined) {
-    base.end = new Date(splitTime + occurrenceDurationMs(master, context));
+  let created: CalendarEvent = { ...probe, id: newId };
+  if (!Object.hasOwn(patch, 'exdates')) {
+    created = withExdates(created, shift.mapValues(movedExdates));
   }
-  const created = applyPatch(base, patch);
+  if (!Object.hasOwn(patch, 'rdates')) {
+    created = withRdates(created, shift.mapValues(movedRdates));
+  }
+  if (!Object.hasOwn(patch, 'rrule') && master.rrule !== undefined) {
+    const remaining = remainingRRule(master.rrule, startPoint, ruleZone, splitPoint);
+    if (remaining === undefined) {
+      const { rrule: _exhausted, ...withoutRule } = created;
+      created = withoutRule;
+    } else {
+      created = { ...created, rrule: shift.shiftRule(remaining) };
+    }
+  }
 
-  // 分割点以降（>=）のオーバーライドは新シリーズに付け替える。
-  // patch が開始時刻を動かした場合は originalStart も同じだけ平行移動して、
-  // 新シリーズのオカレンスとの置換の対応を保つ（オーバーライド自身の start/end は変えない）
+  // 分割点以降（>=）のオーバーライドは新シリーズに付け替える
   const reassigned = events.map((event) => {
     if (event.id === master.id) {
       return oldMaster;
@@ -748,233 +1090,108 @@ function splitSeries(
     if (event.recurringEventId !== master.id) {
       return event;
     }
-    const anchor = overrideAnchor(event, context, master);
+    const anchor = overrideAnchorPoint(event, master, fromFrame, context);
     if (anchor.getTime() < splitTime) {
       return event;
     }
-    return wallDelta === 0
+    return shift.identity
       ? { ...event, recurringEventId: newId }
       : {
           ...event,
           recurringEventId: newId,
-          originalStart: shiftInZone(anchor, wallDelta, timeZone),
+          originalStart: shiftedOriginalStart(event, anchor, shift, toFrame),
         };
   });
   return [...reassigned, created];
 }
 
-/** 終日 RRULE シリーズを日付キー基準で分割点より前へ打ち切る。 */
-function truncateAllDaySeries(
-  events: readonly CalendarEvent[],
-  master: CalendarEvent,
-  rrule: string,
-  splitPoint: Date,
-  context: MutationContext,
-): CalendarEvent[] {
-  const timeZone = resolveTimeZone(master, context);
-  const masterStartKey = allDayKeyFromValue(master.start, timeZone);
-  const splitKey = targetAllDayKey(splitPoint, context);
-  if (splitKey === masterStartKey) {
-    return events.filter((event) => event.id !== master.id && event.recurringEventId !== master.id);
-  }
-
-  const keptExdates = (master.exdates ?? []).filter(
-    (exdate) => allDayKeyFromValue(exdate, timeZone) < splitKey,
-  );
-  const keptRdates = (master.rdates ?? []).filter(
-    (rdate) => allDayKeyFromValue(rdate, timeZone) < splitKey,
-  );
-  const truncated = truncateRRule({
-    rrule,
-    dtstart: dateFromKey(masterStartKey, DATE_KEY_ZONE),
-    timeZone: DATE_KEY_ZONE,
-    until: dateFromKey(splitKey, DATE_KEY_ZONE),
-  });
-  const updatedMaster = withRdates(
-    withExdates({ ...master, rrule: truncated }, keptExdates),
-    keptRdates,
-  );
-  return events
-    .filter(
-      (event) =>
-        event.recurringEventId !== master.id ||
-        overrideAllDayAnchorKey(event, context, master) < splitKey,
-    )
-    .map((event) => (event.id === master.id ? updatedMaster : event));
-}
-
 /**
- * `scope: 'thisAndFollowing'` の削除（シリーズ打ち切り）。
+ * `scope: 'thisAndFollowing'` の削除（シリーズ打ち切り）。RRULE のシリーズ・RDATE のみの
+ * シリーズ、終日・時間指定のいずれにも使う。
  *
- * - 分割点が最初のオカレンスなら繰り返し全体（＋オーバーライド）を削除する
+ * - 分割点より前にオカレンスがなければ繰り返し全体（＋オーバーライド）を削除する
  * - それ以外は分割点の直前で UNTIL 打ち切りし、分割点以降（`>=`）の
  *   EXDATE・RDATE とオーバーライドを取り除く
  */
 function truncateSeries(
   events: readonly CalendarEvent[],
   master: CalendarEvent,
-  rrule: string,
-  splitPoint: Date,
+  occurrenceStart: Date,
   context: MutationContext,
 ): CalendarEvent[] {
-  if (master.allDay === true) {
-    return truncateAllDaySeries(events, master, rrule, splitPoint, context);
-  }
-  const masterStart = parseStart(master, context);
-  if (splitPoint.getTime() === masterStart.getTime()) {
+  const frame = frameOf(master, context);
+  const startPoint = seriesPoint(master.start, frame);
+  const splitPoint = targetPoint(occurrenceStart, frame, context);
+  if (isFirstOccurrence(master, frame, startPoint, splitPoint)) {
     return events.filter((event) => event.id !== master.id && event.recurringEventId !== master.id);
   }
-
-  const timeZone = resolveTimeZone(master, context);
-  const allDay = master.allDay ?? false;
   const splitTime = splitPoint.getTime();
-  const keptExdates = (master.exdates ?? []).filter(
-    (exdate) => parseDateValue(exdate, timeZone, allDay).getTime() < splitTime,
-  );
-  const keptRdates = (master.rdates ?? []).filter(
-    (rdate) => parseDateValue(rdate, timeZone, allDay).getTime() < splitTime,
-  );
-  const truncated = truncateRRule({ rrule, dtstart: masterStart, timeZone, until: splitPoint });
+  const isBeforeSplit = (value: Date | string): boolean =>
+    seriesPoint(value, frame).getTime() < splitTime;
+  const truncated: CalendarEvent =
+    master.rrule === undefined
+      ? master
+      : {
+          ...master,
+          rrule: truncateRRule({
+            rrule: master.rrule,
+            dtstart: startPoint,
+            timeZone: ruleZoneOf(frame),
+            until: splitPoint,
+          }),
+        };
   const updatedMaster = withRdates(
-    withExdates({ ...master, rrule: truncated }, keptExdates),
-    keptRdates,
+    withExdates(truncated, (master.exdates ?? []).filter(isBeforeSplit)),
+    (master.rdates ?? []).filter(isBeforeSplit),
   );
   return events
-    .filter((event) => {
-      if (event.recurringEventId !== master.id) {
-        return true;
-      }
-      return overrideAnchor(event, context, master).getTime() < splitTime;
-    })
+    .filter(
+      (event) =>
+        event.recurringEventId !== master.id ||
+        overrideAnchorPoint(event, master, frame, context).getTime() < splitTime,
+    )
     .map((event) => (event.id === master.id ? updatedMaster : event));
 }
 
-/** RDATE-only シリーズ内の値が分割点より前かを判定する。 */
-function seriesValueIsBefore(
-  master: CalendarEvent,
-  value: Date | string,
-  splitPoint: Date,
-  context: MutationContext,
-): boolean {
-  if (master.allDay === true) {
-    return (
-      allDayKeyFromValue(value, resolveTimeZone(master, context)) <
-      targetAllDayKey(splitPoint, context)
-    );
-  }
-  return (
-    parseDateValue(value, resolveTimeZone(master, context), false).getTime() < splitPoint.getTime()
-  );
-}
-
-/** RDATE-only シリーズ内の値が分割点と一致するかを判定する。 */
-function seriesValueIsAt(
-  master: CalendarEvent,
-  value: Date | string,
-  splitPoint: Date,
-  context: MutationContext,
-): boolean {
-  if (master.allDay === true) {
-    return (
-      allDayKeyFromValue(value, resolveTimeZone(master, context)) ===
-      targetAllDayKey(splitPoint, context)
-    );
-  }
-  return (
-    parseDateValue(value, resolveTimeZone(master, context), false).getTime() ===
-    splitPoint.getTime()
-  );
-}
-
-/** RDATE-only シリーズを「これ以降」に分割する。 */
-function splitRdateSeries(
-  events: readonly CalendarEvent[],
-  master: CalendarEvent,
-  patch: CalendarEventPatch,
-  splitPoint: Date,
-  context: MutationContext,
-): CalendarEvent[] {
-  if (seriesValueIsAt(master, master.start, splitPoint, context)) {
-    return mapPatch(events, master.id, patch);
-  }
-
-  const oldExdates: (Date | string)[] = [];
-  const movedExdates: (Date | string)[] = [];
-  for (const exdate of master.exdates ?? []) {
-    (seriesValueIsBefore(master, exdate, splitPoint, context) ? oldExdates : movedExdates).push(
-      exdate,
-    );
-  }
-  const oldRdates: (Date | string)[] = [];
-  const movedRdates: (Date | string)[] = [];
-  for (const rdate of master.rdates ?? []) {
-    if (seriesValueIsBefore(master, rdate, splitPoint, context)) {
-      oldRdates.push(rdate);
-    } else if (!seriesValueIsAt(master, rdate, splitPoint, context)) {
-      // 分割点自身は新シリーズの start が表すため、rdates へ重複して持たせない。
-      movedRdates.push(rdate);
+/**
+ * 日時として解釈できない値を持つフィールドがあれば、イベント ID を含む例外を投げる。
+ *
+ * 解釈できない値をイベント一覧に入れると、展開のたびに例外になる。変更操作の入口で
+ * 検証して、どのイベントのどのフィールドが不正かを示す。
+ */
+function assertDateFields(
+  id: EventId,
+  fields: {
+    start?: Date | string | undefined;
+    end?: Date | string | undefined;
+    exdates?: readonly (Date | string)[] | undefined;
+    rdates?: readonly (Date | string)[] | undefined;
+    originalStart?: Date | string | undefined;
+  },
+): void {
+  const assertParsable = (field: string, value: Date | string): void => {
+    try {
+      // 解釈できるかどうかは、タイムゾーン・終日かどうかによらない
+      parseDateValue(value, DATE_KEY_ZONE, false);
+    } catch {
+      throw new Error(`イベント '${id}' の ${field} が不正です: '${String(value)}'`);
     }
+  };
+  if (fields.start !== undefined) {
+    assertParsable('start', fields.start);
   }
-
-  const oldMaster = withRdates(withExdates(master, oldExdates), oldRdates);
-  const newId = context.generateId();
-  const splitStart: Date | string =
-    master.allDay === true ? targetAllDayKey(splitPoint, context) : new Date(splitPoint.getTime());
-  const base = withRdates(
-    withExdates({ ...master, id: newId, start: splitStart }, movedExdates),
-    movedRdates,
-  );
-  if (master.end !== undefined) {
-    base.end =
-      master.allDay === true
-        ? addDaysToKey(String(splitStart), occurrenceDayCount(master, context))
-        : new Date(splitPoint.getTime() + occurrenceDurationMs(master, context));
+  if (fields.end !== undefined) {
+    assertParsable('end', fields.end);
   }
-  const created = applyPatch(base, patch);
-
-  const reassigned = events.map((event) => {
-    if (event.id === master.id) {
-      return oldMaster;
-    }
-    if (event.recurringEventId !== master.id) {
-      return event;
-    }
-    const atOrAfter =
-      master.allDay === true
-        ? overrideAllDayAnchorKey(event, context, master) >= targetAllDayKey(splitPoint, context)
-        : overrideAnchor(event, context, master).getTime() >= splitPoint.getTime();
-    return atOrAfter ? { ...event, recurringEventId: newId } : event;
-  });
-  return [...reassigned, created];
-}
-
-/** RDATE-only シリーズを分割点より前へ打ち切る。 */
-function truncateRdateSeries(
-  events: readonly CalendarEvent[],
-  master: CalendarEvent,
-  splitPoint: Date,
-  context: MutationContext,
-): CalendarEvent[] {
-  if (seriesValueIsAt(master, master.start, splitPoint, context)) {
-    return events.filter((event) => event.id !== master.id && event.recurringEventId !== master.id);
+  for (const exdate of fields.exdates ?? []) {
+    assertParsable('exdates', exdate);
   }
-  const keptExdates = (master.exdates ?? []).filter((exdate) =>
-    seriesValueIsBefore(master, exdate, splitPoint, context),
-  );
-  const keptRdates = (master.rdates ?? []).filter((rdate) =>
-    seriesValueIsBefore(master, rdate, splitPoint, context),
-  );
-  const updatedMaster = withRdates(withExdates(master, keptExdates), keptRdates);
-  return events
-    .filter((event) => {
-      if (event.recurringEventId !== master.id) {
-        return true;
-      }
-      return master.allDay === true
-        ? overrideAllDayAnchorKey(event, context, master) < targetAllDayKey(splitPoint, context)
-        : overrideAnchor(event, context, master).getTime() < splitPoint.getTime();
-    })
-    .map((event) => (event.id === master.id ? updatedMaster : event));
+  for (const rdate of fields.rdates ?? []) {
+    assertParsable('rdates', rdate);
+  }
+  if (fields.originalStart !== undefined) {
+    assertParsable('originalStart', fields.originalStart);
+  }
 }
 
 /**
@@ -985,11 +1202,14 @@ function truncateRdateSeries(
  * `input.rrule` がある場合は {@link normalizeRRuleString} で検証し、
  * 不正なら例外を投げる（保存は入力の文字列のまま行う）。
  * `input.timeZone` がある場合は {@link isValidTimeZone} で検証し、不正なら例外を投げる。
+ * `start` / `end` / `exdates` / `rdates` / `originalStart` が日時として解釈できない場合も
+ * 例外を投げる（メッセージにイベント ID とフィールド名を含む）。
  *
  * @param events - 現在のイベント一覧
  * @param input - 追加するイベント
  * @param context - 変更コンテキスト
- * @throws ID が重複している場合、`rrule` が不正な場合、または `timeZone` が不正な場合は `Error`
+ * @throws ID が重複している場合、`rrule` / `timeZone` が不正な場合、
+ *   または日時のフィールドが解釈できない場合は `Error`
  */
 export function createEventIn(
   events: readonly CalendarEvent[],
@@ -1007,6 +1227,7 @@ export function createEventIn(
   if (input.timeZone !== undefined && !isValidTimeZone(input.timeZone)) {
     throw new Error(`イベント '${id}' の timeZone が不正です: '${input.timeZone}'`);
   }
+  assertDateFields(id, input);
   const created: CalendarEvent = { ...input, id };
   return { events: [...events, created], created };
 }
@@ -1016,7 +1237,12 @@ export function createEventIn(
  *
  * - 単発イベント、または `target` 省略時 — `patch` をそのまま適用する
  * - 繰り返しイベント + `target` あり — スコープに応じて
- *   オーバーライド作成・シリーズ分割・全体変更を行う（モジュール概要を参照）
+ *   オーバーライド作成・シリーズ分割・全体変更を行う（モジュール概要を参照）。
+ *   patch の `start` / `end` / `allDay` は、どのスコープでも対象オカレンスの新しい範囲を表す。
+ *   `'thisAndFollowing'` / `'all'` では、対象オカレンスが動いた分だけシリーズ全体
+ *   （EXDATE・RDATE・オーバーライドの `originalStart`・RRULE を含む）が動く
+ * - オカレンスを対象にする変更（スコープ指定、およびオーバーライド自体の変更）で `start` だけを
+ *   指定した場合、終了は元のまま。元の終了が新しい開始より後でないときだけ、元の長さを保つ
  *
  * 対象 ID のイベントが存在しない場合は例外を投げる。
  * patch の適用は {@link applyPatch} の規則（`undefined` 値のキーは削除）に従う。
@@ -1025,13 +1251,14 @@ export function createEventIn(
  * @param id - 対象イベントの ID（オーバーライドの ID でもよい。
  *   その場合 `scope: 'this'` はオーバーライド自体を変更し、
  *   `'thisAndFollowing'` / `'all'` は親シリーズに対して適用される。
- *   `'thisAndFollowing'` の分割点はオーバーライドの `originalStart` になる）
+ *   対象オカレンスはオーバーライドの `originalStart` になる）
  * @param patch - 変更内容
  * @param target - 繰り返しの対象オカレンスとスコープ（単発イベントでは省略）
  * @param context - 変更コンテキスト
  * @returns 更新後のイベント一覧
- * @throws 対象イベントが存在しない場合、`rrule` が不正な場合、
- *   または `timeZone` が不正な場合は `Error`
+ * @throws 対象イベントが存在しない場合、`rrule` / `timeZone` が不正な場合、
+ *   または patch の日時のフィールド（`start` / `end` / `exdates` / `rdates` /
+ *   `originalStart`）が解釈できない場合は `Error`
  */
 export function updateEventIn(
   events: readonly CalendarEvent[],
@@ -1052,9 +1279,12 @@ export function updateEventIn(
   if (patch.timeZone !== undefined && !isValidTimeZone(patch.timeZone)) {
     throw new Error(`イベント '${id}' の timeZone が不正です: '${patch.timeZone}'`);
   }
+  // 解釈できない日時を state に混入させない（createEventIn と同じ検証）。
+  // 値が undefined のキー（フィールドの削除）は検証対象外。
+  assertDateFields(id, patch);
 
   // オーバーライドの ID + 'thisAndFollowing' / 'all' は親シリーズへの適用に読み替える
-  // （'thisAndFollowing' の分割点はオーバーライドの originalStart）
+  // （対象オカレンスはオーバーライドの originalStart）
   if (event.recurringEventId !== undefined && target !== undefined && target.scope !== 'this') {
     const parent = findEventOrThrow(events, event.recurringEventId);
     const occurrenceStart = overrideAnchor(event, context, parent);
@@ -1069,19 +1299,23 @@ export function updateEventIn(
 
   // 単発イベント（オーバーライド自身を含む）または target 省略時は直接適用する
   if (!hasRecurrence(event) || target === undefined) {
+    if (event.recurringEventId !== undefined) {
+      // オーバーライドは 1 回分のオカレンスなので、オカレンスへの patch として適用する
+      const parent = events.find((other) => other.id === event.recurringEventId);
+      return events.map((other) =>
+        other.id === id ? applyOccurrencePatch(other, patch, context, parent) : other,
+      );
+    }
     return mapPatch(events, id, patch);
   }
 
   if (target.scope === 'all') {
-    return mapPatch(events, id, patch);
+    return patchWholeSeries(events, event, patch, target.occurrenceStart, context);
   }
   if (target.scope === 'this') {
     return updateThisOccurrence(events, event, patch, target.occurrenceStart, context);
   }
-  if (event.rrule === undefined) {
-    return splitRdateSeries(events, event, patch, target.occurrenceStart, context);
-  }
-  return splitSeries(events, event, event.rrule, patch, target.occurrenceStart, context);
+  return splitSeries(events, event, patch, target.occurrenceStart, context);
 }
 
 /**
@@ -1093,8 +1327,8 @@ export function updateEventIn(
  * - `scope: 'this'` — 対象オカレンスを EXDATE に追加する。対象がオーバーライド
  *   済みのオカレンスの場合はオーバーライドを取り除き、元のオカレンスの EXDATE に追加する
  * - `scope: 'thisAndFollowing'` — 対象オカレンスの直前で繰り返しを打ち切り、
- *   対象オカレンス以降のオーバーライド・EXDATE を取り除く。
- *   対象が最初のオカレンスなら繰り返し全体を削除する
+ *   対象オカレンス以降のオーバーライド・EXDATE・RDATE を取り除く。
+ *   対象より前にオカレンスがなければ繰り返し全体を削除する
  * - `scope: 'all'` — 繰り返し全体と、それを参照するオーバーライドを取り除く
  *
  * `id` にオーバーライドの ID が渡された場合、`scope: 'this'`（または `target`
@@ -1163,10 +1397,7 @@ export function deleteEventIn(
     );
   }
 
-  if (event.rrule === undefined) {
-    return truncateRdateSeries(events, event, target.occurrenceStart, context);
-  }
-  return truncateSeries(events, event, event.rrule, target.occurrenceStart, context);
+  return truncateSeries(events, event, target.occurrenceStart, context);
 }
 
 /**

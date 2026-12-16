@@ -2003,7 +2003,7 @@ describe('eventsFromIcs', () => {
       ]);
     });
 
-    it('RDATE のみのシリーズは分割点以降の RDATE を新系列へ引き継いで分割する', () => {
+    it('RDATE のみのシリーズは、分割点以降の RDATE を分割点と同じだけ動かして新系列へ引き継ぐ', () => {
       const events = eventsFromIcs(
         icsText(
           'BEGIN:VEVENT',
@@ -2025,14 +2025,15 @@ describe('eventsFromIcs', () => {
       expect(events).toHaveLength(2);
       // 旧系列は分割点より前の値だけを持つ（この例では start のみが残る）
       expect(events[0]?.rdates).toBeUndefined();
-      // 新系列: 分割点自身は start が表し、以降の RDATE を引き継ぐ
+      // 新系列: 分割点自身は start が表し、以降の RDATE は分割点の移動（10:00 → 13:00）と
+      // 同じだけ動く
       expect(events[1]).toEqual({
         id: 'm2@20260708T100000',
         title: '不定期会（午後）',
         start: '2026-07-08T13:00:00',
         end: '2026-07-08T14:00:00',
         timeZone: TOKYO,
-        rdates: ['2026-07-15T10:00:00'],
+        rdates: ['2026-07-15T13:00:00'],
       });
       const occurrences = expandEvents({
         events,
@@ -2048,7 +2049,7 @@ describe('eventsFromIcs', () => {
       ).toEqual([
         { title: '不定期会', start: '2026-07-01T01:00:00.000Z' },
         { title: '不定期会（午後）', start: '2026-07-08T04:00:00.000Z' }, // 東京 13:00
-        { title: '不定期会（午後）', start: '2026-07-15T01:00:00.000Z' },
+        { title: '不定期会（午後）', start: '2026-07-15T04:00:00.000Z' }, // 東京 13:00
       ]);
     });
 
