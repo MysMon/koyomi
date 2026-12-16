@@ -28,6 +28,7 @@ import {
   formatWeekdayLabel,
   MonthWeekRow,
   useStableDayDrag,
+  weekDraggingOccurrenceKey,
   weekNavActiveCol,
   withMonthLanesStyle,
 } from './month-view-parts';
@@ -121,7 +122,7 @@ export function MonthView(props: MonthViewProps): ReactElement | null {
   // dayDrag は毎レンダー新しいオブジェクトになるため、MonthWeekRow（memo化済み）への
   // 再レンダー抑制が効くよう、参照が変わらないラッパー経由で渡す（詳細は
   // useStableDayDrag のコメントを参照）。
-  const stableDayDrag = useStableDayDrag(dayDrag);
+  const stableDayDrag = useStableDayDrag(dayDrag, callbacks);
 
   /** 指定日の day ビューへ切り替える。 */
   const goToDay = useCallback(
@@ -190,10 +191,15 @@ export function MonthView(props: MonthViewProps): ReactElement | null {
       ? nav.activeKey
       : defaultNavKey;
 
+  // ドラッグ（移動・リサイズ）中のオカレンスのキー。そのオカレンスのセグメントがある週に
+  // だけ渡し、該当ボタンに data-koyomi-dragging を反映させる（他の週は null のまま）
+  const draggingOccurrenceKey = state.dragPreview?.occurrenceKey ?? null;
+
   const weeksWithSelection = weeks.map((week) => ({
     week,
     selectionSpan:
       previewRange !== null ? computeWeekSelectionSpan(week.days, previewRange, timeZone) : null,
+    weekDraggingKey: weekDraggingOccurrenceKey(week, draggingOccurrenceKey),
     navActiveCol: weekNavActiveCol(week.days, navActiveKey, false),
   }));
 
@@ -218,7 +224,7 @@ export function MonthView(props: MonthViewProps): ReactElement | null {
       </div>
       {/* biome-ignore lint/a11y/useSemanticElements: 上記と同様、div ベースの ARIA rowgroup */}
       <div data-koyomi="month-weeks" role="rowgroup">
-        {weeksWithSelection.map(({ week, selectionSpan, navActiveCol }) => (
+        {weeksWithSelection.map(({ week, selectionSpan, weekDraggingKey, navActiveCol }) => (
           <MonthWeekRow
             key={week.days[0]?.key ?? ''}
             week={week}
@@ -226,6 +232,7 @@ export function MonthView(props: MonthViewProps): ReactElement | null {
             locale={locale}
             selectionSpan={selectionSpan}
             selectionInvalid={previewInvalid}
+            draggingOccurrenceKey={weekDraggingKey}
             navEnabled={nav.enabled}
             navActiveCol={navActiveCol}
             dayDrag={stableDayDrag}

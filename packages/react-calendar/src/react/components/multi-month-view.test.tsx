@@ -456,6 +456,97 @@ describe('MultiMonthView - ドラッグによる月またぎ移動', () => {
   });
 });
 
+describe('MultiMonthView - ドラッグ中のイベント（data-koyomi-dragging）', () => {
+  it('セグメントを別の月のセルへドラッグしている間、ドラッグ元の month-event に data-koyomi-dragging="true" が付き、ドロップすると外れる', () => {
+    const events: CalendarEvent[] = [
+      { id: 'boundary', title: '越境', start: '2026-07-20T09:00', end: '2026-07-20T10:00' },
+    ];
+    const { container } = render(<Harness events={events} multiMonthCount={2} />);
+
+    const julySection = container.querySelector('[data-koyomi-month="2026-07"]');
+    const augustSection = container.querySelector('[data-koyomi-month="2026-08"]');
+    if (!(julySection instanceof HTMLElement) || !(augustSection instanceof HTMLElement)) {
+      throw new Error('月セクションが見つかりません');
+    }
+    const originCell = julySection.querySelector('[data-koyomi-date="2026-07-20"]');
+    const destCell = augustSection.querySelector('[data-koyomi-date="2026-08-12"]');
+    if (!(originCell instanceof HTMLElement) || !(destCell instanceof HTMLElement)) {
+      throw new Error('セル要素が見つかりません');
+    }
+    mockRect(originCell, { left: 0, top: 0, width: 100, height: 50 });
+    mockRect(destCell, { left: 1000, top: 0, width: 100, height: 50 });
+
+    const segment = julySection.querySelector('[data-koyomi="month-event"]');
+    if (!(segment instanceof HTMLElement)) {
+      throw new Error('セグメント要素が見つかりません');
+    }
+    expect(segment).not.toHaveAttribute('data-koyomi-dragging');
+
+    act(() => {
+      segment.dispatchEvent(
+        new MouseEvent('pointerdown', { clientX: 50, clientY: 25, button: 0, bubbles: true }),
+      );
+    });
+    act(() => {
+      document.dispatchEvent(
+        new MouseEvent('pointermove', { clientX: 1050, clientY: 25, bubbles: true }),
+      );
+    });
+    // ドロップ先（8 月）に選択帯が出ており、ドラッグ元（7 月）のセグメントがドラッグ中として表示される
+    expect(augustSection.querySelector('[data-koyomi="day-selection"]')).not.toBeNull();
+    expect(julySection.querySelector('[data-koyomi="month-event"]')).toHaveAttribute(
+      'data-koyomi-dragging',
+      'true',
+    );
+
+    act(() => {
+      document.dispatchEvent(
+        new MouseEvent('pointerup', { clientX: 1050, clientY: 25, bubbles: true }),
+      );
+    });
+    expect(container.querySelector('[data-koyomi-dragging]')).toBeNull();
+  });
+
+  it('移動ドラッグのプレビュー中は、対象の month-event にだけ data-koyomi-dragging="true" が付く', () => {
+    const apiRef: { current: CalendarApi | null } = { current: null };
+    const events: CalendarEvent[] = [
+      { id: 'dragged', title: '移動する予定', start: '2026-07-14T10:00', end: '2026-07-14T11:00' },
+      { id: 'other', title: '別の予定', start: '2026-08-05T10:00', end: '2026-08-05T11:00' },
+    ];
+    const { container } = render(<Harness events={events} multiMonthCount={2} apiRef={apiRef} />);
+    const dragged = container.querySelector(
+      '[data-koyomi="month-event"][data-koyomi-occurrence^="dragged@"]',
+    );
+    const occurrenceKey = dragged?.getAttribute('data-koyomi-occurrence');
+    if (occurrenceKey === null || occurrenceKey === undefined) {
+      throw new Error('セグメント要素が見つかりません');
+    }
+
+    act(() => {
+      apiRef.current?.setDragPreview({
+        kind: 'move',
+        occurrenceKey,
+        range: {
+          start: new Date('2026-08-09T15:00:00Z'), // 2026-08-10 0:00 JST
+          end: new Date('2026-08-10T15:00:00Z'),
+        },
+        allDay: true,
+      });
+    });
+    expect(
+      container.querySelector('[data-koyomi="month-event"][data-koyomi-occurrence^="dragged@"]'),
+    ).toHaveAttribute('data-koyomi-dragging', 'true');
+    expect(
+      container.querySelector('[data-koyomi="month-event"][data-koyomi-occurrence^="other@"]'),
+    ).not.toHaveAttribute('data-koyomi-dragging');
+
+    act(() => {
+      apiRef.current?.setDragPreview(null);
+    });
+    expect(container.querySelector('[data-koyomi-dragging]')).toBeNull();
+  });
+});
+
 describe('MultiMonthView - ドラッグプレビューの選択帯', () => {
   it('dragPreview.invalid: true のとき day-selection に data-koyomi-invalid="true" が付与される', () => {
     const apiRef: { current: CalendarApi | null } = { current: null };

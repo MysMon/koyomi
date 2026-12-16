@@ -30,8 +30,11 @@ import { MultiMonthView } from './multi-month-view';
 import { ResourceView } from './resource-view';
 import { TimeGridView } from './time-grid-view';
 import { TimelineView } from './timeline-view';
+import type { ListVisibleRangeChangeInfo } from './virtual-list-view';
 import { VirtualListView } from './virtual-list-view';
+import type { ResourceVisibleRangeChangeInfo } from './virtual-resource-view';
 import { VirtualResourceView } from './virtual-resource-view';
+import type { TimelineVisibleRangeChangeInfo } from './virtual-timeline-view';
 import { VirtualTimelineView } from './virtual-timeline-view';
 import { YearView } from './year-view';
 
@@ -46,7 +49,13 @@ import { YearView } from './year-view';
  * 命名は転送先のビュー名を接頭辞に持つ（例: `renderListEvent` → `ListView`
  * の `renderEvent`）。これは複数のビューが同名の prop（例: 各ビューの
  * `renderDayHeader`）を持ちうるため、1 つの `CalendarViewProps` 内で
- * 衝突しないようにする命名規則。
+ * 衝突しないようにする命名規則。`render` / `on` で始まる prop は、その直後に
+ * ビュー名を入れる（例: `onListVisibleRangeChange` → `VirtualListView` の
+ * `onVisibleRangeChange`）。
+ *
+ * 仮想化版のビューだけが持つ prop（`listEstimateDayHeight` / `resourceColumnWidth` /
+ * `timelineOverscan` / `on*VisibleRangeChange` など）は、対応する `virtualize*` が
+ * `true` のときだけ転送され、それ以外では無視される。
  */
 export interface CalendarViewProps {
   /** 月ビューのセグメントのカスタム描画。`MonthView` の `renderEvent` に転送する。 */
@@ -63,6 +72,20 @@ export interface CalendarViewProps {
    * `initialScrollTime` に転送する。ref は転送しない（`TimeGridView` を直接使うこと）。
    */
   timeGridInitialScrollTime?: string;
+  /**
+   * 週/日ビューの終日行の「+N 件」ボタン（`allDayMaxEvents` 指定時）のラベル内容の
+   * カスタム描画。`TimeGridView` の `renderOverflowLabel` に転送する。
+   */
+  renderTimeGridOverflowLabel?: (day: TimeGridDay, ctx: MonthOverflowLabelContext) => ReactNode;
+  /**
+   * 週/日ビューの終日行の「+N 件」ボタンに追加する props。`TimeGridView` の
+   * `overflowButtonProps` に転送する。`aria-haspopup` / `aria-expanded` など、
+   * 自前のポップオーバー UI と連携する ARIA 属性を付与する用途に使う。
+   */
+  timeGridOverflowButtonProps?: (
+    day: TimeGridDay,
+    hiddenOccurrences: readonly EventOccurrence[],
+  ) => MonthOverflowButtonProps;
   /** リストビューのイベント行のカスタム描画。`ListView` の `renderEvent` に転送する。 */
   renderListEvent?: (occurrence: EventOccurrence, ctx: EventContentContext) => ReactNode;
   /** リストビューの日付見出しのカスタム描画。`ListView` の `renderDayHeader` に転送する。 */
@@ -79,6 +102,21 @@ export interface CalendarViewProps {
   listEstimateDayHeight?: number | ((day: ListDay, index: number) => number);
   /** 仮想化時の前後 overscan 日数。`VirtualListView` の `overscan` に転送する。 */
   listOverscan?: number;
+  /**
+   * 仮想化時の、イベント行 1 件分の推定高（px）。`VirtualListView` の
+   * `estimateItemHeight` に転送する（予定の多い日のセクション内ウィンドウ描画に使う）。
+   */
+  listEstimateItemHeight?: number;
+  /**
+   * 仮想化時に、日セクション内のウィンドウ描画を適用するイベント件数の閾値。
+   * `VirtualListView` の `sectionItemWindowThreshold` に転送する。
+   */
+  listSectionItemWindowThreshold?: number;
+  /**
+   * 仮想化時に、可視ウィンドウ（日の可視範囲）が変わったときに呼ばれるコールバック。
+   * `VirtualListView` の `onVisibleRangeChange` に転送する。
+   */
+  onListVisibleRangeChange?: (info: ListVisibleRangeChangeInfo) => void;
   /** 月ビューの日セルのカスタム描画。`MonthView` の `renderDayCell` に転送する。 */
   renderMonthDayCell?: (day: MonthDay, ctx: SlotRenderContext) => ReactNode;
   /**
@@ -140,6 +178,22 @@ export interface CalendarViewProps {
    */
   resourceInitialScrollTime?: string;
   /**
+   * リソースビューの終日行の「+N 件」ボタン（`allDayMaxEvents` 指定時）のラベル内容の
+   * カスタム描画。`ResourceView` / `VirtualResourceView` の `renderOverflowLabel` に転送する。
+   */
+  renderResourceOverflowLabel?: (
+    column: ResourceColumn,
+    ctx: MonthOverflowLabelContext,
+  ) => ReactNode;
+  /**
+   * リソースビューの終日行の「+N 件」ボタンに追加する props。`ResourceView` /
+   * `VirtualResourceView` の `overflowButtonProps` に転送する。
+   */
+  resourceOverflowButtonProps?: (
+    column: ResourceColumn,
+    hiddenOccurrences: readonly EventOccurrence[],
+  ) => MonthOverflowButtonProps;
+  /**
    * リソースビューを仮想化する（`ResourceView` の代わりに `VirtualResourceView` を使う）。
    * 数百列規模のリソースでの DOM 肥大を抑える。既定 `false`（全件描画の `ResourceView`）。
    * 有効時はスクロールコンテナに境界幅を CSS で与えること
@@ -147,6 +201,15 @@ export interface CalendarViewProps {
    * リソース系のカスタム描画（`renderResourceEvent` 等）はそのまま転送される。
    */
   virtualizeResource?: boolean;
+  /** 仮想化時の列 1 本分の幅（px）。`VirtualResourceView` の `columnWidth` に転送する。 */
+  resourceColumnWidth?: number;
+  /** 仮想化時の前後 overscan 列数。`VirtualResourceView` の `overscan` に転送する。 */
+  resourceOverscan?: number;
+  /**
+   * 仮想化時に、可視ウィンドウ（列の可視範囲）が変わったときに呼ばれるコールバック。
+   * `VirtualResourceView` の `onVisibleRangeChange` に転送する。
+   */
+  onResourceVisibleRangeChange?: (info: ResourceVisibleRangeChangeInfo) => void;
   /** タイムラインの帯のカスタム描画。`TimelineView` の `renderEvent` に転送する。 */
   renderTimelineEvent?: (item: TimelineItem, ctx: EventContentContext) => ReactNode;
   /** タイムラインの行見出しのカスタム描画。`TimelineView` の `renderRowHeader` に転送する。 */
@@ -159,6 +222,23 @@ export interface CalendarViewProps {
    * （`renderTimelineEvent` 等）はそのまま転送される。
    */
   virtualizeTimeline?: boolean;
+  /**
+   * 仮想化時の行 1 件分の推定高（px）。`VirtualTimelineView` の `estimateRowHeight` に
+   * 転送する。
+   */
+  timelineEstimateRowHeight?: number | ((row: TimelineRow, index: number) => number);
+  /** 仮想化時の前後 overscan 行数。`VirtualTimelineView` の `overscan` に転送する。 */
+  timelineOverscan?: number;
+  /**
+   * 仮想化時の、時間軸（横方向）の前後 overscan 日数。`VirtualTimelineView` の
+   * `overscanDays` に転送する。
+   */
+  timelineOverscanDays?: number;
+  /**
+   * 仮想化時に、可視ウィンドウ（行・日の可視範囲）が変わったときに呼ばれるコールバック。
+   * `VirtualTimelineView` の `onVisibleRangeChange` に転送する。
+   */
+  onTimelineVisibleRangeChange?: (info: TimelineVisibleRangeChangeInfo) => void;
 }
 
 /**
@@ -215,6 +295,12 @@ export function CalendarView(props: CalendarViewProps): ReactElement {
             {...(props.timeGridInitialScrollTime !== undefined
               ? { initialScrollTime: props.timeGridInitialScrollTime }
               : {})}
+            {...(props.renderTimeGridOverflowLabel
+              ? { renderOverflowLabel: props.renderTimeGridOverflowLabel }
+              : {})}
+            {...(props.timeGridOverflowButtonProps
+              ? { overflowButtonProps: props.timeGridOverflowButtonProps }
+              : {})}
           />
         );
       case 'list': {
@@ -231,6 +317,15 @@ export function CalendarView(props: CalendarViewProps): ReactElement {
                 ? { estimateDayHeight: props.listEstimateDayHeight }
                 : {})}
               {...(props.listOverscan !== undefined ? { overscan: props.listOverscan } : {})}
+              {...(props.listEstimateItemHeight !== undefined
+                ? { estimateItemHeight: props.listEstimateItemHeight }
+                : {})}
+              {...(props.listSectionItemWindowThreshold !== undefined
+                ? { sectionItemWindowThreshold: props.listSectionItemWindowThreshold }
+                : {})}
+              {...(props.onListVisibleRangeChange
+                ? { onVisibleRangeChange: props.onListVisibleRangeChange }
+                : {})}
             />
           );
         }
@@ -273,9 +368,28 @@ export function CalendarView(props: CalendarViewProps): ReactElement {
           ...(props.resourceInitialScrollTime !== undefined
             ? { initialScrollTime: props.resourceInitialScrollTime }
             : {}),
+          ...(props.renderResourceOverflowLabel
+            ? { renderOverflowLabel: props.renderResourceOverflowLabel }
+            : {}),
+          ...(props.resourceOverflowButtonProps
+            ? { overflowButtonProps: props.resourceOverflowButtonProps }
+            : {}),
         };
         if (props.virtualizeResource === true) {
-          return <VirtualResourceView {...resourceProps} />;
+          return (
+            <VirtualResourceView
+              {...resourceProps}
+              {...(props.resourceColumnWidth !== undefined
+                ? { columnWidth: props.resourceColumnWidth }
+                : {})}
+              {...(props.resourceOverscan !== undefined
+                ? { overscan: props.resourceOverscan }
+                : {})}
+              {...(props.onResourceVisibleRangeChange
+                ? { onVisibleRangeChange: props.onResourceVisibleRangeChange }
+                : {})}
+            />
+          );
         }
         return <ResourceView {...resourceProps} />;
       }
@@ -288,7 +402,23 @@ export function CalendarView(props: CalendarViewProps): ReactElement {
             : {}),
         };
         if (props.virtualizeTimeline === true) {
-          return <VirtualTimelineView {...timelineProps} />;
+          return (
+            <VirtualTimelineView
+              {...timelineProps}
+              {...(props.timelineEstimateRowHeight !== undefined
+                ? { estimateRowHeight: props.timelineEstimateRowHeight }
+                : {})}
+              {...(props.timelineOverscan !== undefined
+                ? { overscan: props.timelineOverscan }
+                : {})}
+              {...(props.timelineOverscanDays !== undefined
+                ? { overscanDays: props.timelineOverscanDays }
+                : {})}
+              {...(props.onTimelineVisibleRangeChange
+                ? { onVisibleRangeChange: props.onTimelineVisibleRangeChange }
+                : {})}
+            />
+          );
         }
         return <TimelineView {...timelineProps} />;
       }

@@ -5,14 +5,15 @@
  * `TimelineView` が生成する DOM を `data-koyomi="..."` 属性で検証する。
  * テストプロセスは vitest.config.ts により TZ=Asia/Tokyo で実行される。
  */
-import { act, render } from '@testing-library/react';
+import { act, fireEvent, render } from '@testing-library/react';
 import type { ReactElement } from 'react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type {
   BusinessHoursRule,
   CalendarEvent,
   CalendarResource,
   CalendarViewType,
+  EventOccurrence,
   TimelineItem,
   TimelineRow,
   TimelineScale,
@@ -21,6 +22,7 @@ import type {
 import { CalendarProvider } from '../context';
 import type { MessageCatalogOverrides } from '../locales/types';
 import type {
+  CalendarInteractionCallbacks,
   EventContentContext,
   EventContentRenderer,
   SlotRenderContext,
@@ -63,6 +65,8 @@ interface HarnessProps {
   businessHours?: readonly BusinessHoursRule[];
   /** 行内に表示する最大レーン数（{@link CalendarOptions.timelineMaxLanes}）。 */
   timelineMaxLanes?: number;
+  /** インタラクションコールバック（`CalendarProvider` の `callbacks` prop）。 */
+  callbacks?: CalendarInteractionCallbacks;
   /** `TimelineView` へそのまま渡す追加 props。 */
   viewProps?: TimelineViewProps;
   /** `CalendarProvider` の `messages` prop。 */
@@ -96,6 +100,7 @@ function Harness(props: HarnessProps): ReactElement {
   return (
     <CalendarProvider
       value={calendar}
+      {...(props.callbacks !== undefined ? { callbacks: props.callbacks } : {})}
       {...(props.messages !== undefined ? { messages: props.messages } : {})}
       {...(props.renderEventContent !== undefined
         ? { renderEventContent: props.renderEventContent }
@@ -1050,5 +1055,132 @@ describe('TimelineView - 行トラックのアクセシブルネーム', () => {
     const rows = container.querySelectorAll('[data-koyomi="timeline-row"]');
     expect(rows[0]).toHaveAttribute('aria-label', 'クレーン1号機');
     expect(rows[1]).toHaveAttribute('aria-label', '未割り当て');
+  });
+});
+
+/** `renderEvent` で場所（`event.location`）だけを描画するレンダラー（参照を固定する）。 */
+function renderItemLocation(item: TimelineItem): ReactElement {
+  return <span data-testid="loc">{item.occurrence.event.location}</span>;
+}
+
+/**
+ * `renderRowHeader` で、リソースの `extendedProps.floor` と、あふれて非表示になった
+ * イベントの場所（`row.hiddenItems`）を描画するレンダラー（参照を固定する）。
+ */
+function renderRowHeaderWithDetails(row: TimelineRow): ReactElement {
+  const { floor } = row.resource?.extendedProps ?? {};
+  return (
+    <span data-testid="row-details">
+      {String(floor)}階:
+      {row.hiddenItems.map((occurrence) => occurrence.event.location).join(',')}
+    </span>
+  );
+}
+
+describe('TimelineView - イベント・リソース更新の反映', () => {
+  const events: readonly CalendarEvent[] = [
+    {
+      id: 'e1',
+      title: '搬入',
+      start: '2026-07-15T10:00',
+      end: '2026-07-15T11:00',
+      location: '第1ヤード',
+      resourceId: 'crane-1',
+    },
+  ];
+
+  it('表示位置に関係しないフィールド（location）だけを更新しても renderEvent の内容が更新される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness
+        resources={[CRANE_1]}
+        events={events}
+        sink={sink}
+        viewProps={{ renderEvent: renderItemLocation }}
+      />,
+    );
+    expect(container.querySelector('[data-testid="loc"]')?.textContent).toBe('第1ヤード');
+    act(() => {
+      sink.current?.api.updateEvent('e1', { location: '第2ヤード' });
+    });
+    expect(container.querySelector('[data-testid="loc"]')?.textContent).toBe('第2ヤード');
+  });
+
+  it('extendedProps だけを更新した後のクリックでは、onEventClick に更新後のイベントが渡る', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const onEventClick = vi.fn<(occurrence: EventOccurrence) => void>();
+    const { container } = render(
+      <Harness resources={[CRANE_1]} events={events} sink={sink} callbacks={{ onEventClick }} />,
+    );
+    act(() => {
+      sink.current?.api.updateEvent('e1', { extendedProps: { status: 'done' } });
+    });
+    const eventEl = container.querySelector('[data-koyomi="timeline-item"]');
+    expect(eventEl).not.toBeNull();
+    if (eventEl !== null) {
+      fireEvent.click(eventEl);
+    }
+    expect(onEventClick).toHaveBeenCalledTimes(1);
+    expect(onEventClick.mock.calls[0]?.[0].event.extendedProps).toEqual({ status: 'done' });
+  });
+
+  it('リソースの extendedProps だけを更新しても renderRowHeader の内容が更新される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness
+        resources={[{ id: 'crane-1', title: 'クレーン1号機', extendedProps: { floor: 3 } }]}
+        events={events}
+        sink={sink}
+        viewProps={{ renderRowHeader: renderRowHeaderWithDetails }}
+      />,
+    );
+    expect(container.querySelector('[data-testid="row-details"]')?.textContent).toBe('3階:');
+    act(() => {
+      sink.current?.api.setResources([
+        { id: 'crane-1', title: 'クレーン1号機', extendedProps: { floor: 5 } },
+      ]);
+    });
+    expect(container.querySelector('[data-testid="row-details"]')?.textContent).toBe('5階:');
+  });
+
+  it('あふれて非表示になったイベントの更新も、renderRowHeader に渡る row.hiddenItems へ反映される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    // 同じ行で重なる 2 件。timelineMaxLanes: 1 のため、後から始まる 1 件は非表示になる
+    const overlapping: readonly CalendarEvent[] = [
+      {
+        id: 'shown',
+        title: 'A',
+        start: '2026-07-15T09:00',
+        end: '2026-07-15T12:00',
+        location: '第1ヤード',
+        resourceId: 'crane-1',
+      },
+      {
+        id: 'hidden',
+        title: 'B',
+        start: '2026-07-15T10:00',
+        end: '2026-07-15T11:00',
+        location: '第2ヤード',
+        resourceId: 'crane-1',
+      },
+    ];
+    const { container } = render(
+      <Harness
+        resources={[{ id: 'crane-1', title: 'クレーン1号機', extendedProps: { floor: 3 } }]}
+        events={overlapping}
+        timelineMaxLanes={1}
+        sink={sink}
+        viewProps={{ renderRowHeader: renderRowHeaderWithDetails }}
+      />,
+    );
+    expect(container.querySelector('[data-testid="row-details"]')?.textContent).toBe(
+      '3階:第2ヤード',
+    );
+    act(() => {
+      sink.current?.api.updateEvent('hidden', { location: '第3ヤード' });
+    });
+    expect(container.querySelector('[data-testid="row-details"]')?.textContent).toBe(
+      '3階:第3ヤード',
+    );
   });
 });

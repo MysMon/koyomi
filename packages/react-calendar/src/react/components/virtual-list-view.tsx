@@ -59,6 +59,48 @@ const LIST_DAY_HEADER_ESTIMATE = 24;
  */
 const VIRTUALIZE_WARN_THRESHOLD = 40;
 
+/** フォーカス中のイベント行が表す予定（日セクションのキーとオカレンスキーの組）。 */
+interface FocusedEventRow {
+  dayKey: string;
+  occurrenceKey: string;
+}
+
+/** 日セクション内のイベント行（`list-event`）を DOM 順に返す。 */
+function eventRowsOf(section: Element): HTMLElement[] {
+  return Array.from(section.querySelectorAll<HTMLElement>('[data-koyomi="list-event"]'));
+}
+
+/**
+ * イベント行が表すオカレンスのキーを返す。セクション内ウィンドウ描画中の行は
+ * `data-koyomi-occurrence` を持つのでその値を使う。全件描画のセクションの行はこの属性を
+ * 持たないが、その日のオカレンスと同じ順に全件並ぶため、行の位置（`rowIndex`）から求める。
+ */
+function occurrenceKeyOfRow(
+  row: Element,
+  rowIndex: number,
+  day: ListDay | undefined,
+): string | null {
+  return row.getAttribute('data-koyomi-occurrence') ?? day?.occurrences[rowIndex]?.key ?? null;
+}
+
+/** `focused` が表す予定のイベント行を、現在の DOM から探す（描画されていなければ `undefined`）。 */
+function findEventRow(
+  root: HTMLElement,
+  focused: FocusedEventRow,
+  days: readonly ListDay[],
+): HTMLElement | undefined {
+  const section = Array.from(root.querySelectorAll('[data-koyomi="list-day"]')).find(
+    (element) => element.getAttribute('data-koyomi-date') === focused.dayKey,
+  );
+  if (section === undefined) {
+    return undefined;
+  }
+  const day = days.find((candidate) => candidate.key === focused.dayKey);
+  return eventRowsOf(section).find(
+    (row, rowIndex) => occurrenceKeyOfRow(row, rowIndex, day) === focused.occurrenceKey,
+  );
+}
+
 /**
  * {@link VirtualListView} の props。`ListView` のカスタマイズ props に仮想化固有の設定を加える。
  */
@@ -167,6 +209,9 @@ export function VirtualListView(props: VirtualListViewProps): ReactElement | nul
   // セクションでは、描画範囲外へ出てもこのアイテムだけ描画を続ける（日セクションの
   // focusedKey と同じ趣旨のアイテム版）。
   const [focusedOccurrenceKey, setFocusedOccurrenceKey] = useState<string | null>(null);
+  // フォーカス中のイベント行が表す予定。DOM の置き換えで失われたフォーカスの復元先を
+  // 探すために使う（描画には影響しないため ref に保持する）。
+  const focusedRowRef = useRef<FocusedEventRow | null>(null);
 
   const days: readonly ListDay[] = viewModel.type === 'list' ? viewModel.days : [];
 
@@ -306,21 +351,35 @@ export function VirtualListView(props: VirtualListViewProps): ReactElement | nul
   /**
    * フォーカスが入った日セクションのキーを記録する（窓外へ出ても DOM を保持するため）。
    * イベント行へのフォーカスなら、そのオカレンスキー（セクション内ウィンドウ描画中の
-   * セクションのイベント行が持つ `data-koyomi-occurrence`）も併せて記録する。
+   * セクションのイベント行が持つ `data-koyomi-occurrence`）と、フォーカスの復元先を探すための
+   * 行の識別情報も併せて記録する。
    */
-  const handleFocus = useCallback((event: ReactFocusEvent<HTMLDivElement>): void => {
-    const target = event.target;
-    if (!(target instanceof HTMLElement)) {
-      return;
-    }
-    const section = target.closest('[data-koyomi="list-day"]');
-    const key = section?.getAttribute('data-koyomi-date') ?? null;
-    if (key !== null) {
+  const handleFocus = useCallback(
+    (event: ReactFocusEvent<HTMLDivElement>): void => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement)) {
+        return;
+      }
+      const section = target.closest('[data-koyomi="list-day"]');
+      const key = section?.getAttribute('data-koyomi-date') ?? null;
+      if (section === null || key === null) {
+        return;
+      }
       setFocusedKey(key);
-      const eventRow = target.closest('[data-koyomi="list-event"]');
+      const eventRow = target.closest<HTMLElement>('[data-koyomi="list-event"]');
       setFocusedOccurrenceKey(eventRow?.getAttribute('data-koyomi-occurrence') ?? null);
-    }
-  }, []);
+      const occurrenceKey =
+        eventRow !== null
+          ? occurrenceKeyOfRow(
+              eventRow,
+              eventRowsOf(section).indexOf(eventRow),
+              days.find((day) => day.key === key),
+            )
+          : null;
+      focusedRowRef.current = occurrenceKey !== null ? { dayKey: key, occurrenceKey } : null;
+    },
+    [days],
+  );
 
   /**
    * フォーカスがリスト外へ抜けたら pinned を解除する。
@@ -333,7 +392,21 @@ export function VirtualListView(props: VirtualListViewProps): ReactElement | nul
     }
     setFocusedKey(null);
     setFocusedOccurrenceKey(null);
+    focusedRowRef.current = null;
   }, []);
+
+  // 通常フローの日セクションと pinned の日セクション、描画範囲内のイベント行とスペーサー内の
+  // pinned イベント行は、それぞれ別の子として描画される。切り替わる瞬間は同じキーでも DOM が
+  // 置き換わり、ブラウザがフォーカスを body へ戻すため、同じ予定のイベント行へ復元する
+  // （VirtualTimelineView / VirtualResourceView と同じ方式）。
+  useLayoutEffect(() => {
+    const root = scrollRef.current;
+    const focused = focusedRowRef.current;
+    if (root === null || focused === null || root.contains(document.activeElement)) {
+      return;
+    }
+    findEventRow(root, focused, days)?.focus({ preventScroll: true });
+  });
 
   const timeZone = state.timeZone;
   const dayHeaderFormatter = useMemo(

@@ -22,7 +22,7 @@
  */
 
 import type { CSSProperties, ReactElement, Ref } from 'react';
-import { memo, useRef, useState } from 'react';
+import { memo, useMemo, useRef } from 'react';
 import type {
   BusinessHourRange,
   CalendarResource,
@@ -35,9 +35,16 @@ import type {
   TimelineSlot,
   TimeZoneId,
 } from '../../core/types';
+import { eventNotificationSignature } from '../drag-common';
+import type { CalendarInteractionCallbacks } from '../types';
 import type { TimelineDragHandlers, TimelinePreviewSegment } from '../use-timeline-drag';
 import { formatDayHeader, formatMonthTitle, formatRangeTitle } from './format';
 import { formatDateLabel, formatTimeLabel } from './month-view-parts';
+import {
+  sameOccurrenceForRender,
+  sameOccurrencesForRender,
+  sameResourceForRender,
+} from './render-equality';
 
 /**
  * タイムラインの帯（`timeline-item`）の `parts.timeText` 用に、時間指定イベントの
@@ -144,15 +151,26 @@ export interface TimelineRowDragHandlers {
  * ハンドラへ委譲することで、props の同一性を保ったまま最新の挙動を保証する
  * （`time-grid-view.tsx` の `useStableColumnDrag` と同じ設計）。
  */
-export function useStableTimelineDrag(drag: TimelineDragHandlers): TimelineRowDragHandlers {
+export function useStableTimelineDrag(
+  drag: TimelineDragHandlers,
+  callbacks: CalendarInteractionCallbacks | undefined,
+): TimelineRowDragHandlers {
   const dragRef = useRef(drag);
   dragRef.current = drag;
-  const [stable] = useState<TimelineRowDragHandlers>(() => ({
-    getRowProps: (row) => dragRef.current.getRowProps(row),
-    getItemProps: (item) => dragRef.current.getItemProps(item),
-    getResizeHandleProps: (item, edge) => dragRef.current.getResizeHandleProps(item, edge),
-  }));
-  return stable;
+  // 追加通知系コールバック（`onEventDoubleClick` 等）の指定の有無が変わると、予定要素に付ける
+  // リスナーの集合が変わる。そのときだけラッパーを作り直し、memo 化した子に props を
+  // 組み立て直させる（関数を差し替えただけでは作り直さない。呼び出し時点の関数は
+  // フック側が常に最新のものを使う）。
+  const notificationSignature = eventNotificationSignature(callbacks);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 上記のとおり、ラッパーを作り直す契機としてだけ使う
+  return useMemo<TimelineRowDragHandlers>(
+    () => ({
+      getRowProps: (row) => dragRef.current.getRowProps(row),
+      getItemProps: (item) => dragRef.current.getItemProps(item),
+      getResizeHandleProps: (item, edge) => dragRef.current.getResizeHandleProps(item, edge),
+    }),
+    [notificationSignature],
+  );
 }
 
 /**
@@ -199,34 +217,28 @@ export function overlapsTimeWindow(
   return endMinutes > timeWindow.startMinutes && startMinutes < timeWindow.endMinutes;
 }
 
-/** `CalendarResource | null` の、表示に影響する内容が等しいかどうかを比較する。 */
+/**
+ * `CalendarResource | null` の内容が等しいかどうかを比較する
+ * （全フィールドを対象にする。{@link sameResourceForRender}）。
+ */
 export function sameResource(a: CalendarResource | null, b: CalendarResource | null): boolean {
-  if (a === b) {
-    return true;
-  }
-  if (a === null || b === null) {
-    return false;
-  }
-  return a.id === b.id && a.title === b.title && a.color === b.color;
+  return sameResourceForRender(a, b);
 }
 
-/** `TimelineItem` 1 件分の、表示に影響する内容が等しいかどうかを比較する。 */
+/**
+ * `TimelineItem` 1 件分の内容が等しいかどうかを比較する
+ * （オカレンスは {@link sameOccurrenceForRender}、加えて配置情報）。
+ */
 export function sameTimelineItem(a: TimelineItem, b: TimelineItem): boolean {
   if (a === b) {
     return true;
   }
   return (
-    a.occurrence.key === b.occurrence.key &&
-    a.occurrence.event.title === b.occurrence.event.title &&
-    a.occurrence.event.color === b.occurrence.event.color &&
-    a.occurrence.event.resourceId === b.occurrence.event.resourceId &&
-    a.occurrence.event.editable === b.occurrence.event.editable &&
-    a.occurrence.allDay === b.occurrence.allDay &&
-    a.occurrence.start.getTime() === b.occurrence.start.getTime() &&
-    a.occurrence.end.getTime() === b.occurrence.end.getTime() &&
+    sameOccurrenceForRender(a.occurrence, b.occurrence) &&
     a.startMinutes === b.startMinutes &&
     a.endMinutes === b.endMinutes &&
     a.lane === b.lane &&
+    a.hidden === b.hidden &&
     a.continuesBefore === b.continuesBefore &&
     a.continuesAfter === b.continuesAfter
   );
@@ -246,7 +258,13 @@ export function sameTimelineItems(a: readonly TimelineItem[], b: readonly Timeli
   });
 }
 
-/** `TimelineRow` の、`TimelineRowGroup` の表示に影響する内容が等しいかどうかを比較する。 */
+/**
+ * `TimelineRow` 全体の内容が等しいかどうかを比較する。
+ *
+ * 行をそのまま受け取るレンダラー（`renderRowHeader`）が読み取れるフィールドを
+ * すべて対象にする（あふれ件数 `overflowCount` と、非表示になったオカレンス
+ * `hiddenItems` を含む）。
+ */
 export function sameTimelineRow(a: TimelineRow, b: TimelineRow): boolean {
   if (a === b) {
     return true;
@@ -255,10 +273,12 @@ export function sameTimelineRow(a: TimelineRow, b: TimelineRow): boolean {
     a.key === b.key &&
     sameResource(a.resource, b.resource) &&
     a.laneCount === b.laneCount &&
+    a.overflowCount === b.overflowCount &&
     a.depth === b.depth &&
     a.hasChildren === b.hasChildren &&
     a.collapsed === b.collapsed &&
-    sameTimelineItems(a.items, b.items)
+    sameTimelineItems(a.items, b.items) &&
+    sameOccurrencesForRender(a.hiddenItems, b.hiddenItems)
   );
 }
 

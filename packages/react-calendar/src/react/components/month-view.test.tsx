@@ -1166,7 +1166,7 @@ function StableDayDragHarness(props: {
   dayDrag: DayDragHandlers;
   onStable: (stable: MonthDayDragHandlers) => void;
 }): null {
-  const stable = useStableDayDrag(props.dayDrag);
+  const stable = useStableDayDrag(props.dayDrag, undefined);
   props.onStable(stable);
   return null;
 }
@@ -1262,6 +1262,129 @@ describe('MonthView - dayDrag 参照安定化による再レンダー抑制', ()
     expect(countFor('2026-07-01')).toBeGreaterThan(baselineWeek1);
     // 第5週は selectionSpan が null のまま、dayDrag も参照安定であるため
     // MonthWeekRow の memo が効き、再レンダーされない（renderDayCell も再度呼ばれない）
+    expect(countFor('2026-07-29')).toBe(baselineWeek5);
+  });
+});
+
+describe('MonthView - ドラッグ中のイベント（data-koyomi-dragging）', () => {
+  /** 7/14（火、第3週）の単日イベントと、同じ週の別イベント。 */
+  const events: readonly CalendarEvent[] = [
+    { id: 'dragged', title: '移動する予定', start: '2026-07-14T10:00', end: '2026-07-14T11:00' },
+    { id: 'other', title: '別の予定', start: '2026-07-15T10:00', end: '2026-07-15T11:00' },
+  ];
+
+  /** 指定イベントの month-event 要素をすべて返す。 */
+  function segmentsOf(container: HTMLElement, eventId: string): Element[] {
+    return Array.from(
+      container.querySelectorAll(
+        `[data-koyomi="month-event"][data-koyomi-occurrence^="${eventId}@"]`,
+      ),
+    );
+  }
+
+  /** 指定イベントのオカレンスキー（`data-koyomi-occurrence`）を返す。 */
+  function occurrenceKeyOf(container: HTMLElement, eventId: string): string {
+    const key = segmentsOf(container, eventId)[0]?.getAttribute('data-koyomi-occurrence');
+    if (key === null || key === undefined) {
+      throw new Error(`イベント ${eventId} のセグメントが見つかりません`);
+    }
+    return key;
+  }
+
+  it('移動ドラッグのプレビュー中は、対象の month-event にだけ data-koyomi-dragging="true" が付き、終了すると外れる', () => {
+    const apiRef: { current: CalendarApi | null } = { current: null };
+    const { container } = render(<Harness events={events} apiRef={apiRef} />);
+    expect(segmentsOf(container, 'dragged')[0]).not.toHaveAttribute('data-koyomi-dragging');
+
+    act(() => {
+      apiRef.current?.setDragPreview({
+        kind: 'move',
+        occurrenceKey: occurrenceKeyOf(container, 'dragged'),
+        range: {
+          start: new Date('2026-07-15T15:00:00Z'), // 2026-07-16 0:00 JST
+          end: new Date('2026-07-16T15:00:00Z'), // 2026-07-17 0:00 JST
+        },
+        allDay: true,
+      });
+    });
+    expect(segmentsOf(container, 'dragged')[0]).toHaveAttribute('data-koyomi-dragging', 'true');
+    expect(segmentsOf(container, 'other')[0]).not.toHaveAttribute('data-koyomi-dragging');
+
+    act(() => {
+      apiRef.current?.setDragPreview(null);
+    });
+    expect(segmentsOf(container, 'dragged')[0]).not.toHaveAttribute('data-koyomi-dragging');
+  });
+
+  it('ドロップ先が別の週でも、ドラッグ元の週にある month-event に data-koyomi-dragging="true" が付く', () => {
+    const apiRef: { current: CalendarApi | null } = { current: null };
+    const { container } = render(<Harness events={events} apiRef={apiRef} />);
+
+    act(() => {
+      apiRef.current?.setDragPreview({
+        kind: 'move',
+        occurrenceKey: occurrenceKeyOf(container, 'dragged'),
+        range: {
+          start: new Date('2026-07-28T15:00:00Z'), // 2026-07-29 0:00 JST（第5週）
+          end: new Date('2026-07-29T15:00:00Z'),
+        },
+        allDay: true,
+      });
+    });
+    expect(segmentsOf(container, 'dragged')[0]).toHaveAttribute('data-koyomi-dragging', 'true');
+  });
+
+  it('複数の週にまたがるイベントは、すべての週のセグメントに data-koyomi-dragging="true" が付く', () => {
+    const apiRef: { current: CalendarApi | null } = { current: null };
+    const spanning: readonly CalendarEvent[] = [
+      // 7/10（金）〜 7/13（月）: 第2週と第3週にまたがる終日イベント
+      { id: 'dragged', title: '合宿', start: '2026-07-10', end: '2026-07-14', allDay: true },
+    ];
+    const { container } = render(<Harness events={spanning} apiRef={apiRef} />);
+    expect(segmentsOf(container, 'dragged')).toHaveLength(2);
+
+    act(() => {
+      apiRef.current?.setDragPreview({
+        kind: 'move',
+        occurrenceKey: occurrenceKeyOf(container, 'dragged'),
+        range: {
+          start: new Date('2026-07-19T15:00:00Z'), // 2026-07-20 0:00 JST
+          end: new Date('2026-07-23T15:00:00Z'),
+        },
+        allDay: true,
+      });
+    });
+    for (const segment of segmentsOf(container, 'dragged')) {
+      expect(segment).toHaveAttribute('data-koyomi-dragging', 'true');
+    }
+  });
+
+  it('移動ドラッグのプレビューが更新されても、対象イベントも選択帯も含まない週は再レンダーされない', () => {
+    const calls: string[] = [];
+    const renderDayCell = vi.fn((day: MonthDay, ctx: SlotRenderContext) => {
+      calls.push(day.key);
+      return ctx.defaultContent;
+    });
+    const apiRef: { current: CalendarApi | null } = { current: null };
+    const { container } = render(
+      <Harness events={events} apiRef={apiRef} renderDayCell={renderDayCell} />,
+    );
+    const countFor = (key: string): number => calls.filter((k) => k === key).length;
+    const baselineWeek3 = countFor('2026-07-14'); // ドラッグ対象のイベントがある週
+    const baselineWeek5 = countFor('2026-07-29'); // 対象イベントも選択帯も含まない週
+
+    act(() => {
+      apiRef.current?.setDragPreview({
+        kind: 'move',
+        occurrenceKey: occurrenceKeyOf(container, 'dragged'),
+        range: {
+          start: new Date('2026-07-15T15:00:00Z'), // 2026-07-16 0:00 JST（同じ第3週）
+          end: new Date('2026-07-16T15:00:00Z'),
+        },
+        allDay: true,
+      });
+    });
+    expect(countFor('2026-07-14')).toBeGreaterThan(baselineWeek3);
     expect(countFor('2026-07-29')).toBe(baselineWeek5);
   });
 });

@@ -352,6 +352,8 @@ calendar.api.updateOptions({ hiddenWeekdays: [] }); // すべて表示
 | `TimeGridView` | `renderEvent`（`renderTimeGridEvent`） | 時間指定イベントブロックの表示内容（終日行は対象外。終日行は `renderAllDayEvent` を使う） |
 | `TimeGridView` | `renderAllDayEvent`（`renderTimeGridAllDayEvent`） | 終日行の帯の表示内容（既定はタイトルのみ） |
 | `TimeGridView` | `renderDayHeader`（`renderTimeGridDayHeader`） | 日ヘッダーの内容 |
+| `TimeGridView` | `renderOverflowLabel`（`renderTimeGridOverflowLabel`） | 終日行の「+N 件」ラベルの内容（[終日行のあふれ上限](#終日行のあふれ上限alldaymaxevents) を指定した場合） |
+| `TimeGridView` | `overflowButtonProps`（`timeGridOverflowButtonProps`） | 終日行の「+N 件」ボタンに追加する props（`MonthView` と同じ用途） |
 | `ListView` | `renderEvent`（`renderListEvent`） | 予定行の表示内容（`ctx.parts` に時刻・色見本・タイトルの部位ノードが渡される） |
 | `ListView` | `renderDayHeader`（`renderListDayHeader`） | 日付見出しの内容 |
 | `YearView` | `renderMonthHeader`（`renderYearMonthHeader`） | ミニ月グリッドの見出しの内容 |
@@ -363,6 +365,8 @@ calendar.api.updateOptions({ hiddenWeekdays: [] }); // すべて表示
 | `ResourceView` | `renderEvent`（`renderResourceEvent`） | 時間指定イベントブロックの表示内容（時間指定は `renderEvent`・終日は `renderAllDayItem`） |
 | `ResourceView` | `renderAllDayItem`（`renderResourceAllDayItem`） | 終日アイテムの表示内容（既定はタイトルのみ）。`VirtualResourceView` にも同じ prop がある |
 | `ResourceView` | `renderColumnHeader`（`renderResourceColumnHeader`） | 列見出しの内容（リソース名、または未割り当て列は `messages.resource.unassigned`）をラップ・置換 |
+| `ResourceView` | `renderOverflowLabel`（`renderResourceOverflowLabel`） | 終日行の「+N 件」ラベルの内容（[終日行のあふれ上限](#終日行のあふれ上限alldaymaxevents) を指定した場合）。`VirtualResourceView` にも同じ prop がある |
+| `ResourceView` | `overflowButtonProps`（`resourceOverflowButtonProps`） | 終日行の「+N 件」ボタンに追加する props（`MonthView` と同じ用途）。`VirtualResourceView` にも同じ prop がある |
 | `TimelineView` | `renderEvent`（`renderTimelineEvent`） | 帯（タイムラインアイテム）の表示内容 |
 | `TimelineView` | `renderRowHeader`（`renderTimelineRowHeader`） | 行見出しの内容（リソース名、または未割り当て行は `messages.timeline.unassigned`）をラップ・置換 |
 | `Toolbar` | `views`（`readonly CalendarViewType[]`） | ビュー切替ボタンとして表示するビューの一覧・並び順（既定 `['month', 'week', 'day', 'list']`。年・複数月・リソース・タイムラインビューは opt-in） |
@@ -406,7 +410,7 @@ function Agenda() {
   ```
 
 - `estimateDayHeight`（数値または `(day, index) => number`）は実測が入るまでの推定高です。実際の高さは ResizeObserver で自動測定・補正されます。`overscan`（既定 3）で前後の追加描画日数を調整できます。負数・`0`・`NaN` 等の不正な値（関数が返す値を含む）は `0` として扱われ、レイアウト計算（合計高・スペーサ高）が壊れないよう安全側にクランプされます。
-- `CalendarView` を使っている場合は、`<CalendarView virtualizeList />`（必要に応じて `listEstimateDayHeight` / `listOverscan`）で list ビューだけを仮想化に切り替えられます。`renderListEvent` などのリスト系 props はそのまま転送されます。
+- `CalendarView` を使っている場合は、`<CalendarView virtualizeList />` で list ビューだけを仮想化に切り替えられます。`VirtualListView` の props は `list` を付けた名前（`listEstimateDayHeight` / `listOverscan` / `listEstimateItemHeight` / `listSectionItemWindowThreshold` / `onListVisibleRangeChange`）で渡せます。`renderListEvent` などのリスト系 props はそのまま転送されます。
 - `data-koyomi-virtualized="true"` が付き、`role="list"` / 日セクションの `role="listitem"` と件数入りの `aria-label` が付与されます。日セクションの内容（`data-koyomi-*` 構造）は `ListView` と完全に一致します。
 - フォーカス中の日セクションは、スクロールで可視窓の外に出ても DOM を保持し続けます（pinned セクション）。この pinned セクション内の操作要素は `tabIndex={-1}` になりタブ順から外れます（窓内に戻ると既定の `tabIndex` に戻ります）。`VirtualResourceView` / `VirtualTimelineView` の pinned 列・行も同じ規則です。
 - **1 日に大量の予定があるセクション**は、日単位の仮想化に加えてセクション内でもウィンドウ描画されます。1 日の予定件数が `sectionItemWindowThreshold`（既定 50）を超えるセクションでは、可視範囲＋overscan のイベント行だけを描画し、残りはイベント行の推定高 `estimateItemHeight`（既定 32）に基づく高さのスペーサー（`div[data-koyomi="list-event-spacer"]`、`data-edge="before"` / `"after"`）で置き換えます。閾値以下のセクションは全イベント行を描画します。ウィンドウ描画中のセクションでは各イベント行にオカレンスキー属性 `data-koyomi-occurrence` が付き、フォーカス中のイベント行は描画範囲の外に出ても描画され続けます（`data-koyomi-pinned="true"` が付き `tabIndex={-1}` でタブ順から外れます。pinned 日セクションと同じ規則）。日セクションの `aria-label` の件数は描画範囲ではなくその日の全予定件数を表します。
@@ -439,7 +443,7 @@ function CraneSchedule() {
 - どちらも **境界寸法は CSS で指定します**。`VirtualTimelineView` は `[data-koyomi="timeline-body"]` の `max-height`（既定テーマは 640px）、`VirtualResourceView` はルート `[data-koyomi="resource"]` の境界幅（横スクロールを担う要素）です。境界寸法が無い環境では仮想化は無害に無効化され、全件描画へフォールバックします（開発ビルドで一度警告します）。`VirtualTimelineView` の時間軸（横方向）は、横スクロールを担う `[data-koyomi="timeline-body"]` の幅がそのまま境界幅になるため追加の指定は不要です（トラック幅は既定テーマの 1 日 720px、`'hour'` 以外のズーム粒度では 1 日 96px の `min-width` が決めます）。
 - フォーカス中のリソース（行・列）は、スクロールで可視窓の外に出ても DOM を保持し続けます（`VirtualListView` の pinned 日セクションと同じ方式）。`VirtualResourceView` は列見出し・終日セル・本文列の 3 箇所がまとめて保持されます。 pinned 状態の行・列に含まれるイベントボタン等の操作要素は `tabIndex={-1}` になりタブ順から外れます（窓内へ戻ると既定の `tabIndex` に戻ります。列見出し・行見出し自体はもともと操作対象ではないため対象外）。
 - `ref` 経由で `scrollToResource(resourceId, options?)`（`resourceId` は未割り当てへは `null`、`options.align` は `'auto' | 'start' | 'center'`）を呼べます。
-- `CalendarView` を使っている場合は、`<CalendarView virtualizeResource />` / `<CalendarView virtualizeTimeline />` でリソース・タイムラインビューだけを仮想化に切り替えられます。`renderResourceEvent` / `renderResourceAllDayItem` / `renderTimelineEvent` などの既存のカスタマイズ props はそのまま転送されます（`virtualizeList` と同じ方式）。
+- `CalendarView` を使っている場合は、`<CalendarView virtualizeResource />` / `<CalendarView virtualizeTimeline />` でリソース・タイムラインビューだけを仮想化に切り替えられます。`renderResourceEvent` / `renderResourceAllDayItem` / `renderTimelineEvent` などの既存のカスタマイズ props はそのまま転送されます（`virtualizeList` と同じ方式）。仮想化版だけが持つ props は、`VirtualResourceView` は `resourceColumnWidth` / `resourceOverscan` / `onResourceVisibleRangeChange`、`VirtualTimelineView` は `timelineEstimateRowHeight` / `timelineOverscan` / `timelineOverscanDays` / `onTimelineVisibleRangeChange` として渡せます（`ref` は転送されないため、`scrollToResource` を使う場合は各コンポーネントを直接使ってください）。
 
 ```tsx
 const handleRef = useRef<VirtualTimelineViewHandle>(null);
@@ -652,7 +656,7 @@ function App() {
 
 ## 初期スクロール位置（initialScrollTime / scrollToTime）
 
-週/日ビュー・リソースビューは、マウント時に一度だけ指定時刻の位置へスクロールする `initialScrollTime` prop を持ちます（`CalendarOptions` ではなく、`TimeGridView`/`ResourceView`/`VirtualResourceView` それぞれの props です）。表示時間帯制限（`slotMinTime`/`slotMaxTime`）とは独立して機能し、両方を併用できます。
+週/日ビュー・リソースビューは、グリッドが表示された時点で一度だけ指定時刻の位置へスクロールする `initialScrollTime` prop を持ちます（`CalendarOptions` ではなく、`TimeGridView`/`ResourceView`/`VirtualResourceView` それぞれの props です）。マウント時にグリッドが表示されていればマウント時に適用されます。リソースが後から読み込まれた場合（空状態からグリッドへ切り替わったとき）や、別のビューの間もコンポーネントをマウントしたままにしていて後からそのビューへ切り替えた場合は、グリッドが表示されるたびに適用されます。表示時間帯制限（`slotMinTime`/`slotMaxTime`）とは独立して機能し、両方を併用できます。
 
 ```tsx
 import { useRef } from 'react';
@@ -675,8 +679,9 @@ function App() {
 }
 
 // 期待される動作:
-// - マウント時に本体（[data-koyomi="timegrid-body"]）が 9:00 の位置へ一度だけスクロールする
-// - initialScrollTime を事後に変更しても再適用されない（ref.current.scrollToTime を使う）
+// - グリッドが表示された時点（この例ではマウント時）に、本体（[data-koyomi="timegrid-body"]）が
+//   9:00 の位置へ一度だけスクロールする
+// - グリッドの表示中に initialScrollTime を変更しても再適用されない（ref.current.scrollToTime を使う）
 // - ボタンをクリックすると 13:00 の位置へスクロールする
 ```
 
@@ -731,6 +736,8 @@ DOM 上はルート要素に `data-koyomi-scale="hour\|day\|week\|month"` が付
 
 `CalendarOptions.timelineMaxLanes`（既定は未指定 = 無制限。opt-in）で、タイムラインビューの行内に表示する最大レーン数を制限できます。指定すると、行内で時間が重なる帯を積んだ結果このレーン数を超える帯は非表示になり、行末の「+N 件」バッジ（`[data-koyomi="timeline-overflow"]`）に集約されます。行の高さは表示レーン数（あふれ分を除く）にのみ追従するため、多数の予定が同時刻に集中しても行が際限なく伸びなくなります。
 
+設定後に `api.updateOptions({ timelineMaxLanes: null })` を呼ぶと上限を解除できます（無制限に戻ります）。
+
 ```tsx
 import { CalendarProvider, TimelineView, useCalendar } from '@koyomi-cal/react';
 import '@koyomi-cal/react/theme.css';
@@ -761,6 +768,8 @@ function App() {
 
 `CalendarOptions.allDayMaxEvents`（既定は未指定 = 無制限。opt-in）で、週/日ビューとリソースビューの終日行に表示する予定の最大数を制限できます。指定すると、超過した分は非表示になり、あふれのある日（リソースビューでは列）の「+N 件」ボタン（`[data-koyomi="allday-overflow"]`）に集約されます。終日行の高さは表示分（あふれ分を除くレーン数＋「+N 件」ボタンの 1 行）にのみ追従するため、同じ日に多数の終日予定が集中しても終日行が際限なく伸びなくなります。
 
+設定後に `api.updateOptions({ allDayMaxEvents: null })` を呼ぶと上限を解除できます（無制限に戻ります）。
+
 ```tsx
 import { CalendarProvider, TimeGridView, useCalendar } from '@koyomi-cal/react';
 import '@koyomi-cal/react/theme.css';
@@ -785,7 +794,7 @@ function App() {
 
 0 以下・非有限は `1` へ、小数は切り捨てて 1 以上の整数へ正規化されます。ビューモデルでは、週/日ビューは `TimeGridDay.allDayOverflowCount`（その日のあふれ件数）と `EventSegment.hidden`（個々の帯があふれで非表示かどうか）で参照できます（`TimeGridViewModel.allDayLaneCount` は表示レーンのみを数えます）。リソースビューは列（リソース × 日）ごとに独立して判定され、`ResourceColumn.allDayItems`（先頭 `allDayMaxEvents` 件に制限された表示分）・`ResourceColumn.hiddenAllDayItems`（あふれたオカレンス一覧）・`ResourceColumn.allDayOverflowCount`（あふれ件数）で参照できます。
 
-「+N 件」ボタンの表示内容は `messages.month.overflow` を再利用します（月ビューと同じ「+N 件」文言。専用のメッセージは追加していません）。クリック時の動作は `callbacks.onAllDayOverflowClick` で差し替えられます（対象の日・ビュー種別（リソースビューでは対象列 `column` も）・非表示のオカレンス一覧・表示中のオカレンス一覧が渡されます）。省略時は、週/日ビューではその日の日ビューに切り替わり（月ビューの `onOverflowClick` の既定と同じ）、リソースビューでは何もしません。ボタンのラベル内容は各ビューの `renderOverflowLabel` prop で差し替えられ、自前ポップオーバーの開閉状態を支援技術に伝える `aria-*` 属性は `overflowButtonProps` prop（`overflowPopoverButtonProps` ヘルパーの戻り値をそのまま返せます）で付与できます（いずれも月ビューの同名 prop と同じ連携面です）。
+「+N 件」ボタンの表示内容は `messages.month.overflow` を再利用します（月ビューと同じ「+N 件」文言。専用のメッセージは追加していません）。クリック時の動作は `callbacks.onAllDayOverflowClick` で差し替えられます（対象の日・ビュー種別（リソースビューでは対象列 `column` も）・非表示のオカレンス一覧・表示中のオカレンス一覧が渡されます）。省略時は、週/日ビューではその日の日ビューに切り替わり（月ビューの `onOverflowClick` の既定と同じ）、リソースビューでは何もしません。ボタンのラベル内容は各ビューの `renderOverflowLabel` prop で差し替えられ、自前ポップオーバーの開閉状態を支援技術に伝える `aria-*` 属性は `overflowButtonProps` prop（`overflowPopoverButtonProps` ヘルパーの戻り値をそのまま返せます）で付与できます（いずれも月ビューの同名 prop と同じ連携面です）。`CalendarView` 経由では、週/日ビューは `renderTimeGridOverflowLabel` / `timeGridOverflowButtonProps`、リソースビューは `renderResourceOverflowLabel` / `resourceOverflowButtonProps` で渡せます。
 
 ## リソースの階層グルーピング（parentId・折りたたみ）
 

@@ -190,7 +190,7 @@ div[data-koyomi="timegrid"][data-koyomi-days="<可視列数>"] (style: --koyomi-
   focusable を row/gridcell の所有関係の外に置かないため）。範囲選択プレビュー
   （`day-selection`）も `allday-cells` 直下に置き、focusable を含まず `aria-hidden` で除外する。
   判断根拠・既知の制限の詳細は `docs/accessibility.md` を参照
-- `initialScrollTime` prop（マウント時に一度だけ `timegrid-body` を指定時刻へスクロール）と `ref` 経由の `TimeGridViewHandle.scrollToTime(time)`（同じ処理を命令的に実行）は `useLayoutEffect` + `useImperativeHandle` で実装され、DOM 構造・属性は変更しない（`react/scroll-to-time.ts` の `scrollContainerToTime` を共有利用）
+- `initialScrollTime` prop（`timegrid-body` が描画された時点で一度だけ指定時刻へスクロール。マウント時に限らず、別のビューから切り替わって後から描画された場合もその時点で適用する）と `ref` 経由の `TimeGridViewHandle.scrollToTime(time)`（同じ処理を命令的に実行）は `useLayoutEffect` + `useImperativeHandle` で実装され、DOM 構造・属性は変更しない（`react/scroll-to-time.ts` の `scrollContainerToTime` を共有利用）
 
 ## リストビュー（ListView）
 
@@ -313,7 +313,7 @@ div[data-koyomi="multimonth"]
 **同じ部位名**を使い、デフォルトテーマのスタイルを共有する（列ごとに `layoutTimeGridItems` を
 実行した結果を、週/日ビューの日列と同じ描画で表示するだけのため）。
 
-`slotMinTime`/`slotMaxTime`・`--koyomi-timegrid-hours`・`continuesBefore`/`continuesAfter` の拡張・`initialScrollTime`/`ResourceViewHandle.scrollToTime` は週/日ビューと同じ規則（詳細は前節参照）。
+`slotMinTime`/`slotMaxTime`・`--koyomi-timegrid-hours`・`continuesBefore`/`continuesAfter` の拡張・`initialScrollTime`/`ResourceViewHandle.scrollToTime` は週/日ビューと同じ規則（詳細は前節参照）。`initialScrollTime` を適用する「グリッドが描画された時点」には、空状態（`resource-empty`）からグリッドへ切り替わった時点（リソースが後から読み込まれた場合）も含む。
 
 ```
 div[data-koyomi="resource"][data-koyomi-columns="<列数>"] (style: --koyomi-timegrid-hours=時間数)
@@ -594,16 +594,26 @@ div[data-koyomi="timeline"][data-koyomi-virtualized="true"][data-koyomi-days="<�
 `state.view` に応じて `MonthView` / `TimeGridView` / `ListView` / `YearView` / `MultiMonthView` /
 `ResourceView` / `TimelineView` を出し分けるだけのスイッチ。props はビュー名を接頭辞にした名前で
 各ビューへ転送する（`renderMonthEvent` / `renderMonthDayCell` / `monthOverflowButtonProps` /
+`renderMonthOverflowLabel` /
 `renderTimeGridEvent` / `renderTimeGridAllDayEvent` / `renderTimeGridDayHeader` /
-`timeGridInitialScrollTime` / `renderListEvent` / `renderListDayHeader` /
+`timeGridInitialScrollTime` / `renderTimeGridOverflowLabel` / `timeGridOverflowButtonProps` /
+`renderListEvent` / `renderListDayHeader` /
 `renderYearMonthHeader` / `renderYearDayCell` / `renderMultiMonthEvent` /
-`renderMultiMonthDayCell` / `multiMonthOverflowButtonProps` / `renderResourceEvent` /
+`renderMultiMonthDayCell` / `multiMonthOverflowButtonProps` /
+`renderMultiMonthOverflowLabel` / `renderResourceEvent` /
 `renderResourceAllDayItem` / `renderResourceColumnHeader` / `resourceInitialScrollTime` /
-`renderTimelineEvent` / `renderTimelineRowHeader`）。文言・aria-label 系の props は存在せず、
+`renderResourceOverflowLabel` / `resourceOverflowButtonProps` /
+`renderTimelineEvent` / `renderTimelineRowHeader`）。`render` / `on` で始まる prop は
+その直後にビュー名を入れる（`onListVisibleRangeChange` 等）。各ビューの props は `ref` を除いて
+すべて転送される。文言・aria-label 系の props は存在せず、
 すべて `CalendarProvider` の中央メッセージカタログ（`messages` prop）から解決される。
 `virtualizeList`/`virtualizeResource`/`virtualizeTimeline` を渡すと対応するビューは
 `VirtualListView`/`VirtualResourceView`/`VirtualTimelineView` で描画され、
-`listEstimateDayHeight` / `listOverscan` が list 系の仮想化へ転送される。
+仮想化版だけが持つ props（`listEstimateDayHeight` / `listOverscan` / `listEstimateItemHeight` /
+`listSectionItemWindowThreshold` / `onListVisibleRangeChange` / `resourceColumnWidth` /
+`resourceOverscan` / `onResourceVisibleRangeChange` / `timelineEstimateRowHeight` /
+`timelineOverscan` / `timelineOverscanDays` / `onTimelineVisibleRangeChange`）はそのときだけ
+転送される（`virtualize*` が偽のときは無視）。
 
 ## Toolbar の文言
 

@@ -20,7 +20,7 @@ import type {
   PointerEvent as ReactPointerEvent,
   Ref,
 } from 'react';
-import { memo, useRef, useState } from 'react';
+import { memo, useMemo, useRef } from 'react';
 import { addDaysInZone, startOfDayInZone } from '../../core/timezone';
 import type {
   CalendarViewType,
@@ -31,8 +31,10 @@ import type {
   MonthWeek,
   TimeZoneId,
 } from '../../core/types';
+import { eventNotificationSignature } from '../drag-common';
 import type { CommonMessages } from '../locales/types';
 import type {
+  CalendarInteractionCallbacks,
   EventContentContext,
   EventContentRenderer,
   MonthOverflowButtonProps,
@@ -67,16 +69,27 @@ export interface MonthDayDragHandlers {
  * （`time-grid-view.tsx` の `useStableColumnDrag` と同じパターン。`MonthView` と
  * `MultiMonthView` の両方から使う）。
  */
-export function useStableDayDrag(dayDrag: DayDragHandlers): MonthDayDragHandlers {
+export function useStableDayDrag(
+  dayDrag: DayDragHandlers,
+  callbacks: CalendarInteractionCallbacks | undefined,
+): MonthDayDragHandlers {
   const dragRef = useRef(dayDrag);
   dragRef.current = dayDrag;
-  const [stable] = useState<MonthDayDragHandlers>(() => ({
-    getDayCellProps: (day) => dragRef.current.getDayCellProps(day),
-    getSegmentProps: (segment) => dragRef.current.getSegmentProps(segment),
-    getSegmentResizeHandleProps: (segment, edge) =>
-      dragRef.current.getSegmentResizeHandleProps(segment, edge),
-  }));
-  return stable;
+  // 追加通知系コールバック（`onEventDoubleClick` 等）の指定の有無が変わると、予定要素に付ける
+  // リスナーの集合が変わる。そのときだけラッパーを作り直し、memo 化した子に props を
+  // 組み立て直させる（関数を差し替えただけでは作り直さない。呼び出し時点の関数は
+  // フック側が常に最新のものを使う）。
+  const notificationSignature = eventNotificationSignature(callbacks);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 上記のとおり、ラッパーを作り直す契機としてだけ使う
+  return useMemo<MonthDayDragHandlers>(
+    () => ({
+      getDayCellProps: (day) => dragRef.current.getDayCellProps(day),
+      getSegmentProps: (segment) => dragRef.current.getSegmentProps(segment),
+      getSegmentResizeHandleProps: (segment, edge) =>
+        dragRef.current.getSegmentResizeHandleProps(segment, edge),
+    }),
+    [notificationSignature],
+  );
 }
 
 /** `Intl.DateTimeFormat` インスタンスのキャッシュ（`locale|timeZone|種別` をキーにする）。 */
@@ -448,6 +461,41 @@ export function computeWeekSelectionSpan(
 }
 
 /**
+ * ドラッグ中のオカレンスのキーのうち、この週の {@link MonthWeekRow} へ渡す値を求める。
+ *
+ * 週内にそのオカレンスの表示中のセグメントがあればキーをそのまま返し、なければ
+ * `null` を返す。無関係な週へは常に同じ `null` が渡るため、`memo` 化した
+ * `MonthWeekRow` はドラッグの開始・終了で再レンダーされない
+ * （`selectionSpan` を交差する週にだけ渡すのと同じ狙い）。
+ *
+ * @param week - 対象の週
+ * @param draggingOccurrenceKey - ドラッグ（移動・リサイズ）中のオカレンスのキー
+ *   （`DragPreview.occurrenceKey`。ドラッグ中でない・新規作成中は `null`）
+ * @returns この週に渡すキー。週内に該当セグメントがなければ `null`
+ * @example
+ * ```tsx
+ * const draggingOccurrenceKey = state.dragPreview?.occurrenceKey ?? null;
+ * <MonthWeekRow
+ *   week={week}
+ *   draggingOccurrenceKey={weekDraggingOccurrenceKey(week, draggingOccurrenceKey)}
+ * />
+ * ```
+ */
+export function weekDraggingOccurrenceKey(
+  week: MonthWeek,
+  draggingOccurrenceKey: string | null,
+): string | null {
+  if (draggingOccurrenceKey === null) {
+    return null;
+  }
+  return week.segments.some(
+    (segment) => !segment.hidden && segment.occurrence.key === draggingOccurrenceKey,
+  )
+    ? draggingOccurrenceKey
+    : null;
+}
+
+/**
  * 週の可視列のうち、roving tabindex の現在の Tab ストップになっているセルの
  * 可視列インデックスを求める。この週に該当セルがなければ `null`。
  *
@@ -489,6 +537,13 @@ interface MonthWeekRowProps {
    * 違反しているか。`selectionSpan` が `null` の週では無視される。
    */
   selectionInvalid: boolean;
+  /**
+   * この週にセグメントがある、ドラッグ（移動・リサイズ）中のオカレンスのキー
+   * （{@link weekDraggingOccurrenceKey} の結果）。該当するセグメントがない週では `null`。
+   * 該当セグメントのボタンをドラッグの開始・終了時に再評価させ、
+   * `dayDrag.getSegmentProps` が返す `data-koyomi-dragging` を反映するために使う。
+   */
+  draggingOccurrenceKey: string | null;
   /**
    * roving tabindex（`CalendarProvider` の `gridNavigation`）が有効か。
    * `true` の場合、インタラクティブな日セルの `tabIndex` は
@@ -567,6 +622,7 @@ export const MonthWeekRow = memo(function MonthWeekRow(props: MonthWeekRowProps)
     locale,
     selectionSpan,
     selectionInvalid,
+    draggingOccurrenceKey,
     navEnabled,
     navActiveCol,
     dayDrag,
@@ -712,6 +768,7 @@ export const MonthWeekRow = memo(function MonthWeekRow(props: MonthWeekRowProps)
                     view={view}
                     commonMessages={commonMessages}
                     dayDrag={dayDrag}
+                    isDragging={segment.occurrence.key === draggingOccurrenceKey}
                   />
                 ))}
             </div>
@@ -748,6 +805,13 @@ const MonthEventButton = memo(function MonthEventButton(props: {
   /** 中央メッセージカタログの `common` グループ（イベント aria-label・区切り記号の組み立てに使う）。 */
   commonMessages: CommonMessages;
   dayDrag: MonthDayDragHandlers;
+  /**
+   * このセグメントのオカレンスがドラッグ（移動・リサイズ）中か。`memo` の判定にだけ使う。
+   * `dayDrag` は参照が変わらないため、この値がドラッグの開始・終了で変わることで
+   * ボタンが再評価され、`dayDrag.getSegmentProps` が返す `data-koyomi-dragging` が
+   * 反映される（属性の付与条件そのものは `useDayDrag` が決める）。
+   */
+  isDragging: boolean;
 }): ReactElement {
   const {
     segment,

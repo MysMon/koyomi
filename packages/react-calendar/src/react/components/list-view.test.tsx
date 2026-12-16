@@ -630,3 +630,61 @@ describe('ListView', () => {
     },
   );
 });
+
+/** `renderEvent` で場所（`event.location`）だけを描画するレンダラー（参照を固定する）。 */
+function renderLocation(occurrence: EventOccurrence): ReactElement {
+  return <span data-testid="loc">{occurrence.event.location}</span>;
+}
+
+describe('ListView - イベント更新の反映', () => {
+  const events: readonly CalendarEvent[] = [
+    {
+      id: 'e1',
+      title: '会議',
+      start: '2026-07-16T10:00:00',
+      end: '2026-07-16T11:00:00',
+      location: '会議室A',
+    },
+  ];
+
+  it('title・時刻以外のフィールド（location）だけを更新しても renderEvent の内容が更新される', () => {
+    const apiRef: { current: CalendarApi | null } = { current: null };
+    const { container } = render(
+      <TestListView events={events} renderEvent={renderLocation} apiRef={apiRef} />,
+    );
+    expect(container.querySelector('[data-testid="loc"]')?.textContent).toBe('会議室A');
+    act(() => {
+      apiRef.current?.updateEvent('e1', { location: '会議室B' });
+    });
+    expect(container.querySelector('[data-testid="loc"]')?.textContent).toBe('会議室B');
+  });
+
+  it('extendedProps だけを更新した後のクリックでは、onEventClick に更新後のイベントが渡る', () => {
+    const apiRef: { current: CalendarApi | null } = { current: null };
+    const onEventClick = vi.fn<(occurrence: EventOccurrence) => void>();
+    const { container } = render(
+      <TestListView events={events} callbacks={{ onEventClick }} apiRef={apiRef} />,
+    );
+    act(() => {
+      apiRef.current?.updateEvent('e1', { extendedProps: { status: 'done' } });
+    });
+    const eventEl = container.querySelector('[data-koyomi="list-event"]');
+    expect(eventEl).not.toBeNull();
+    if (eventEl !== null) {
+      fireEvent.click(eventEl);
+    }
+    expect(onEventClick).toHaveBeenCalledTimes(1);
+    expect(onEventClick.mock.calls[0]?.[0].event.extendedProps).toEqual({ status: 'done' });
+  });
+
+  it('内容が同じイベントを新しいオブジェクトで setEvents し直しても、日の内容は再描画されない', () => {
+    const apiRef: { current: CalendarApi | null } = { current: null };
+    const renderEvent = vi.fn(renderLocation);
+    render(<TestListView events={events} renderEvent={renderEvent} apiRef={apiRef} />);
+    expect(renderEvent).toHaveBeenCalledTimes(1);
+    act(() => {
+      apiRef.current?.setEvents(events.map((event) => ({ ...event })));
+    });
+    expect(renderEvent).toHaveBeenCalledTimes(1);
+  });
+});

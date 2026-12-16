@@ -31,6 +31,7 @@ import type {
 } from '../types';
 import { listEventContentContext, resolveEventContent } from './event-content';
 import { formatOccurrenceRangeLabel } from './month-view-parts';
+import { sameOccurrenceForRender } from './render-equality';
 
 /**
  * 時間指定イベントの時刻ラベルを作る（表示タイムゾーンにおける、ロケールに応じた時刻表記の範囲）。
@@ -170,22 +171,11 @@ export interface ListDaySectionProps {
 }
 
 /**
- * `EventOccurrence` の、リスト行の表示に影響する内容が等しいかどうかを比較する。
- * `time-grid-view.tsx` の `samePositionedOccurrence` と同じ観点（キー・タイトル・色・
- * 編集可否・開始/終了時刻）で比較する。
+ * `EventOccurrence` の内容が等しいかどうかを比較する。レンダラーやクリックの
+ * コールバックが読み取れるフィールドすべてを対象にする（{@link sameOccurrenceForRender}）。
  */
 function sameListOccurrence(a: EventOccurrence, b: EventOccurrence): boolean {
-  if (a === b) {
-    return true;
-  }
-  return (
-    a.key === b.key &&
-    a.event.title === b.event.title &&
-    a.event.color === b.event.color &&
-    a.event.editable === b.event.editable &&
-    a.start.getTime() === b.start.getTime() &&
-    a.end.getTime() === b.end.getTime()
-  );
+  return sameOccurrenceForRender(a, b);
 }
 
 /** `EventOccurrence` 配列の内容が等しいかどうかを比較する。 */

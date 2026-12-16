@@ -48,6 +48,7 @@ import {
   formatWeekdayLabel,
   MonthWeekRow,
   useStableDayDrag,
+  weekDraggingOccurrenceKey,
   weekNavActiveCol,
   withMonthLanesStyle,
 } from './month-view-parts';
@@ -125,7 +126,7 @@ export function MultiMonthView(props: MultiMonthViewProps): ReactElement | null 
   // 再レンダー抑制が効くよう、参照が変わらないラッパー経由で渡す（詳細は
   // `month-view-parts.tsx` の useStableDayDrag のコメントを参照。全月で共有する
   // 単一インスタンスなので、ラッパーも 1 つだけ作れば足りる）。
-  const stableDayDrag = useStableDayDrag(dayDrag);
+  const stableDayDrag = useStableDayDrag(dayDrag, callbacks);
   // roving tabindex（gridNavigation）。前後月セルは非インタラクティブ（対象外）の
   // ため、既定 Tab ストップ・フォールバックとも月本体の日だけから決める
   const multiMonthViewModel = viewModel.type === 'multiMonth' ? viewModel : null;
@@ -219,6 +220,7 @@ export function MultiMonthView(props: MultiMonthViewProps): ReactElement | null 
           locale={locale}
           previewRange={previewRange}
           previewInvalid={previewInvalid}
+          draggingOccurrenceKey={state.dragPreview?.occurrenceKey ?? null}
           navEnabled={nav.enabled}
           navActiveKey={navActiveKey}
           dayDrag={stableDayDrag}
@@ -255,6 +257,12 @@ function MultiMonthMonthSection(props: {
   previewRange: DateRange | null;
   /** ドラッグプレビューが宣言的制約に違反しているか（`previewRange` が `null` の間は無視される）。 */
   previewInvalid: boolean;
+  /**
+   * ドラッグ（移動・リサイズ）中のオカレンスのキー（`DragPreview.occurrenceKey`）。
+   * ドラッグ中でない・新規作成中は `null`。該当セグメントがある週にだけ渡す
+   * （{@link weekDraggingOccurrenceKey}）。
+   */
+  draggingOccurrenceKey: string | null;
   /** roving tabindex（`CalendarProvider` の `gridNavigation`）が有効か。 */
   navEnabled: boolean;
   /**
@@ -308,6 +316,7 @@ function MultiMonthMonthSection(props: {
     locale,
     previewRange,
     previewInvalid,
+    draggingOccurrenceKey,
     navEnabled,
     navActiveKey,
     dayDrag,
@@ -333,6 +342,8 @@ function MultiMonthMonthSection(props: {
       previewRange !== null
         ? computeWeekSelectionSpan(week.days, previewRange, timeZone, false)
         : null,
+    // ドラッグ中のオカレンスのセグメントがある週にだけキーを渡す（MonthView と同じ理由）
+    weekDraggingKey: weekDraggingOccurrenceKey(week, draggingOccurrenceKey),
     // 前後月セルは非インタラクティブなので、月本体の日だけを Tab ストップ候補にする
     // （同じ日付キーが隣接月グリッドの前後月セルに現れても一致させない）
     navActiveCol: weekNavActiveCol(week.days, navActiveKey, true),
@@ -356,7 +367,7 @@ function MultiMonthMonthSection(props: {
         </div>
         {/* biome-ignore lint/a11y/useSemanticElements: 上記と同様、div ベースの ARIA rowgroup */}
         <div data-koyomi="month-weeks" role="rowgroup">
-          {weeksWithSelection.map(({ week, selectionSpan, navActiveCol }) => (
+          {weeksWithSelection.map(({ week, selectionSpan, weekDraggingKey, navActiveCol }) => (
             <MonthWeekRow
               key={`${month.key}:${week.days[0]?.key ?? ''}`}
               week={week}
@@ -364,6 +375,7 @@ function MultiMonthMonthSection(props: {
               locale={locale}
               selectionSpan={selectionSpan}
               selectionInvalid={previewInvalid}
+              draggingOccurrenceKey={weekDraggingKey}
               navEnabled={navEnabled}
               navActiveCol={navActiveCol}
               dayDrag={dayDrag}
