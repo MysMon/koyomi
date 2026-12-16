@@ -24,7 +24,6 @@ import type {
 } from '../core/types';
 import { formatViewTitle } from './components/format';
 import { formatOccurrenceRangeLabel } from './components/month-view-parts';
-import { createDefaultEvent } from './drag-common';
 import { resolveMessageCatalog } from './locales/resolve';
 import type { EventChangeVerb, MessageCatalogOverrides } from './locales/types';
 import type {
@@ -67,7 +66,7 @@ interface AnnouncerContext {
 export interface AnnouncerTargets {
   /** `onEventChange` を自動通知するか。既定 `true`。 */
   eventChange?: boolean;
-  /** `onSelectRange` の既定即時作成を自動通知するか。既定 `true`。 */
+  /** `onSelectRange` 未指定時の既定即時作成（`onEventCreate`）を自動通知するか。既定 `true`。 */
   eventCreate?: boolean;
   /** `onEventDelete` を自動通知するか。既定 `true`。 */
   eventDelete?: boolean;
@@ -86,8 +85,8 @@ export interface AnnouncerTargets {
 /** {@link useCalendarAnnouncer} のオプション。 */
 export interface UseCalendarAnnouncerOptions {
   /**
-   * `useCalendar` の戻り値。通知文言の生成（`timeZone` / `locale` / `resources` の解決、
-   * 既定即時作成の代行実行）に使う。
+   * `useCalendar` の戻り値。通知文言の生成（`timeZone` / `locale` / `resources` の解決）と
+   * ビュー変更の検知に使う。
    */
   calendar: UseCalendarResult;
   /** live region の緊急度。既定は `'polite'`（`role="status"`）。`'assertive'` は `role="alert"`。 */
@@ -126,9 +125,11 @@ export interface UseCalendarAnnouncerResult {
    * `CalendarInteractionCallbacks` をラップし、対象イベントの確定後に自動で `announce` する
    * 新しいコールバック集を返す。`CalendarProvider` の `callbacks` に渡す。
    *
-   * `onSelectRange` は常に上書きする（`callbacks.onSelectRange` が未指定のときのみ、
-   * 4 つのドラッグ系フックと同じ既定即時作成（`calendar.api.createEvent`）を代行してから
-   * 通知する。指定済みならそれを呼ぶだけで、通知は行わない＝作成の確定はアプリ側の責務）。
+   * ラップするのは `onEventChange` / `onEventCreate` / `onEventDelete` /
+   * `onOperationRejected` の 4 つで、それ以外（`onSelectRange` を含む）は渡された値のまま返す。
+   * `onSelectRange` が未指定なら未指定のままなので、ビューは既定即時作成を行い、その確定が
+   * `onEventCreate` 経由で通知される。`onSelectRange` を指定した場合は既定即時作成が
+   * 行われないため、作成の通知も行わない（作成の確定はアプリ側の責務）。
    *
    * 安定した関数参照（`useCallback`）を返すため、呼び出し側の `useMemo` 依存に安全に使える。
    */
@@ -147,6 +148,9 @@ const _LIVE_REGION_SELECTOR = '[data-koyomi="live-region"]';
 
 /** 同一文言の連続通知を再読み上げさせるための不可視トークン（U+2060 WORD JOINER）。 */
 const REPEAT_TOKEN = '⁠';
+
+/** 1 日のミリ秒数（終日の区間の日数を求める）。 */
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 /** `politeness` から {@link LiveRegionProps} を組み立てる。 */
 function buildLiveRegionProps(politeness: 'polite' | 'assertive'): LiveRegionProps {
@@ -189,9 +193,11 @@ function resolveAnnouncerResourceLabel(
  * ロケールに依存しない分類関数。
  *
  * `occurrence.allDay` と `change.allDay` が異なる場合は変換を優先する。それ以外は
- * 区間の長さ（`duration`）が変わっていなければ移動、変わっていればサイズ変更とみなす
+ * 区間の長さが変わっていなければ移動、変わっていればサイズ変更とみなす
  * （リサイズと同時にリソース間移動が起きるような稀なケースでは判定が完全に正確では
  * ないが、常に「移動」「サイズ変更」のいずれかに倒れるため意味は破綻しない）。
+ * 終日同士の変更は日数で比べる（DST の切替日は 1 日が 23・25 時間になるため、
+ * 日数の変わらない移動をサイズ変更と判定しない）。
  *
  * @param occurrence - 変更前のオカレンス
  * @param change - 変更内容
@@ -206,6 +212,10 @@ export function classifyEventChangeVerb(
   }
   const before = occurrence.end.getTime() - occurrence.start.getTime();
   const after = change.newRange.end.getTime() - change.newRange.start.getTime();
+  if (change.allDay) {
+    // 終日の区間は表示タイムゾーンの 0:00 同士なので、DST のずれ（1 時間以内）を丸めた日数で比べる
+    return Math.round(before / MS_PER_DAY) === Math.round(after / MS_PER_DAY) ? 'moved' : 'resized';
+  }
   return before === after ? 'moved' : 'resized';
 }
 
@@ -305,7 +315,6 @@ export function useCalendarAnnouncer(
       // 通知対象（targets）の判定はラップ関数の構築時ではなく呼び出し時に行う。
       // wrapCallbacks は安定参照として呼び出し側でメモ化される想定のため、
       // 構築時に判定すると announce オプションの後からの切替が反映されない
-      // （onSelectRange の eventCreate 判定と同じ規約に揃える）
       {
         const original = callbacks?.onEventChange;
         wrapped.onEventChange = (change) => {
@@ -351,36 +360,34 @@ export function useCalendarAnnouncer(
         };
       }
 
-      const originalOnSelectRange = callbacks?.onSelectRange;
-      wrapped.onSelectRange = (selection) => {
-        if (originalOnSelectRange !== undefined) {
-          originalOnSelectRange(selection);
-          return;
-        }
-        const ctx = currentCtx(calendarRef.current);
-        const catalog = resolveMessageCatalog(ctx.locale, messagesRef.current);
-        const created = createDefaultEvent(
-          calendarRef.current.api,
-          selection,
-          catalog.common.untitledEvent,
-          callbacks,
-        );
-        if (targetsRef.current?.eventCreate ?? true) {
-          const rangeLabel = formatOccurrenceRangeLabel(
-            selection.range,
-            selection.allDay,
-            ctx.timeZone,
-            ctx.locale,
-            catalog.common.rangeSeparator,
-          );
-          const resourceLabel = resolveAnnouncerResourceLabel(
-            selection.resourceId,
-            ctx.resources,
-            catalog.announcer.unassignedResource,
-          );
-          announce(catalog.announcer.eventCreated(created, selection, rangeLabel, resourceLabel));
-        }
-      };
+      {
+        // 既定即時作成（`onSelectRange` 未指定時にビューが行う作成）の確定通知。
+        // `onSelectRange` には手を加えない: 未指定のままにしておくことで、ビューは既定即時作成を
+        // 自身で行い、作成後のフォーカス移動やタイトルの解決もビュー側の規則どおりになる
+        const original = callbacks?.onEventCreate;
+        wrapped.onEventCreate = (info) => {
+          original?.(info);
+          if (targetsRef.current?.eventCreate ?? true) {
+            const ctx = currentCtx(calendarRef.current);
+            const catalog = resolveMessageCatalog(ctx.locale, messagesRef.current);
+            const rangeLabel = formatOccurrenceRangeLabel(
+              info.selection.range,
+              info.selection.allDay,
+              ctx.timeZone,
+              ctx.locale,
+              catalog.common.rangeSeparator,
+            );
+            const resourceLabel = resolveAnnouncerResourceLabel(
+              info.selection.resourceId,
+              ctx.resources,
+              catalog.announcer.unassignedResource,
+            );
+            announce(
+              catalog.announcer.eventCreated(info.event, info.selection, rangeLabel, resourceLabel),
+            );
+          }
+        };
+      }
 
       return wrapped;
     },
