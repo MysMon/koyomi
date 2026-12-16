@@ -746,10 +746,11 @@ function ceilFakeUTCToWholeSecond(fake: Date): Date {
  *   (1) そのオカレンスがミリ秒を持つ場合に秒精度への切り捨てで消えてしまう、
  *   (2) DST の曖昧時間帯では fake-UTC の順序と絶対時刻の順序がずれ、
  *   直前のオカレンスを取り違える、という 2 つの問題があるため
- * - 直前のオカレンスが存在しない場合（`until` が最初のオカレンス以前）は、
- *   `until` の fake-UTC 時刻の 1 ミリ秒前にフォールバックする
- *   （常に空になる打ち切りを表現できればよく、直前のオカレンスがないため
- *   基準にできる絶対時刻もない）
+ * - `until` より前にルール由来のオカレンスが 1 つもない場合は、`until` の
+ *   fake-UTC 時刻の 1 ミリ秒前を `UNTIL` にする（直前のオカレンスがなく、
+ *   基準にできる絶対時刻がないため）。元ルールの `UNTIL` がそれより前なら
+ *   元の `UNTIL` を保つ。どちらの場合も打ち切り後のルールは 1 回も生成しない
+ * - 打ち切り後の `UNTIL` が元ルールの `UNTIL` より後になることはない
  *
  * @param params.rrule - 元の RRULE 文字列
  * @param params.dtstart - 繰り返しの起点（絶対時刻）
@@ -779,12 +780,17 @@ export function truncateRRule(params: {
   // COUNT と UNTIL は排他（RFC 5545）。打ち切りは UNTIL で表現する
   delete parsed.count;
   const previous = previousOccurrenceStart({ rrule, dtstart, timeZone, before: until });
-  parsed.until =
-    previous !== null
-      ? ceilFakeUTCToWholeSecond(toFakeUTC(previous, timeZone))
-      : // 直前のオカレンスが存在しない場合は until の 1ms 前にフォールバック
-        // （until 以前にオカレンスがないため、これだけで打ち切り後は必ず空になる）
-        new Date(toFakeUTC(until, timeZone).getTime() - 1);
+  if (previous !== null) {
+    // previous は元ルールのオカレンスなので、元の UNTIL を超えることはない
+    parsed.until = ceilFakeUTCToWholeSecond(toFakeUTC(previous, timeZone));
+  } else {
+    // until より前にオカレンスがない。until の 1ms 前で打ち切れば必ず空になる。
+    // ただし元の UNTIL がそれより前（＝元ルールが 1 回も生成しないまま終わっている）なら、
+    // 置き換えると期間が延びて新しいオカレンスが現れるため、元の UNTIL を保つ
+    const cutoff = new Date(toFakeUTC(until, timeZone).getTime() - 1);
+    const existing = parsed.until ?? null;
+    parsed.until = existing !== null && existing.getTime() < cutoff.getTime() ? existing : cutoff;
+  }
   return stripRRulePrefix(RRule.optionsToString(parsed));
 }
 

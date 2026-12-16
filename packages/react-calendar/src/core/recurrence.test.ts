@@ -1530,6 +1530,56 @@ describe('truncateRRule', () => {
     });
   });
 
+  describe('until より前にルール由来のオカレンスが 1 つもない場合', () => {
+    const expandAll = (rrule: string): string[] =>
+      toISO(
+        expandRecurrence({
+          rrule,
+          dtstart,
+          timeZone: TOKYO,
+          range: { start: new Date('2026-06-01T00:00:00Z'), end: new Date('2026-09-01T00:00:00Z') },
+        }),
+      );
+
+    it('until が最初のオカレンスなら、打ち切り後のルールは 1 回も生成しない', () => {
+      const truncated = truncateRRule({
+        rrule: 'FREQ=DAILY;UNTIL=20260731T090000Z',
+        dtstart,
+        timeZone: TOKYO,
+        until: dtstart,
+      });
+      // until（東京 7/1 9:00）の 1 ミリ秒前で打ち切る。UNTIL は秒精度なので 8:59:59 になる
+      expect(truncated).toBe('FREQ=DAILY;UNTIL=20260701T085959Z');
+      expect(expandAll(truncated)).toEqual([]);
+    });
+
+    it('既存の UNTIL が until より前なら、既存の UNTIL を保つ（打ち切りで期間を延ばさない）', () => {
+      // 起点は水曜。「毎週金曜・7/2（木）まで」はルール由来のオカレンスを 1 つも持たない
+      const rrule = 'FREQ=WEEKLY;BYDAY=FR;UNTIL=20260702T090000Z';
+      expect(expandAll(rrule)).toEqual([]);
+      const truncated = truncateRRule({
+        rrule,
+        dtstart,
+        timeZone: TOKYO,
+        until: new Date('2026-07-20T00:00:00Z'), // 東京 7/20 9:00
+      });
+      expect(truncated).toBe(rrule);
+      // 7/3・7/10・7/17 の金曜が新たに現れない
+      expect(expandAll(truncated)).toEqual([]);
+    });
+
+    it('COUNT 付きルールでも、打ち切り後のルールは 1 回も生成しない', () => {
+      const truncated = truncateRRule({
+        rrule: 'FREQ=DAILY;COUNT=3',
+        dtstart,
+        timeZone: TOKYO,
+        until: new Date('2026-06-20T00:00:00Z'), // 起点より前
+      });
+      expect(truncated).not.toContain('COUNT');
+      expect(expandAll(truncated)).toEqual([]);
+    });
+  });
+
   it('不正な RRULE には Error を投げる', () => {
     expect(() =>
       truncateRRule({
