@@ -329,9 +329,9 @@ React に依存しない処理だけを使う場合のみ
 
 | import する範囲 | raw | gzip |
 | --- | ---: | ---: |
-| 全ビュー + Toolbar（`CalendarView` / `Toolbar` / `useCalendar`） | 282.8 KB | 80.7 KB |
-| 月ビューのみ（`MonthView` / `CalendarProvider` / `useCalendar`） | 149.3 KB | 46.2 KB |
-| コアのみ（`@koyomi-cal/react/core` の `createCalendar`） | 99.0 KB | 30.8 KB |
+| 全ビュー + Toolbar（`CalendarView` / `Toolbar` / `useCalendar`） | 291.0 KB | 82.7 KB |
+| 月ビューのみ（`MonthView` / `CalendarProvider` / `useCalendar`） | 156.7 KB | 48.4 KB |
+| コアのみ（`@koyomi-cal/react/core` の `createCalendar`） | 105.3 KB | 33.1 KB |
 
 次のものは import する範囲によらず、`createCalendar`（`useCalendar` の内部）を
 使う限り常にバンドルに含まれます。tree-shaking では除外されない設計上の固定費
