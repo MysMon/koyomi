@@ -267,6 +267,10 @@ function unsupportedReasonJa(reason: RecurrenceUnsupportedReason): string {
       return 'MONTHLY で BYDAY と BYMONTHDAY を同時に指定することはできません';
     case 'monthlyByMonthDayMultipleValuesUnsupported':
       return 'MONTHLY の BYMONTHDAY は単一の値のみ編集エディタで扱えます';
+    case 'monthlyByMonthDayOutOfRange':
+      return 'MONTHLY の BYMONTHDAY は 1〜31 または -1（月末）のみ編集エディタで扱えます';
+    case 'countOutOfRange':
+      return 'COUNT は 1 以上の値のみ編集エディタで扱えます';
     case 'monthlyByDayMultipleTokensUnsupported':
       return 'MONTHLY の BYDAY は単一の曜日指定のみ編集エディタで扱えます';
     case 'monthlyByDayOrdinalRequired':
