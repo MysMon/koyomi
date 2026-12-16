@@ -5,8 +5,15 @@
  * - セルのクリック / ドラッグ / キーボード（Enter・Space） → 日範囲の選択（終日イベントの新規作成）
  * - 帯セグメントのドラッグ → 日単位の移動（期間・現地時刻は維持）
  * - 帯セグメントの左右端ハンドルのドラッグ → 日単位のリサイズ（開始日・終了日の変更）
- * - 帯セグメントのキーボード操作（矢印キー） → 日単位の移動・リサイズ
- * - ドラッグ中は Escape または pointercancel でキャンセル
+ * - 帯セグメントのキーボード操作（矢印キー） → 日単位の移動・リサイズ。`←` / `→` は
+ *   画面上でその方向の隣の日へ動かす（書字方向が RTL のときは日セルが右から左へ並ぶため、
+ *   `←` が翌日になる）
+ * - 帯セグメント・リサイズハンドルを押すと、その帯へフォーカスを移す（押した予定を
+ *   そのままキーボードで操作できる）
+ * - ドラッグ中は Escape または pointercancel でキャンセル。ドラッグ中にセルがスクロール
+ *   した場合は、ポインタが止まっていても最後のポインタ位置からプレビューを計算し直す
+ * - 主ポインタでない `pointerdown`（マルチタッチの 2 本目以降の指）ではドラッグを始めず、
+ *   進行中のドラッグは自分を始めたポインタのイベントだけを受け取る
  * - 帯セグメントの移動ドラッグ中にポインタが時間グリッドの日列（`use-time-grid-drag.ts`
  *   が担当する領域）に乗ると、時間指定イベントへの変換プレビューに切り替わる
  *   （Google カレンダー相当の「終日 ⇔ 時間指定」変換。反対方向の変換は
@@ -34,13 +41,7 @@ import {
 } from '../core/constraints';
 import type { DayDragMode } from '../core/interaction';
 import { dayDragPreviewRange, timeAtGridPosition } from '../core/interaction';
-import {
-  addDaysInZone,
-  addMinutesInZone,
-  dateFromKey,
-  parseSlotBoundaryTime,
-  startOfDayInZone,
-} from '../core/timezone';
+import { addDaysInZone, addMinutesInZone, dateFromKey, startOfDayInZone } from '../core/timezone';
 import type {
   BusinessHoursRule,
   DateRange,
@@ -52,20 +53,28 @@ import type {
 } from '../core/types';
 import {
   allDayPatchRange,
+  attachDragSessionListeners,
   captureOccurrenceDeleteFocusContext,
   checkBeforeEventChange,
   checkBeforeEventDelete,
   checkBeforeSelectRange,
   collectOverlapBlockersInRange,
+  createClickSuppression,
   createDefaultEvent,
+  createDragPreviewWriter,
   createOccurrenceDeleteFocusController,
   createOverlapBlockerCache,
+  type DragPreviewWriter,
   type EventNotificationProps,
   eventNotificationProps,
+  isNonPrimaryPointer,
   type OccurrenceDeleteFocusContext,
+  pointerIdOf,
   reportOperationRejected,
+  slotTimeRangeMinutes,
 } from './drag-common';
 import type { CalendarInteractionCallbacks, UseCalendarResult } from './types';
+import { isRtl } from './use-grid-navigation';
 
 /**
  * このフックが担当するビュー（月・複数月ビュー、週/日ビューの終日行）のルート要素の
@@ -92,7 +101,10 @@ export interface DayCellProps {
 
 /** 帯セグメント要素に付与する props。 */
 export interface SegmentProps extends EventNotificationProps {
-  /** 移動ドラッグを開始する（`editable: false` の場合は何もしない）。 */
+  /**
+   * 移動ドラッグを開始し、帯へフォーカスを移す（`editable: false` の場合と、主ポインタで
+   * ない場合は何もしない）。
+   */
   onPointerDown: (event: ReactPointerEvent<HTMLElement>) => void;
   /** クリック（ドラッグに至らなかった場合）で `onEventClick` を呼ぶ。 */
   onClick: (event: ReactMouseEvent<HTMLElement>) => void;
@@ -102,22 +114,27 @@ export interface SegmentProps extends EventNotificationProps {
    * - Delete / Backspace = 削除
    * - A = 時間指定イベントへの変換（opt-in の `keyboardTimedConversion` 指定時、
    *   終日のオカレンスのみ）
-   * - ArrowLeft / ArrowRight = 1 日移動
+   * - ArrowLeft / ArrowRight = 画面上でキーの方向へ 1 日移動（LTR では ← が前日・→ が翌日、
+   *   書字方向が RTL のときは ← が翌日・→ が前日）
    * - ArrowUp / ArrowDown = 7 日移動
-   * - Shift+ArrowLeft / Shift+ArrowRight = 終了日を 1 日リサイズ（最低 1 日分の長さを維持）
+   * - Shift+ArrowLeft / Shift+ArrowRight = 終了日を画面上でキーの方向へ 1 日リサイズ
+   *   （LTR では ← で縮み → で延びる。RTL では逆。最低 1 日分の長さを維持）
    */
   onKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void;
   /** フォーカス可能にする。 */
   tabIndex: number;
   /** オカレンスキー。 */
   'data-koyomi-occurrence': string;
-  /** ドラッグ中の対象なら `'true'`。 */
+  /** 移動・リサイズのドラッグ中の対象なら `'true'`。 */
   'data-koyomi-dragging'?: 'true';
 }
 
 /** 帯セグメントのリサイズハンドル要素に付与する props。 */
 export interface SegmentResizeHandleProps {
-  /** リサイズドラッグを開始する（`editable: false` の場合は何もしない）。 */
+  /**
+   * リサイズドラッグを開始し、ハンドルが属する帯へフォーカスを移す（`editable: false` の
+   * 場合と、主ポインタでない場合は何もしない）。
+   */
   onPointerDown: (event: ReactPointerEvent<HTMLElement>) => void;
   /**
    * クリックの伝播を止める。移動のない pointerdown → pointerup の後に
@@ -188,6 +205,8 @@ interface DragSession {
    * 変換として確定する（`use-time-grid-drag.ts` 側の終日変換と対になる機能）。
    */
   timedConversion: DateRange | null;
+  /** このセッション専用のドラッグプレビューの書き込み口（設定も解除もこれを経由する）。 */
+  preview: DragPreviewWriter;
   /** このセッションが登録した document リスナーを解除する関数。 */
   cleanup: () => void;
 }
@@ -315,13 +334,15 @@ export function useDayDrag(params: {
   const overlapCacheRef = useRef(createOverlapBlockerCache());
   /** 進行中のドラッグセッション（非ドラッグ中は `null`）。 */
   const sessionRef = useRef<DragSession | null>(null);
+  /** 直近のドラッグセッションのプレビュー書き込み口（アンマウント時の後始末に使う）。 */
+  const previewWriterRef = useRef<DragPreviewWriter | null>(null);
   /**
-   * 直後の click イベントを 1 回だけ抑制するフラグ。
+   * 直後に届く click を 1 回だけ抑制するコントローラ。
    * ブラウザは pointerup の後に click を自動発火するため、ドラッグ移動が確定した
    * 直後のその click では `onEventClick` を誤って発火させたくない
-   * （`use-time-grid-drag.ts` の `suppressNextClickRef` と同じパターン）。
+   * （`use-time-grid-drag.ts` の `clickSuppressionRef` と同じパターン）。
    */
-  const suppressNextClickRef = useRef(false);
+  const clickSuppressionRef = useRef(createClickSuppression());
   /** キーボード削除後のフォーカス復帰を管理するコントローラ（本フック内で使い回す）。 */
   const deleteFocusControllerRef = useRef(createOccurrenceDeleteFocusController());
 
@@ -342,13 +363,19 @@ export function useDayDrag(params: {
   const keyboardTimedConversionRef = useRef(params.keyboardTimedConversion);
   keyboardTimedConversionRef.current = params.keyboardTimedConversion;
 
-  // アンマウント時、ドラッグ中であれば document リスナーを解除する
+  // アンマウント時、ドラッグ中であれば document リスナーを解除し、このフックのドラッグが
+  // 設定したプレビューをストアに残さない（ストアはビューより長く生きるため、残すと
+  // 次に表示されるビューに描画されてしまう）
   useEffect(() => {
     return () => {
       sessionRef.current?.cleanup();
       sessionRef.current = null;
+      previewWriterRef.current?.clear();
     };
   }, []);
+
+  // click 抑制の予約を、次のポインタ操作の開始時に解除する（無関係な click を巻き込まない）
+  useEffect(() => clickSuppressionRef.current.attach(), []);
 
   // キーボード削除確定後、DOM 更新完了後（再レンダー後）に一度だけフォーカス解決を試みる
   // （`virtual-resource-view.tsx` の pinned フォーカス復元と同じ「無条件・毎レンダーの
@@ -473,171 +500,165 @@ export function useDayDrag(params: {
   /**
    * オカレンスの範囲変更（移動・リサイズ）を確定する（繰り返しならスコープを解決してから適用する）。
    * `action` は `resolveRecurringScope` に渡す操作種別（既定は `'move'`）。
-   * 失敗時にドラッグプレビューが残らないよう、`finally` で確実に解除する
-   * （ドラッグ確定経路では呼び出し前に同期的にも解除しているため二重になるが、
-   * キーボード操作など他の経路から呼ばれた場合の安全策として保持する）。
+   *
+   * ドラッグプレビューには触れない。ドラッグ確定経路は pointerup の時点で呼び出し元
+   * （`beginDrag` の `finish`）がそのセッションのプレビューを消しており、キーボード経路は
+   * プレビューを設定しない。ここで消すと、適用前フック・スコープ解決の解決待ちの間に
+   * 始まった別のドラッグのプレビューを消してしまう。
    */
   async function commitMove(
     occurrence: EventOccurrence,
     range: DateRange,
     action: 'move' | 'resize' = 'move',
   ): Promise<void> {
-    try {
-      const options = optionsRef.current;
-      const valid = isDragCandidateValid({
+    const options = optionsRef.current;
+    const valid = isDragCandidateValid({
+      range,
+      allDay: occurrence.allDay,
+      excludeKey: occurrence.key,
+      moverBlocksOverlap: resolveMoverBlocksOverlap(occurrence, options.eventOverlap),
+      blockers: collectOverlapBlockersInRange(
+        apiRef.current,
+        overlapCacheRef.current,
         range,
-        allDay: occurrence.allDay,
-        excludeKey: occurrence.key,
-        moverBlocksOverlap: resolveMoverBlocksOverlap(occurrence, options.eventOverlap),
-        blockers: collectOverlapBlockersInRange(
-          apiRef.current,
-          overlapCacheRef.current,
-          range,
-          options.eventOverlap,
-        ),
-        constraintRules: resolveConstraintRulesForOccurrence(
-          occurrence,
-          options.eventConstraint,
-          options.businessHours,
-        ),
-        timeZone: timeZoneRef.current,
-      });
-      if (!valid) {
-        reportOperationRejected(callbacksRef.current, { action, reason: 'constraint', occurrence });
-        return;
-      }
-      const gate = checkBeforeEventChange(callbacksRef.current, {
+        options.eventOverlap,
+      ),
+      constraintRules: resolveConstraintRulesForOccurrence(
         occurrence,
-        range,
-        allDay: occurrence.allDay,
-        action,
-      });
-      const allowed = typeof gate === 'boolean' ? gate : await gate;
-      if (!allowed) {
-        reportOperationRejected(callbacksRef.current, { action, reason: 'rejected', occurrence });
-        return;
-      }
-      let scope: RecurringEditScope | null = null;
-      let changes: readonly EventChangeEntry[];
-      // 終日イベントの移動はタイムゾーンに依存しない日付キー文字列で書き込む
-      // （表示 TZ の絶対時刻のままだと timeZone を持つイベントで日付がずれる）
-      const patchRange = occurrence.allDay
-        ? allDayPatchRange(range, timeZoneRef.current)
-        : { start: range.start, end: range.end };
-      if (occurrence.isRecurring) {
-        const resolveRecurringScope = callbacksRef.current?.resolveRecurringScope;
-        scope =
-          resolveRecurringScope === undefined
-            ? 'this'
-            : await resolveRecurringScope(occurrence, action);
-        if (scope === null) {
-          return;
-        }
-        changes = apiRef.current.updateEvent(occurrence.eventId, patchRange, {
-          occurrenceStart: occurrence.originalStart,
-          scope,
-        });
-      } else {
-        changes = apiRef.current.updateEvent(occurrence.eventId, patchRange);
-      }
-      callbacksRef.current?.onEventChange?.({
-        occurrence,
-        newRange: range,
-        allDay: occurrence.allDay,
-        scope,
-        changes,
-      });
-    } finally {
-      apiRef.current.setDragPreview(null);
+        options.eventConstraint,
+        options.businessHours,
+      ),
+      timeZone: timeZoneRef.current,
+    });
+    if (!valid) {
+      reportOperationRejected(callbacksRef.current, { action, reason: 'constraint', occurrence });
+      return;
     }
+    const gate = checkBeforeEventChange(callbacksRef.current, {
+      occurrence,
+      range,
+      allDay: occurrence.allDay,
+      action,
+    });
+    const allowed = typeof gate === 'boolean' ? gate : await gate;
+    if (!allowed) {
+      reportOperationRejected(callbacksRef.current, { action, reason: 'rejected', occurrence });
+      return;
+    }
+    let scope: RecurringEditScope | null = null;
+    let changes: readonly EventChangeEntry[];
+    // 終日イベントの移動はタイムゾーンに依存しない日付キー文字列で書き込む
+    // （表示 TZ の絶対時刻のままだと timeZone を持つイベントで日付がずれる）
+    const patchRange = occurrence.allDay
+      ? allDayPatchRange(range, timeZoneRef.current)
+      : { start: range.start, end: range.end };
+    if (occurrence.isRecurring) {
+      const resolveRecurringScope = callbacksRef.current?.resolveRecurringScope;
+      scope =
+        resolveRecurringScope === undefined
+          ? 'this'
+          : await resolveRecurringScope(occurrence, action);
+      if (scope === null) {
+        return;
+      }
+      changes = apiRef.current.updateEvent(occurrence.eventId, patchRange, {
+        occurrenceStart: occurrence.originalStart,
+        scope,
+      });
+    } else {
+      changes = apiRef.current.updateEvent(occurrence.eventId, patchRange);
+    }
+    callbacksRef.current?.onEventChange?.({
+      occurrence,
+      newRange: range,
+      allDay: occurrence.allDay,
+      scope,
+      changes,
+    });
   }
 
   /**
    * オカレンスを時間指定イベントに変換して適用する（繰り返しならスコープを解決してから適用する）。
    * `commitMove` と異なり、変更後は常に `allDay: false` にする（`occurrence.allDay` が
-   * `true`（変換元）であっても上書きする）。失敗時にドラッグプレビューが残らないよう
-   * `finally` で確実に解除する（`commitMove` と同じ理由）。
+   * `true`（変換元）であっても上書きする）。ドラッグプレビューには触れない
+   * （`commitMove` と同じ理由）。
    */
   async function commitTimedConversion(
     occurrence: EventOccurrence,
     range: DateRange,
   ): Promise<void> {
-    try {
-      const options = optionsRef.current;
-      const valid = isDragCandidateValid({
+    const options = optionsRef.current;
+    const valid = isDragCandidateValid({
+      range,
+      allDay: false,
+      excludeKey: occurrence.key,
+      moverBlocksOverlap: resolveMoverBlocksOverlap(occurrence, options.eventOverlap),
+      blockers: collectOverlapBlockersInRange(
+        apiRef.current,
+        overlapCacheRef.current,
         range,
-        allDay: false,
-        excludeKey: occurrence.key,
-        moverBlocksOverlap: resolveMoverBlocksOverlap(occurrence, options.eventOverlap),
-        blockers: collectOverlapBlockersInRange(
-          apiRef.current,
-          overlapCacheRef.current,
-          range,
-          options.eventOverlap,
-        ),
-        constraintRules: resolveConstraintRulesForOccurrence(
-          occurrence,
-          options.eventConstraint,
-          options.businessHours,
-        ),
-        timeZone: timeZoneRef.current,
-      });
-      if (!valid) {
-        reportOperationRejected(callbacksRef.current, {
-          action: 'convert',
-          reason: 'constraint',
-          occurrence,
-        });
-        return;
-      }
-      const gate = checkBeforeEventChange(callbacksRef.current, {
+        options.eventOverlap,
+      ),
+      constraintRules: resolveConstraintRulesForOccurrence(
         occurrence,
-        range,
-        allDay: false,
+        options.eventConstraint,
+        options.businessHours,
+      ),
+      timeZone: timeZoneRef.current,
+    });
+    if (!valid) {
+      reportOperationRejected(callbacksRef.current, {
         action: 'convert',
+        reason: 'constraint',
+        occurrence,
       });
-      const allowed = typeof gate === 'boolean' ? gate : await gate;
-      if (!allowed) {
-        reportOperationRejected(callbacksRef.current, {
-          action: 'convert',
-          reason: 'rejected',
-          occurrence,
-        });
+      return;
+    }
+    const gate = checkBeforeEventChange(callbacksRef.current, {
+      occurrence,
+      range,
+      allDay: false,
+      action: 'convert',
+    });
+    const allowed = typeof gate === 'boolean' ? gate : await gate;
+    if (!allowed) {
+      reportOperationRejected(callbacksRef.current, {
+        action: 'convert',
+        reason: 'rejected',
+        occurrence,
+      });
+      return;
+    }
+    let scope: RecurringEditScope | null = null;
+    let changes: readonly EventChangeEntry[];
+    if (occurrence.isRecurring) {
+      const resolveRecurringScope = callbacksRef.current?.resolveRecurringScope;
+      scope =
+        resolveRecurringScope === undefined
+          ? 'this'
+          : await resolveRecurringScope(occurrence, 'move');
+      if (scope === null) {
         return;
       }
-      let scope: RecurringEditScope | null = null;
-      let changes: readonly EventChangeEntry[];
-      if (occurrence.isRecurring) {
-        const resolveRecurringScope = callbacksRef.current?.resolveRecurringScope;
-        scope =
-          resolveRecurringScope === undefined
-            ? 'this'
-            : await resolveRecurringScope(occurrence, 'move');
-        if (scope === null) {
-          return;
-        }
-        changes = apiRef.current.updateEvent(
-          occurrence.eventId,
-          { start: range.start, end: range.end, allDay: false },
-          { occurrenceStart: occurrence.originalStart, scope },
-        );
-      } else {
-        changes = apiRef.current.updateEvent(occurrence.eventId, {
-          start: range.start,
-          end: range.end,
-          allDay: false,
-        });
-      }
-      callbacksRef.current?.onEventChange?.({
-        occurrence,
-        newRange: range,
+      changes = apiRef.current.updateEvent(
+        occurrence.eventId,
+        { start: range.start, end: range.end, allDay: false },
+        { occurrenceStart: occurrence.originalStart, scope },
+      );
+    } else {
+      changes = apiRef.current.updateEvent(occurrence.eventId, {
+        start: range.start,
+        end: range.end,
         allDay: false,
-        scope,
-        changes,
       });
-    } finally {
-      apiRef.current.setDragPreview(null);
     }
+    callbacksRef.current?.onEventChange?.({
+      occurrence,
+      newRange: range,
+      allDay: false,
+      scope,
+      changes,
+    });
   }
 
   /**
@@ -689,22 +710,42 @@ export function useDayDrag(params: {
   /**
    * ドラッグ（作成・移動・リサイズ）を開始する。
    *
-   * document に pointermove / pointerup / pointercancel / keydown（Escape）の
+   * document に pointermove / pointerup / pointercancel / keydown（Escape）/ scroll の
    * リスナーを登録し、pointermove ごとにプレビューを更新、pointerup で確定、
-   * Escape または pointercancel でキャンセルする。
+   * Escape または pointercancel でキャンセルする。ドラッグ中のスクロールでは、最後の
+   * ポインタ位置からプレビューを計算し直す。
    *
    * 前のセッションが残っていた場合（pointercancel 未対応のブラウザ挙動などで
    * まれに finish/cancel を経由せず終わった場合）は、先にその後始末をしてから
    * 新しいセッションを開始する。早期 return で無視すると、以後ドラッグが
    * 恒久的に無効化されてしまうため。
+   *
+   * @param pointerId - ドラッグを始めた `pointerdown` の `pointerId`（{@link pointerIdOf}）。
+   *   以降は同じポインタのイベントだけを受け取る
    */
-  function beginDrag(kind: DayDragMode, occurrence: EventOccurrence | null, anchorDay: Date): void {
-    sessionRef.current?.cleanup();
+  function beginDrag(
+    kind: DayDragMode,
+    occurrence: EventOccurrence | null,
+    anchorDay: Date,
+    pointerId: number | undefined,
+  ): void {
+    // 残っていた前のセッションのプレビューを消す経路は他に残らないため、ここで消す
+    const abandoned = sessionRef.current;
+    if (abandoned !== null) {
+      abandoned.cleanup();
+      abandoned.preview.clear();
+    }
+    const preview = createDragPreviewWriter(apiRef.current);
+    previewWriterRef.current = preview;
 
     const computeRange = (pointerDay: Date): DateRange =>
       dayDragPreviewRange({ mode: kind, occurrence }, pointerDay, anchorDay, timeZoneRef.current);
 
-    const handlePointerMove = (event: PointerEvent): void => {
+    /** 直近の pointermove の座標。押しただけでポインタを動かしていない間は `null`。 */
+    let lastPointer: { clientX: number; clientY: number } | null = null;
+
+    /** ポインタ位置（画面座標）に対応するプレビューを計算してストアへ書き込む。 */
+    const applyPointer = (clientX: number, clientY: number): void => {
       const session = sessionRef.current;
       if (session === null) {
         return;
@@ -713,19 +754,18 @@ export function useDayDrag(params: {
       // 'move' セッション中にポインタが時間グリッドの日列上にあれば、
       // 時間指定イベントへの変換プレビューに切り替える。
       if (kind === 'move' && occurrence !== null) {
-        const column = findTimeGridDayColumn(event.clientX, event.clientY);
+        const column = findTimeGridDayColumn(clientX, clientY);
         const dateKey = column?.getAttribute('data-koyomi-date') ?? null;
         if (column !== null && dateKey !== null) {
           const timeZone = timeZoneRef.current;
           const day = dateFromKey(dateKey, timeZone);
-          const fractionY = fractionYFromClientY(column.getBoundingClientRect(), event.clientY);
+          const fractionY = fractionYFromClientY(column.getBoundingClientRect(), clientY);
           const time = timeAtGridPosition({
             day,
             fractionY,
             timeZone,
             snap: optionsRef.current.snapMinutes,
-            rangeStartMinutes: parseSlotBoundaryTime(optionsRef.current.slotMinTime),
-            rangeEndMinutes: parseSlotBoundaryTime(optionsRef.current.slotMaxTime),
+            ...slotTimeRangeMinutes(optionsRef.current),
           });
           const range: DateRange = {
             start: time,
@@ -752,7 +792,7 @@ export function useDayDrag(params: {
             ),
             timeZone,
           });
-          apiRef.current.setDragPreview({
+          preview.set({
             kind: 'move',
             occurrenceKey: occurrence.key,
             range,
@@ -765,7 +805,7 @@ export function useDayDrag(params: {
 
       // 時間グリッドの外に戻った（または最初から時間グリッド上でない）場合は変換を解除する。
       session.timedConversion = null;
-      const pointerDay = locateDay(event.clientX, event.clientY) ?? anchorDay;
+      const pointerDay = locateDay(clientX, clientY) ?? anchorDay;
       const range = computeRange(pointerDay);
       // 基準日と異なる日に乗った場合にのみ「移動した」とみなす。
       // 同じセル内での微小な揺れ（pointermove は発火するが日は変わらない）は
@@ -795,7 +835,7 @@ export function useDayDrag(params: {
         ),
         timeZone: timeZoneRef.current,
       });
-      apiRef.current.setDragPreview({
+      preview.set({
         kind: toPreviewKind(kind),
         occurrenceKey: occurrence?.key ?? null,
         range,
@@ -806,6 +846,32 @@ export function useDayDrag(params: {
         allDay: true,
         ...(invalid ? { invalid: true } : {}),
       });
+    };
+
+    // jsdom は PointerEvent 未実装のことがあるため、MouseEvent 互換の型で受け取る
+    // （他のフックと共通の `attachDragSessionListeners` の型に合わせる）。
+    const handlePointerMove = (event: MouseEvent): void => {
+      lastPointer = { clientX: event.clientX, clientY: event.clientY };
+      applyPointer(event.clientX, event.clientY);
+    };
+
+    /**
+     * ドラッグ中のスクロール（ホイール・トラックパッド・ページのスクロール）。スクロール後は
+     * 同じ画面位置が別の日を指すため、最後のポインタ位置からプレビューを計算し直す
+     * （計算し直さないと、離した位置から求める確定結果と表示中のプレビューが食い違う）。
+     *
+     * 帯の移動・リサイズでは、別の日へ動かし始めている場合に限る（押しただけ・同じセル内の
+     * 揺れだけの間は、押した帯が下で動いてもクリックのまま扱い、意図しない移動にしない）。
+     * 範囲選択は動かしていなくても離した位置で確定するため、常に追従させる。
+     */
+    const handleScroll = (): void => {
+      const session = sessionRef.current;
+      if (session === null || lastPointer === null) {
+        return;
+      }
+      if (kind === 'create' || session.moved) {
+        applyPointer(lastPointer.clientX, lastPointer.clientY);
+      }
     };
 
     /**
@@ -822,11 +888,11 @@ export function useDayDrag(params: {
      * 扱い）。pointerup 時点で再判定すると、変換領域の境界ぎりぎりで離した際に
      * pointermove 中に見えていたプレビューと異なる結果で確定してしまうため。
      */
-    const finish = (event: PointerEvent): void => {
+    const finish = (event: MouseEvent): void => {
       const session = sessionRef.current;
       cleanup();
       sessionRef.current = null;
-      apiRef.current.setDragPreview(null);
+      preview.clear();
       if (session === null) {
         return;
       }
@@ -840,18 +906,26 @@ export function useDayDrag(params: {
         return;
       }
       // 移動・リサイズが確定した直後、ブラウザが自動発火する click を 1 回だけ抑制する。
-      // resolveRecurringScope の解決を待つ前（同期のうち）にフラグを立てることで、
+      // resolveRecurringScope の解決を待つ前（同期のうち）に予約することで、
       // 確定処理が非同期でも click 到達前に確実に反映されるようにする。
-      suppressNextClickRef.current = true;
+      clickSuppressionRef.current.arm();
       if (session.timedConversion !== null) {
         void commitTimedConversion(occurrence, session.timedConversion).catch(reportError);
+        return;
+      }
+      if (
+        finalRange.start.getTime() === occurrence.start.getTime() &&
+        finalRange.end.getTime() === occurrence.end.getTime()
+      ) {
+        // 別の日へ動かしてから元の日へ戻して離した。変更なしのため確定しない
+        // （適用前フック・スコープ解決・onEventChange を呼ばない。click 抑制は予約済みのまま）
         return;
       }
       const action: 'move' | 'resize' = kind === 'move' ? 'move' : 'resize';
       void commitMove(occurrence, finalRange, action).catch(reportError);
     };
 
-    const handlePointerUp = (event: PointerEvent): void => {
+    const handlePointerUp = (event: MouseEvent): void => {
       finish(event);
     };
 
@@ -859,7 +933,7 @@ export function useDayDrag(params: {
     const cancelSession = (): void => {
       cleanup();
       sessionRef.current = null;
-      apiRef.current.setDragPreview(null);
+      preview.clear();
     };
 
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -868,7 +942,7 @@ export function useDayDrag(params: {
       }
       // Escape 押下時にポインタボタンがまだ離されていない場合、直後の pointerup で
       // ブラウザが自動発火する click により onEventClick が誤発火し得るため抑制する。
-      suppressNextClickRef.current = true;
+      clickSuppressionRef.current.arm();
       cancelSession();
     };
 
@@ -880,17 +954,20 @@ export function useDayDrag(params: {
       cancelSession();
     };
 
-    function cleanup(): void {
-      document.removeEventListener('pointermove', handlePointerMove);
-      document.removeEventListener('pointerup', handlePointerUp);
-      document.removeEventListener('pointercancel', handlePointerCancel);
-      document.removeEventListener('keydown', handleKeyDown);
-    }
+    const detachListeners = attachDragSessionListeners(
+      {
+        pointermove: handlePointerMove,
+        pointerup: handlePointerUp,
+        pointercancel: handlePointerCancel,
+        keydown: handleKeyDown,
+        scroll: handleScroll,
+      },
+      pointerId,
+    );
 
-    document.addEventListener('pointermove', handlePointerMove);
-    document.addEventListener('pointerup', handlePointerUp);
-    document.addEventListener('pointercancel', handlePointerCancel);
-    document.addEventListener('keydown', handleKeyDown);
+    function cleanup(): void {
+      detachListeners();
+    }
 
     sessionRef.current = {
       kind,
@@ -898,6 +975,7 @@ export function useDayDrag(params: {
       anchorDay,
       moved: false,
       timedConversion: null,
+      preview,
       cleanup,
     };
   }
@@ -934,11 +1012,11 @@ export function useDayDrag(params: {
         if (originatesFromSegment(event)) {
           return;
         }
-        if (event.button !== 0) {
+        if (event.button !== 0 || isNonPrimaryPointer(event.nativeEvent)) {
           return;
         }
         event.preventDefault();
-        beginDrag('create', null, day.date);
+        beginDrag('create', null, day.date, pointerIdOf(event.nativeEvent));
       },
       onKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => {
         // pointerdown と同じ理由で、帯ボタン由来のキー操作（Enter/Space 等）を
@@ -963,29 +1041,36 @@ export function useDayDrag(params: {
   function getSegmentProps(segment: EventSegment): SegmentProps {
     const occurrence = segment.occurrence;
     const dragPreview = calendar.state.dragPreview;
-    const isDraggingThis =
-      dragPreview !== null &&
-      dragPreview.kind === 'move' &&
-      dragPreview.occurrenceKey === occurrence.key;
+    // 移動・リサイズのどちらのプレビューでも対象の帯に付ける（作成プレビューは
+    // occurrenceKey が null のため、既存の帯には一致しない）
+    const isDraggingThis = dragPreview !== null && dragPreview.occurrenceKey === occurrence.key;
 
     const base: SegmentProps = {
       onPointerDown: (event: ReactPointerEvent<HTMLElement>) => {
-        // editable: false や副ボタンでは何もせず、伝播も止めない（外側の祖先の
-        // 利用側リスナーへそのまま届ける）。セルの作成ドラッグとの二重処理は
+        // editable: false・副ボタン・主ポインタでない指では何もせず、伝播も止めない
+        // （外側の祖先の利用側リスナーへそのまま届ける）。セルの作成ドラッグとの二重処理は
         // getDayCellProps 側が由来（data-koyomi-occurrence）を確認して防ぐ
-        if (event.button !== 0 || occurrence.event.editable === false) {
+        if (
+          event.button !== 0 ||
+          occurrence.event.editable === false ||
+          isNonPrimaryPointer(event.nativeEvent)
+        ) {
           return;
         }
         event.stopPropagation();
+        // 既定動作の抑止は、帯の中のテキスト選択を始めさせないため（利用側が renderEvent で
+        // 任意のマークアップを描ける）。抑止するとブラウザ既定のフォーカス移動も起きなく
+        // なるため、押した帯へ明示的にフォーカスを移す（押した予定をそのままキーボードで
+        // 操作できるようにする。スクロール位置は動かさない）
         event.preventDefault();
+        event.currentTarget.focus({ preventScroll: true });
         const anchorDay =
           locateDay(event.clientX, event.clientY) ??
           startOfDayInZone(occurrence.start, timeZoneRef.current);
-        beginDrag('move', occurrence, anchorDay);
+        beginDrag('move', occurrence, anchorDay, pointerIdOf(event.nativeEvent));
       },
       onClick: (event: ReactMouseEvent<HTMLElement>) => {
-        if (suppressNextClickRef.current) {
-          suppressNextClickRef.current = false;
+        if (clickSuppressionRef.current.consume()) {
           return;
         }
         callbacksRef.current?.onEventClick?.(occurrence, event.nativeEvent);
@@ -996,6 +1081,8 @@ export function useDayDrag(params: {
         // 由来（data-koyomi-occurrence）を確認して防ぐ
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
+          // キーボードの click 相当は、ポインタ操作に由来する click 抑制の対象にしない
+          clickSuppressionRef.current.reset();
           event.currentTarget.click();
           return;
         }
@@ -1039,29 +1126,24 @@ export function useDayDrag(params: {
           return;
         }
         switch (event.key) {
-          case 'ArrowLeft': {
+          case 'ArrowLeft':
+          case 'ArrowRight': {
             event.preventDefault();
+            // 画面上でキーの方向へ 1 日動かす。書字方向が RTL のときは日セルが右から左へ
+            // 並ぶため、`ArrowLeft` が翌日（+1 日）になる
+            const dayDelta = (event.key === 'ArrowRight') !== isRtl(event.currentTarget) ? 1 : -1;
             if (event.shiftKey) {
-              const end = addDaysInZone(occurrence.end, -1, timeZoneRef.current);
+              const end = addDaysInZone(occurrence.end, dayDelta, timeZoneRef.current);
+              // 最低 1 日分の長さを維持する（縮めて開始以前になる場合は何もしない）
               if (end.getTime() > occurrence.start.getTime()) {
                 void commitMove(occurrence, { start: occurrence.start, end }, 'resize').catch(
                   reportError,
                 );
               }
             } else {
-              void commitMove(occurrence, shiftedRange(occurrence, -1), 'move').catch(reportError);
-            }
-            return;
-          }
-          case 'ArrowRight': {
-            event.preventDefault();
-            if (event.shiftKey) {
-              const end = addDaysInZone(occurrence.end, 1, timeZoneRef.current);
-              void commitMove(occurrence, { start: occurrence.start, end }, 'resize').catch(
+              void commitMove(occurrence, shiftedRange(occurrence, dayDelta), 'move').catch(
                 reportError,
               );
-            } else {
-              void commitMove(occurrence, shiftedRange(occurrence, 1), 'move').catch(reportError);
             }
             return;
           }
@@ -1081,7 +1163,7 @@ export function useDayDrag(params: {
       },
       tabIndex: 0,
       'data-koyomi-occurrence': occurrence.key,
-      ...eventNotificationProps(callbacksRef.current, occurrence),
+      ...eventNotificationProps(callbacksRef.current, occurrence, () => callbacksRef.current),
     };
     return isDraggingThis ? { ...base, 'data-koyomi-dragging': 'true' } : base;
   }
@@ -1097,17 +1179,28 @@ export function useDayDrag(params: {
         if (occurrence.event.editable === false) {
           return;
         }
-        if (event.button !== 0) {
+        if (event.button !== 0 || isNonPrimaryPointer(event.nativeEvent)) {
           return;
         }
+        // 帯本体の pointerdown と同じく、既定動作を抑止したうえでハンドルが属する帯へ
+        // 明示的にフォーカスを移す
         event.preventDefault();
+        const band = event.currentTarget.closest('[data-koyomi-occurrence]');
+        if (band instanceof HTMLElement) {
+          band.focus({ preventScroll: true });
+        }
         const anchorDay =
           locateDay(event.clientX, event.clientY) ??
           startOfDayInZone(
             edge === 'start' ? occurrence.start : new Date(occurrence.end.getTime() - 1),
             timeZoneRef.current,
           );
-        beginDrag(edge === 'start' ? 'resize-start' : 'resize-end', occurrence, anchorDay);
+        beginDrag(
+          edge === 'start' ? 'resize-start' : 'resize-end',
+          occurrence,
+          anchorDay,
+          pointerIdOf(event.nativeEvent),
+        );
       },
       onClick: (event: ReactMouseEvent<HTMLElement>) => {
         event.stopPropagation();

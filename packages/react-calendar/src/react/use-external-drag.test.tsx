@@ -21,7 +21,7 @@
 import { act, render } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { useRef } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseDateValue } from '../core/timezone';
 import type { BusinessHoursRule, CalendarEvent, CalendarResource } from '../core/types';
 import { ListView } from './components/list-view';
@@ -553,6 +553,82 @@ describe('useExternalDrag - 週ビュー（時間グリッド）', () => {
     });
   });
 
+  describe('表示時間帯（slotMinTime/slotMaxTime）を指定した場合', () => {
+    /**
+     * 表示時間帯 08:00〜18:00 の週ビューを描画し、7/15 の日列を高さ 600px
+     * （= 表示時間帯 600 分、1px = 1 分）にモックする。
+     */
+    function renderWeekWithSlotRange(): {
+      source: HTMLElement;
+      onExternalDrop: ReturnType<typeof vi.fn>;
+      calendarSink: { current: UseCalendarResult | null };
+    } {
+      const onExternalDrop = vi.fn();
+      const calendarSink: { current: UseCalendarResult | null } = { current: null };
+      const { container } = render(
+        <Harness
+          view="week"
+          onExternalDrop={onExternalDrop}
+          calendarSink={calendarSink}
+          slotMinTime="08:00"
+          slotMaxTime="18:00"
+          snapMinutes={15}
+          defaultEventMinutes={60}
+        />,
+      );
+      const source = container.querySelector('[data-testid="external-source"]');
+      const column = container.querySelector(
+        '[data-koyomi="timegrid-day"][data-koyomi-date="2026-07-15"]',
+      );
+      if (!(source instanceof HTMLElement) || !(column instanceof HTMLElement)) {
+        throw new Error('要素が見つかりません');
+      }
+      mockRect(column, { left: 0, top: 0, width: 100, height: 600 });
+      mockElementsFromPoint([column]);
+      return { source, onExternalDrop, calendarSink };
+    }
+
+    it('日列の縦位置は表示時間帯に対応づけられる（上端から 60px = 09:00 開始）', () => {
+      const { source, onExternalDrop, calendarSink } = renderWeekWithSlotRange();
+
+      firePointerDown(source);
+      movePointer(50, 60);
+      expect(calendarSink.current?.state.dragPreview).toEqual({
+        kind: 'create',
+        occurrenceKey: null,
+        range: { start: at('2026-07-15T09:00'), end: at('2026-07-15T10:00') },
+        allDay: false,
+      });
+
+      releasePointer(50, 60);
+      expect(onExternalDrop).toHaveBeenCalledWith({
+        range: { start: at('2026-07-15T09:00'), end: at('2026-07-15T10:00') },
+        allDay: false,
+        payload: { title: '外部の予定' },
+      });
+    });
+
+    it.each([
+      ['上端', '08:00', 0, '2026-07-15T08:00', '2026-07-15T09:00'],
+      ['下端', '17:45', 600, '2026-07-15T17:45', '2026-07-15T18:45'],
+    ])(
+      '日列の%sへのドロップは表示時間帯内のスナップ位置（%s 開始）になる',
+      (_edge, _startLabel, clientY, start, end) => {
+        const { source, onExternalDrop } = renderWeekWithSlotRange();
+
+        firePointerDown(source);
+        movePointer(50, clientY);
+        releasePointer(50, clientY);
+
+        expect(onExternalDrop).toHaveBeenCalledWith({
+          range: { start: at(start), end: at(end) },
+          allDay: false,
+          payload: { title: '外部の予定' },
+        });
+      },
+    );
+  });
+
   it('終日行のセルへドロップすると、その日 1 日分の終日範囲で onExternalDrop が呼ばれる', () => {
     const onExternalDrop = vi.fn();
     const { container } = render(<Harness view="week" onExternalDrop={onExternalDrop} />);
@@ -648,6 +724,50 @@ describe('useExternalDrag - リソースビュー', () => {
 
     expect(onExternalDrop).toHaveBeenCalledWith({
       range: { start: at('2026-07-15T09:00'), end: at('2026-07-15T09:30') },
+      allDay: false,
+      resourceId: 'room-a',
+      payload: { title: '外部の予定' },
+    });
+  });
+
+  it('表示時間帯（slotMinTime/slotMaxTime）を指定した場合、列の縦位置は表示時間帯に対応づけられる（上端から 60px = 09:00 開始）', () => {
+    const onExternalDrop = vi.fn();
+    const calendarSink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness
+        view="resource"
+        resources={[ROOM_A]}
+        unassignedLane="always"
+        onExternalDrop={onExternalDrop}
+        calendarSink={calendarSink}
+        slotMinTime="08:00"
+        slotMaxTime="18:00"
+        snapMinutes={15}
+        defaultEventMinutes={60}
+      />,
+    );
+    const source = container.querySelector('[data-testid="external-source"]');
+    const column = container.querySelector(
+      '[data-koyomi="resource-column"][data-koyomi-resource="r:room-a"]',
+    );
+    if (!(source instanceof HTMLElement) || !(column instanceof HTMLElement)) {
+      throw new Error('要素が見つかりません');
+    }
+    // 列の高さ 600px = 表示時間帯 600 分（08:00〜18:00）とし、1px = 1 分にする
+    mockRect(column, { left: 0, top: 0, width: 100, height: 600 });
+    mockElementsFromPoint([column]);
+
+    firePointerDown(source);
+    movePointer(50, 60);
+    expect(calendarSink.current?.state.dragPreview).toMatchObject({
+      range: { start: at('2026-07-15T09:00'), end: at('2026-07-15T10:00') },
+      allDay: false,
+      resourceId: 'room-a',
+    });
+
+    releasePointer(50, 60);
+    expect(onExternalDrop).toHaveBeenCalledWith({
+      range: { start: at('2026-07-15T09:00'), end: at('2026-07-15T10:00') },
       allDay: false,
       resourceId: 'room-a',
       payload: { title: '外部の予定' },
@@ -1055,6 +1175,53 @@ describe('useExternalDrag - キャンセル', () => {
   });
 });
 
+describe('useExternalDrag - ドラッグプレビューの後始末', () => {
+  it('ドラッグ中にフックがアンマウントされると、ストアの dragPreview が消える', () => {
+    const calendarSink: { current: UseCalendarResult | null } = { current: null };
+    const { container, unmount } = render(
+      <Harness view="month" onExternalDrop={vi.fn()} calendarSink={calendarSink} />,
+    );
+    const api = calendarSink.current?.api;
+    const source = container.querySelector('[data-testid="external-source"]');
+    const cell = container.querySelector(
+      '[data-koyomi="month-day"][data-koyomi-date="2026-07-20"]',
+    );
+    if (!(source instanceof HTMLElement) || !(cell instanceof HTMLElement)) {
+      throw new Error('要素が見つかりません');
+    }
+    mockElementsFromPoint([cell]);
+
+    firePointerDown(source);
+    movePointer(10, 10);
+    expect(api?.getState().dragPreview).not.toBeNull();
+
+    unmount();
+
+    expect(api?.getState().dragPreview).toBeNull();
+  });
+
+  it('ドラッグしていないフックのアンマウントでは、他の操作が設定した dragPreview を消さない', () => {
+    const calendarSink: { current: UseCalendarResult | null } = { current: null };
+    const { unmount } = render(
+      <Harness view="month" onExternalDrop={vi.fn()} calendarSink={calendarSink} />,
+    );
+    const api = calendarSink.current?.api;
+    const preview = {
+      kind: 'create',
+      occurrenceKey: null,
+      range: { start: at('2026-07-20T00:00'), end: at('2026-07-21T00:00') },
+      allDay: true,
+    } as const;
+    act(() => {
+      api?.setDragPreview(preview);
+    });
+
+    unmount();
+
+    expect(api?.getState().dragPreview).toEqual(preview);
+  });
+});
+
 describe('useExternalDrag - 非対応ビューでのドロップはキャンセル扱い', () => {
   interface UnsupportedHarnessProps {
     view: 'year';
@@ -1347,46 +1514,307 @@ describe('useExternalDrag - 宣言的な重なり・配置制約', () => {
     expect(onExternalDrop).toHaveBeenCalledTimes(1);
   });
 
-  it('週ビューで slotMinTime/slotMaxTime の表示時間帯外にある既存イベントとの重なりも eventOverlap: false のもとで拒否される（ビューモデルに描画されない予定が対象）', () => {
-    // 外部ドラッグのドロップ位置計算（resolveTimeGridDrop）は slotMinTime/slotMaxTime で
-    // クランプされないため、表示時間帯外（20:00）へもドロップし得る。その位置にある
-    // 既存イベントは day.items から除外され、ビューモデル由来のブロッカー収集では見えない。
-    const onExternalDrop = vi.fn();
-    const existingHidden: CalendarEvent = {
+  describe('表示時間帯（slotMinTime/slotMaxTime）の外にある既存イベントとの重なり', () => {
+    /** 表示時間帯 08:00〜18:00 の外（20:00〜20:30）にあり、日列には描画されない既存イベント。 */
+    const EXISTING_HIDDEN: CalendarEvent = {
       id: 'existing-hidden',
       title: '既存（表示時間帯外）',
       start: '2026-07-15T20:00',
       end: '2026-07-15T20:30',
     };
+
+    /**
+     * 表示時間帯 08:00〜18:00・`eventOverlap: false` の週ビューを描画し、7/15 の日列を
+     * 高さ 600px（= 表示時間帯 600 分、1px = 1 分）にモックする。
+     */
+    function renderWeekWithHiddenEvent(defaultEventMinutes: number): {
+      source: HTMLElement;
+      onExternalDrop: ReturnType<typeof vi.fn>;
+      calendarSink: { current: UseCalendarResult | null };
+    } {
+      const onExternalDrop = vi.fn();
+      const calendarSink: { current: UseCalendarResult | null } = { current: null };
+      const { container } = render(
+        <Harness
+          view="week"
+          events={[EXISTING_HIDDEN]}
+          onExternalDrop={onExternalDrop}
+          calendarSink={calendarSink}
+          eventOverlap={false}
+          slotMinTime="08:00"
+          slotMaxTime="18:00"
+          snapMinutes={15}
+          defaultEventMinutes={defaultEventMinutes}
+        />,
+      );
+      const source = container.querySelector('[data-testid="external-source"]');
+      const column = container.querySelector(
+        '[data-koyomi="timegrid-day"][data-koyomi-date="2026-07-15"]',
+      );
+      if (!(source instanceof HTMLElement) || !(column instanceof HTMLElement)) {
+        throw new Error('要素が見つかりません');
+      }
+      mockRect(column, { left: 0, top: 0, width: 100, height: 600 });
+      mockElementsFromPoint([column]);
+      return { source, onExternalDrop, calendarSink };
+    }
+
+    it('日列の下端付近（17:45）へ 180 分のドロップは、描画されていない 20:00 の既存イベントと重なるため拒否される', () => {
+      const { source, onExternalDrop, calendarSink } = renderWeekWithHiddenEvent(180);
+
+      firePointerDown(source);
+      movePointer(50, 585); // 08:00 + 585 分 = 17:45 → 17:45〜20:45
+      expect(calendarSink.current?.state.dragPreview).toMatchObject({
+        range: { start: at('2026-07-15T17:45'), end: at('2026-07-15T20:45') },
+        invalid: true,
+      });
+
+      releasePointer(50, 585);
+      expect(onExternalDrop).not.toHaveBeenCalled();
+    });
+
+    it('同じ位置（17:45）でも 60 分のドロップは既存イベントと重ならないため許可される', () => {
+      const { source, onExternalDrop, calendarSink } = renderWeekWithHiddenEvent(60);
+
+      firePointerDown(source);
+      movePointer(50, 585); // 17:45〜18:45
+      expect(calendarSink.current?.state.dragPreview?.invalid).toBeUndefined();
+
+      releasePointer(50, 585);
+      expect(onExternalDrop).toHaveBeenCalledWith({
+        range: { start: at('2026-07-15T17:45'), end: at('2026-07-15T18:45') },
+        allDay: false,
+        payload: { title: '外部の予定' },
+      });
+    });
+  });
+});
+
+describe('useExternalDrag - 書字方向が RTL の文書でのタイムラインへのドロップ', () => {
+  beforeEach(() => {
+    document.documentElement.dir = 'rtl';
+  });
+
+  afterEach(() => {
+    document.documentElement.removeAttribute('dir');
+  });
+
+  /** タイムラインビュー（1 日 = 1440px の行 1 本）を描画し、外部ドラッグ元と行を返す。 */
+  function renderTimeline(onExternalDrop: (info: ExternalDropInfo<Payload>) => void): {
+    source: HTMLElement;
+    calendarSink: { current: UseCalendarResult | null };
+  } {
     const calendarSink: { current: UseCalendarResult | null } = { current: null };
     const { container } = render(
       <Harness
-        view="week"
-        events={[existingHidden]}
+        view="timeline"
+        resources={[ROOM_A]}
         onExternalDrop={onExternalDrop}
-        calendarSink={calendarSink}
-        eventOverlap={false}
-        slotMinTime="08:00"
-        slotMaxTime="18:00"
         snapMinutes={15}
-        defaultEventMinutes={30}
+        defaultEventMinutes={60}
+        calendarSink={calendarSink}
       />,
     );
     const source = container.querySelector('[data-testid="external-source"]');
-    const column = container.querySelector(
-      '[data-koyomi="timegrid-day"][data-koyomi-date="2026-07-15"]',
+    const row = container.querySelector(
+      '[data-koyomi="timeline-row"][data-koyomi-resource="r:room-a"]',
     );
-    if (!(source instanceof HTMLElement) || !(column instanceof HTMLElement)) {
+    if (!(source instanceof HTMLElement) || !(row instanceof HTMLElement)) {
       throw new Error('要素が見つかりません');
     }
-    mockRect(column, { left: 0, top: 0, width: 100, height: 1440 });
-    mockElementsFromPoint([column]);
+    mockRect(row, { left: 0, top: 0, width: 1440, height: 40 });
+    mockElementsFromPoint([row]);
+    return { source, calendarSink };
+  }
+
+  it('画面上のその位置に描画されている時刻へドロップされる（0:00 は行の右端）', () => {
+    const onExternalDrop = vi.fn();
+    const { source } = renderTimeline(onExternalDrop);
 
     firePointerDown(source);
-    movePointer(50, 1200); // 20:00（表示時間帯外だがドロップ位置はクランプされない）
-    expect(calendarSink.current?.state.dragPreview?.invalid).toBe(true);
+    movePointer(1440 - 840, 20); // 右端から 840px = 14:00 が描画されている位置
+    releasePointer(1440 - 840, 20);
 
-    releasePointer(50, 1200);
+    expect(onExternalDrop).toHaveBeenCalledWith({
+      range: { start: at('2026-07-15T14:00'), end: at('2026-07-15T15:00') },
+      allDay: false,
+      resourceId: 'room-a',
+      payload: { title: '外部の予定' },
+    });
+  });
+
+  it('ドラッグ中のプレビューも、ポインタの位置に描画されている時刻を示す', () => {
+    const { source, calendarSink } = renderTimeline(vi.fn());
+
+    firePointerDown(source);
+    movePointer(1440 - 540, 20); // 右端から 540px = 9:00
+
+    expect(calendarSink.current?.state.dragPreview?.range).toEqual({
+      start: at('2026-07-15T09:00'),
+      end: at('2026-07-15T10:00'),
+    });
+    releasePointer(1440 - 540, 20);
+  });
+
+  it('書字方向はドラッグごとに 1 回だけ読み取り、pointermove のたびには算出スタイルを読まない', () => {
+    const { source, calendarSink } = renderTimeline(vi.fn());
+
+    firePointerDown(source);
+    movePointer(1440 - 540, 20);
+    const getComputedStyleSpy = vi.spyOn(window, 'getComputedStyle');
+    movePointer(1440 - 600, 20);
+    movePointer(1440 - 660, 20);
+    const callsDuringMoves = getComputedStyleSpy.mock.calls.length;
+    getComputedStyleSpy.mockRestore();
+
+    expect(callsDuringMoves).toBe(0);
+    expect(calendarSink.current?.state.dragPreview?.range).toEqual({
+      start: at('2026-07-15T11:00'),
+      end: at('2026-07-15T12:00'),
+    });
+    releasePointer(1440 - 660, 20);
+  });
+});
+
+describe('useExternalDrag - 複数のポインタ（マルチタッチ）', () => {
+  /** `pointerId` / `isPrimary` を持つポインタイベントを作る（`MouseEvent` を土台にする）。 */
+  function pointerEventOf(
+    type: string,
+    clientX: number,
+    clientY: number,
+    pointer: { pointerId: number; isPrimary: boolean },
+  ): MouseEvent {
+    const event = new MouseEvent(type, {
+      clientX,
+      clientY,
+      button: 0,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(event, 'pointerId', { value: pointer.pointerId });
+    Object.defineProperty(event, 'isPrimary', { value: pointer.isPrimary });
+    // 指（タッチ）のポインタとして作る。機器の種類が空のイベントは合成イベントとみなされる
+    Object.defineProperty(event, 'pointerType', { value: 'touch' });
+    return event;
+  }
+
+  /** 月ビューを描画し、外部ドラッグ元と 7/20 のセル（ヒットテストの結果として固定）を返す。 */
+  function renderMonth(onExternalDrop: (info: ExternalDropInfo<Payload>) => void): {
+    source: HTMLElement;
+    calendarSink: { current: UseCalendarResult | null };
+  } {
+    const calendarSink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness view="month" onExternalDrop={onExternalDrop} calendarSink={calendarSink} />,
+    );
+    const source = container.querySelector('[data-testid="external-source"]');
+    const cell = container.querySelector(
+      '[data-koyomi="month-day"][data-koyomi-date="2026-07-20"]',
+    );
+    if (!(source instanceof HTMLElement) || !(cell instanceof HTMLElement)) {
+      throw new Error('要素が見つかりません');
+    }
+    mockElementsFromPoint([cell]);
+    return { source, calendarSink };
+  }
+
+  const FIRST_POINTER = { pointerId: 1, isPrimary: true };
+  const SECOND_POINTER = { pointerId: 2, isPrimary: false };
+
+  it('主ポインタでない pointerdown ではドラッグが始まらない', () => {
+    const onExternalDrop = vi.fn();
+    const { source, calendarSink } = renderMonth(onExternalDrop);
+    const down = pointerEventOf('pointerdown', 0, 0, SECOND_POINTER);
+
+    act(() => {
+      source.dispatchEvent(down);
+    });
+    act(() => {
+      document.dispatchEvent(pointerEventOf('pointermove', 10, 10, SECOND_POINTER));
+    });
+    expect(calendarSink.current?.state.dragPreview).toBeNull();
+    act(() => {
+      document.dispatchEvent(pointerEventOf('pointerup', 10, 10, SECOND_POINTER));
+    });
+
     expect(onExternalDrop).not.toHaveBeenCalled();
+    // 既定動作も抑止しない（ドラッグとして扱っていないため）
+    expect(down.defaultPrevented).toBe(false);
+  });
+
+  it('進行中のドラッグは、別のポインタの pointerup / pointercancel では終わらない', () => {
+    const onExternalDrop = vi.fn();
+    const { source, calendarSink } = renderMonth(onExternalDrop);
+
+    act(() => {
+      source.dispatchEvent(pointerEventOf('pointerdown', 0, 0, FIRST_POINTER));
+    });
+    act(() => {
+      document.dispatchEvent(pointerEventOf('pointermove', 10, 10, FIRST_POINTER));
+    });
+    act(() => {
+      document.dispatchEvent(pointerEventOf('pointerup', 300, 300, SECOND_POINTER));
+      document.dispatchEvent(pointerEventOf('pointercancel', 0, 0, SECOND_POINTER));
+    });
+
+    expect(onExternalDrop).not.toHaveBeenCalled();
+    expect(calendarSink.current?.state.dragPreview).not.toBeNull();
+
+    act(() => {
+      document.dispatchEvent(pointerEventOf('pointerup', 10, 10, FIRST_POINTER));
+    });
+    expect(onExternalDrop).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('useExternalDrag - ポインタを止めたままカレンダーがスクロールした場合', () => {
+  it('最後のポインタ位置からドロップ先を解決し直し、プレビューと離した結果が一致する', () => {
+    const onExternalDrop = vi.fn();
+    const calendarSink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness
+        view="timeline"
+        resources={[ROOM_A]}
+        onExternalDrop={onExternalDrop}
+        snapMinutes={15}
+        defaultEventMinutes={60}
+        calendarSink={calendarSink}
+      />,
+    );
+    const source = container.querySelector('[data-testid="external-source"]');
+    const row = container.querySelector(
+      '[data-koyomi="timeline-row"][data-koyomi-resource="r:room-a"]',
+    );
+    const body = container.querySelector('[data-koyomi="timeline-body"]');
+    if (
+      !(source instanceof HTMLElement) ||
+      !(row instanceof HTMLElement) ||
+      !(body instanceof HTMLElement)
+    ) {
+      throw new Error('要素が見つかりません');
+    }
+    // 行の矩形はスクロール位置の分だけ左へずれる（1 日 = 1440px）
+    vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() =>
+      DOMRect.fromRect({ x: -body.scrollLeft, y: 0, width: 1440, height: 40 }),
+    );
+    mockElementsFromPoint([row]);
+
+    firePointerDown(source);
+    movePointer(600, 20); // 10:00
+    act(() => {
+      body.scrollLeft = 120;
+      body.dispatchEvent(new Event('scroll'));
+    });
+
+    const shown = calendarSink.current?.state.dragPreview?.range;
+    expect(shown).toEqual({ start: at('2026-07-15T12:00'), end: at('2026-07-15T13:00') });
+
+    releasePointer(600, 20);
+    expect(onExternalDrop).toHaveBeenCalledWith({
+      range: shown,
+      allDay: false,
+      resourceId: 'room-a',
+      payload: { title: '外部の予定' },
+    });
   });
 });

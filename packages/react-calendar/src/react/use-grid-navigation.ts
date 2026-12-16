@@ -184,8 +184,24 @@ function hasCtrlLikeModifier(event: ReactKeyboardEvent<HTMLElement>): boolean {
   return event.ctrlKey || event.metaKey || event.altKey;
 }
 
-/** コンテナの書字方向が RTL か（`use-virtualizer.ts` の判定と同じ方法）。 */
-function isRtl(element: HTMLElement): boolean {
+/**
+ * 要素の書字方向が RTL かどうかを、算出スタイルの `direction` から判定する。
+ *
+ * 「画面上の左右」と「並び順の前後」の対応は書字方向で入れ替わる（RTL では並び順で
+ * 次の要素が画面上の左隣になり、時間軸も右から左へ進む）。左右の矢印キーやポインタの
+ * 横位置を並び順・時刻へ変換する処理は、この判定を通して画面上の向きに合わせる。
+ * セルのキーボードナビゲーション（本ファイル）に加え、ドラッグ系フック
+ * （`use-day-drag` / `use-time-grid-drag` / `use-resource-grid-drag` / `use-timeline-drag` /
+ * `use-external-drag`）と、水平スクロール位置の符号を扱う `use-virtualizer` が共通で使う。
+ * ライブラリの公開 API ではない（`index.ts` からは再エクスポートしない）。
+ *
+ * 算出スタイルの読み取りはスタイルの再計算を伴い得るため、ドラッグ系フックは
+ * pointermove のたびには呼ばず、操作の開始時（キー押下・ドラッグ開始）に 1 回だけ読む。
+ *
+ * @param element - 判定する要素（`dir` 属性・CSS の `direction` は祖先から継承される）
+ * @returns 書字方向が RTL なら `true`
+ */
+export function isRtl(element: Element): boolean {
   return getComputedStyle(element).direction === 'rtl';
 }
 

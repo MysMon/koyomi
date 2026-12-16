@@ -116,7 +116,7 @@ document.documentElement.dataset.koyomiTheme = isDark ? 'dark' : 'light';
 | ルート（`CalendarView`） | `root`（`data-koyomi-view="month\|week\|day\|list\|year\|multiMonth\|resource\|timeline"` も付く） |
 | ツールバー本体 | `toolbar` |
 | ツールバーのナビゲーション（今日/前へ/次へ） | `toolbar-nav` |
-| ツールバー内ボタン | `button`（`data-koyomi-action="today\|prev\|next\|view-month\|view-week\|view-day\|view-list"`） |
+| ツールバー内ボタン | `button`（`data-koyomi-action="today\|prev\|next\|view-month\|view-week\|view-day\|view-list\|view-year\|view-multimonth\|view-resource\|view-timeline"`） |
 | 期間タイトル | `title` |
 | ビュー切替グループ | `toolbar-views` |
 | ライブリージョン（`useCalendarAnnouncer` の `liveRegionProps`） | `live-region`（`role="status"\|"alert"`、`aria-live="polite"\|"assertive"`。視覚的には sr-only 相当で非表示） |
@@ -251,7 +251,7 @@ pinned な列/行は通常フローから外れて `position: absolute` で元�
 
 | 属性 | 意味 | 付与される要素 |
 | --- | --- | --- |
-| `data-today` | 今日である | `month-day` / `timegrid-day-header` / `timegrid-day` / `list-day` / `year-day` / `resource-column` / `timeline-day-header` |
+| `data-today` | 今日である（`timeline-group-header` では今日を含む週・月である） | `month-day` / `timegrid-day-header` / `timegrid-day` / `list-day` / `year-day` / `resource-column` / `timeline-day-header` / `timeline-group-header` |
 | `data-outside` | 表示中の月に属さない日（前後月の日付） | `month-day` / `year-day` |
 | `data-has-events` | 予定が 1 件以上ある日（年ビューの密度マーカー表示のトリガー） | `year-day` |
 | `data-koyomi-dragging` | ドラッグ移動・リサイズ中のイベント | `month-event` / `allday-event` / `timegrid-event` / `timeline-item` |
@@ -320,7 +320,7 @@ console.log(eventEl?.style.getPropertyValue('--koyomi-event-color')); // => '#e6
 - **イベント色**: `event.color` を持つイベントには inline で `--koyomi-event-color` が設定されるだけなので、それを使うかどうか（`background-color: var(--koyomi-event-color, 既定色)` のように参照するか）は自前 CSS 側で決める必要があります。
 - **タッチデバイスの `touch-action`**: ドラッグ起点となる要素（`month-day` / `month-event` / `allday-cell` / `allday-event` / `timegrid-day` / `timegrid-event` / `resource-allday-cell` / `resource-column` / `timeline-row` / `timeline-item` / 各リサイズハンドル）には `touch-action: none` が必要です。これがないとタッチ操作のドラッグがブラウザのスクロールに奪われます（デフォルトテーマでは設定済み）。
 - **キーボードフォーカス**: 予定要素と日セルは `tabindex` によりフォーカス可能です。`:focus-visible` のアウトライン等、フォーカスリングのスタイルを必ず用意してください（デフォルトテーマでは設定済み）。
-- **RTL（右書き言語）**: イベントの水平位置はデフォルトコンポーネントが `insetInlineStart`（論理プロパティ）で出力するため、`dir="rtl"` の文書では自動で反転します。自前 CSS でも `border-inline-start` などの論理プロパティを使うと RTL 対応が保たれます（デフォルトテーマは論理プロパティで記述されています）。
+- **RTL（右書き言語）**: イベントの水平位置はデフォルトコンポーネントが `insetInlineStart`（論理プロパティ）で出力するため、`dir="rtl"` の文書では自動で反転します。自前 CSS でも `border-inline-start` などの論理プロパティを使うと RTL 対応が保たれます（デフォルトテーマは論理プロパティで記述されています）。ドラッグのポインタ位置（タイムラインの横位置と時刻の対応を含む）と、フォーカス中の予定の `←` / `→` も画面上の向きに従います（[インタラクション](./interactions.md#キーボードのみでの予定操作) 参照）。
 - **`data-edge` は 2 つの語彙で使われます**: `data-edge="start|end"` はリサイズハンドル（`month-event-resize` / `allday-resize` / `timegrid-resize` / `timeline-resize`）の左右・上下端を表すのに対し、`data-edge="before|after"` は仮想化のスペーサ（`list-spacer` / `resource-header-spacer` / `resource-allday-spacer` / `resource-columns-spacer` / `timeline-row-spacer`）が窓の前後どちら側かを表します。同じ属性名ですが意味の異なる別々の語彙なので、`[data-edge="start"]` のようなセレクタが両方の文脈に意図せずマッチしないよう注意してください。
 
 ## renderEvent によるイベント内容のカスタマイズ

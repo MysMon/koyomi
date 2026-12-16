@@ -9,7 +9,7 @@
 import { act, fireEvent, render } from '@testing-library/react';
 import type { ReactElement, Ref } from 'react';
 import { useSyncExternalStore } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createCalendar } from '../core/calendar';
 import { dateFromKey, dateKeyInZone } from '../core/timezone';
 import type { CalendarApi, EventOccurrence, EventSegment } from '../core/types';
@@ -1246,6 +1246,144 @@ describe('useDayDrag - 追加通知（onEventDoubleClick / onEventContextMenu / 
     expect(Object.keys(props).sort()).toEqual(
       ['data-koyomi-occurrence', 'onClick', 'onKeyDown', 'onPointerDown', 'tabIndex'].sort(),
     );
+  });
+
+  describe('props を組み立てた後にコールバックを差し替えた場合', () => {
+    /** 追加通知系コールバック 1 つ分のモックの型（4 つとも同じシグネチャ）。 */
+    type NotifyMock = Mock<NonNullable<CalendarInteractionCallbacks['onEventDoubleClick']>>;
+
+    /** 4 つの追加通知系コールバックのモック一式を作る。 */
+    function makeNotifyCallbacks(): {
+      onEventDoubleClick: NotifyMock;
+      onEventContextMenu: NotifyMock;
+      onEventHover: NotifyMock;
+      onEventHoverEnd: NotifyMock;
+    } {
+      return {
+        onEventDoubleClick: vi.fn(),
+        onEventContextMenu: vi.fn(),
+        onEventHover: vi.fn(),
+        onEventHoverEnd: vi.fn(),
+      };
+    }
+
+    /** 各コールバックが呼ばれた回数を取り出す。 */
+    function callCounts(callbacks: ReturnType<typeof makeNotifyCallbacks>): Record<string, number> {
+      return {
+        onEventDoubleClick: callbacks.onEventDoubleClick.mock.calls.length,
+        onEventContextMenu: callbacks.onEventContextMenu.mock.calls.length,
+        onEventHover: callbacks.onEventHover.mock.calls.length,
+        onEventHoverEnd: callbacks.onEventHoverEnd.mock.calls.length,
+      };
+    }
+
+    /** props に含まれる追加通知系のキーだけを取り出す。 */
+    function notificationKeys(props: object): string[] {
+      const names = ['onDoubleClick', 'onContextMenu', 'onPointerEnter', 'onPointerLeave'];
+      return Object.keys(props).filter((key) => names.includes(key));
+    }
+
+    /**
+     * `initial` のコールバックでフックを描画する。`buildProps` は呼んだ時点のフックから
+     * 帯セグメントの props を組み立て、`replaceCallbacks` はコールバックを差し替えて
+     * 再レンダーする。
+     */
+    function setup(initial: CalendarInteractionCallbacks): {
+      buildProps: () => ReturnType<DayDragHandlers['getSegmentProps']>;
+      replaceCallbacks: (next: CalendarInteractionCallbacks) => void;
+    } {
+      const api = makeCalendarApi({ timeZone: TOKYO, now: () => NOW, initialDate: NOW });
+      const created = api.createEvent({
+        title: '出張',
+        start: '2026-07-08',
+        end: '2026-07-10',
+        allDay: true,
+      });
+      const occurrence = api.getOccurrences(WIDE_RANGE).find((occ) => occ.eventId === created.id);
+      if (occurrence === undefined) {
+        throw new Error('オカレンスが見つかりません');
+      }
+      const segment = makeSegment(occurrence);
+      const resultRef: { current: DayDragHandlers | null } = { current: null };
+      const view = render(<TestGrid api={api} callbacks={initial} resultRef={resultRef} />);
+      return {
+        buildProps: () => {
+          if (resultRef.current === null) {
+            throw new Error('handlers が設定されていません');
+          }
+          return resultRef.current.getSegmentProps(segment);
+        },
+        replaceCallbacks: (next) => {
+          view.rerender(<TestGrid api={api} callbacks={next} resultRef={resultRef} />);
+        },
+      };
+    }
+
+    /**
+     * 組み立て済みの props をそのまま付けた要素を描画し、dblclick / contextmenu /
+     * pointerenter / pointerleave を 1 回ずつ起こす。props を組み立て直さずに使い続ける
+     * 要素（メモ化された予定要素）に相当する。
+     */
+    function fireAllNotificationsWith(props: ReturnType<DayDragHandlers['getSegmentProps']>): void {
+      const { getByTestId } = render(<div data-testid="kept-props" {...props} />);
+      const element = getByTestId('kept-props');
+      const outside = document.createElement('div');
+      document.body.appendChild(outside);
+      fireEvent.dblClick(element);
+      fireEvent.contextMenu(element);
+      fireEvent(element, new MouseEvent('pointerover', { bubbles: true, relatedTarget: outside }));
+      fireEvent(element, new MouseEvent('pointerout', { bubbles: true, relatedTarget: outside }));
+    }
+
+    it('組み立て済みの props のハンドラは、差し替え後のコールバックを呼ぶ', () => {
+      const initial = makeNotifyCallbacks();
+      const replaced = makeNotifyCallbacks();
+      const { buildProps, replaceCallbacks } = setup(initial);
+      const props = buildProps();
+
+      replaceCallbacks(replaced);
+      fireAllNotificationsWith(props);
+
+      expect(callCounts(replaced)).toEqual({
+        onEventDoubleClick: 1,
+        onEventContextMenu: 1,
+        onEventHover: 1,
+        onEventHoverEnd: 1,
+      });
+      expect(callCounts(initial)).toEqual({
+        onEventDoubleClick: 0,
+        onEventContextMenu: 0,
+        onEventHover: 0,
+        onEventHoverEnd: 0,
+      });
+    });
+
+    it('組み立て済みの props のハンドラは、外されたコールバックを呼ばない', () => {
+      const initial = makeNotifyCallbacks();
+      const { buildProps, replaceCallbacks } = setup(initial);
+      const props = buildProps();
+
+      replaceCallbacks({});
+      fireAllNotificationsWith(props);
+
+      expect(callCounts(initial)).toEqual({
+        onEventDoubleClick: 0,
+        onEventContextMenu: 0,
+        onEventHover: 0,
+        onEventHoverEnd: 0,
+      });
+    });
+
+    it('リスナーの有無は props を組み立てた時点の指定で決まり、指定の有無が変わった後に組み立てた props へ反映される', () => {
+      const { buildProps, replaceCallbacks } = setup({});
+      expect(notificationKeys(buildProps())).toEqual([]);
+
+      replaceCallbacks({ onEventDoubleClick: vi.fn(), onEventHover: vi.fn() });
+      expect(notificationKeys(buildProps()).sort()).toEqual(['onDoubleClick', 'onPointerEnter']);
+
+      replaceCallbacks({});
+      expect(notificationKeys(buildProps())).toEqual([]);
+    });
   });
 });
 
@@ -4827,5 +4965,835 @@ describe('useDayDrag - 拒否通知（onOperationRejected）', () => {
 
     expect(resolveRecurringScope).toHaveBeenCalledTimes(1);
     expect(onOperationRejected).not.toHaveBeenCalled();
+  });
+});
+
+describe('useDayDrag - ドラッグ直後の click 抑制の有効範囲', () => {
+  /** 要素へ主ボタンの pointerdown をディスパッチする。 */
+  function pressPointer(element: HTMLElement, clientX: number): void {
+    act(() => {
+      element.dispatchEvent(
+        new MouseEvent('pointerdown', { clientX, clientY: 25, button: 0, bubbles: true }),
+      );
+    });
+  }
+
+  /** 終日の予定 1 件（7/9）を帯として描画し、7/6 のセルと帯の要素を返す。 */
+  function renderGridWithSegment(callbacks: CalendarInteractionCallbacks): {
+    cell: HTMLElement;
+    segment: HTMLElement;
+  } {
+    const api = makeCalendarApi({ timeZone: TOKYO, now: () => NOW, initialDate: NOW });
+    const created = api.createEvent({
+      title: '出張',
+      start: '2026-07-09',
+      end: '2026-07-10',
+      allDay: true,
+    });
+    const occurrence = api.getOccurrences(WIDE_RANGE).find((occ) => occ.eventId === created.id);
+    if (occurrence === undefined) {
+      throw new Error('オカレンスが見つかりません');
+    }
+    const resultRef: { current: DayDragHandlers | null } = { current: null };
+    const { container } = render(
+      <TestGrid
+        api={api}
+        segments={[makeSegment(occurrence)]}
+        callbacks={callbacks}
+        resultRef={resultRef}
+      />,
+    );
+    setupCellRects(container);
+    const cell = container.querySelector('[data-testid="cell-2026-07-06"]');
+    const segment = container.querySelector(`[data-testid="seg-${occurrence.key}"]`);
+    if (!(cell instanceof HTMLElement) || !(segment instanceof HTMLElement)) {
+      throw new Error('要素が見つかりません');
+    }
+    return { cell, segment };
+  }
+
+  /** 7/6 のセルで作成ドラッグを始め、Escape でキャンセルしてからボタンを離す。 */
+  function cancelCreateDragWithEscape(cell: HTMLElement): void {
+    pressPointer(cell, cellCenterX(0));
+    act(() => {
+      dispatchPointerMove(cellCenterX(1));
+    });
+    act(() => {
+      dispatchEscape();
+    });
+    act(() => {
+      dispatchPointerUp(cellCenterX(1));
+    });
+    // ボタンを離した位置は空きセルのため、ブラウザの click は帯には届かない
+    fireEvent.click(cell);
+  }
+
+  it('セルの作成ドラッグを Escape でキャンセルした後、帯を押して離したときの click で onEventClick が呼ばれる', () => {
+    const onEventClick = vi.fn();
+    const onSelectRange = vi.fn();
+    const { cell, segment } = renderGridWithSegment({ onEventClick, onSelectRange });
+    cancelCreateDragWithEscape(cell);
+    expect(onSelectRange).not.toHaveBeenCalled();
+
+    pressPointer(segment, cellCenterX(3));
+    act(() => {
+      dispatchPointerUp(cellCenterX(3));
+    });
+    fireEvent.click(segment);
+
+    expect(onEventClick).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([['Enter'], [' ']])(
+    'セルの作成ドラッグを Escape でキャンセルした後、帯の %j キーで onEventClick が呼ばれる',
+    (key) => {
+      const onEventClick = vi.fn();
+      const { cell, segment } = renderGridWithSegment({ onEventClick, onSelectRange: vi.fn() });
+      cancelCreateDragWithEscape(cell);
+
+      fireEvent.keyDown(segment, { key });
+
+      expect(onEventClick).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
+describe('useDayDrag - 動かしてから元の日へ戻して離した場合', () => {
+  /** 要素へ主ボタンの pointerdown をディスパッチする。 */
+  function pressPointer(element: HTMLElement, clientX: number): void {
+    act(() => {
+      element.dispatchEvent(
+        new MouseEvent('pointerdown', { clientX, clientY: 25, button: 0, bubbles: true }),
+      );
+    });
+  }
+
+  it('繰り返しの帯では、適用前フック・スコープ解決・onEventChange のいずれも呼ばれず、イベントも変更されない', async () => {
+    const api = makeCalendarApi({ timeZone: TOKYO, now: () => NOW, initialDate: NOW });
+    const created = api.createEvent({
+      title: '週次',
+      start: '2026-07-08',
+      end: '2026-07-09',
+      allDay: true,
+      rrule: 'FREQ=WEEKLY;COUNT=4',
+    });
+    const firstDay = dateFromKey('2026-07-08', TOKYO).getTime();
+    const occurrence = api
+      .getOccurrences(WIDE_RANGE)
+      .find((occ) => occ.eventId === created.id && occ.start.getTime() === firstDay);
+    if (occurrence === undefined) {
+      throw new Error('オカレンスが見つかりません');
+    }
+    const eventsBefore = api.getEvents();
+    const onEventChange = vi.fn();
+    const onBeforeEventChange = vi.fn().mockReturnValue(true);
+    const resolveRecurringScope = vi.fn().mockResolvedValue('this');
+    const resultRef: { current: DayDragHandlers | null } = { current: null };
+    const { container } = render(
+      <TestGrid
+        api={api}
+        segments={[makeSegment(occurrence)]}
+        callbacks={{ onEventChange, onBeforeEventChange, resolveRecurringScope }}
+        resultRef={resultRef}
+      />,
+    );
+    setupCellRects(container);
+    const segment = container.querySelector(`[data-testid="seg-${occurrence.key}"]`);
+    if (!(segment instanceof HTMLElement)) {
+      throw new Error('セグメント要素が見つかりません');
+    }
+
+    pressPointer(segment, cellCenterX(2)); // 7/8
+    act(() => {
+      dispatchPointerMove(cellCenterX(4)); // 7/10 へ
+    });
+    act(() => {
+      dispatchPointerMove(cellCenterX(2)); // 7/8 へ戻す
+    });
+    await act(async () => {
+      dispatchPointerUp(cellCenterX(2));
+      await flush();
+    });
+
+    expect(onBeforeEventChange).not.toHaveBeenCalled();
+    expect(resolveRecurringScope).not.toHaveBeenCalled();
+    expect(onEventChange).not.toHaveBeenCalled();
+    expect(api.getEvents()).toEqual(eventsBefore);
+  });
+
+  it('単発の帯の移動では onEventChange が呼ばれず、直後に帯へ届く click でも onEventClick は呼ばれない', () => {
+    const api = makeCalendarApi({ timeZone: TOKYO, now: () => NOW, initialDate: NOW });
+    const created = api.createEvent({
+      title: '出張',
+      start: '2026-07-08',
+      end: '2026-07-10',
+      allDay: true,
+    });
+    const occurrence = api.getOccurrences(WIDE_RANGE).find((occ) => occ.eventId === created.id);
+    if (occurrence === undefined) {
+      throw new Error('オカレンスが見つかりません');
+    }
+    const eventsBefore = api.getEvents();
+    const onEventChange = vi.fn();
+    const onEventClick = vi.fn();
+    const resultRef: { current: DayDragHandlers | null } = { current: null };
+    const { container } = render(
+      <TestGrid
+        api={api}
+        segments={[makeSegment(occurrence)]}
+        callbacks={{ onEventChange, onEventClick }}
+        resultRef={resultRef}
+      />,
+    );
+    setupCellRects(container);
+    const segment = container.querySelector(`[data-testid="seg-${occurrence.key}"]`);
+    if (!(segment instanceof HTMLElement)) {
+      throw new Error('セグメント要素が見つかりません');
+    }
+
+    pressPointer(segment, cellCenterX(2));
+    act(() => {
+      dispatchPointerMove(cellCenterX(5));
+    });
+    act(() => {
+      dispatchPointerMove(cellCenterX(2));
+    });
+    act(() => {
+      dispatchPointerUp(cellCenterX(2));
+    });
+    fireEvent.click(segment);
+
+    expect(onEventChange).not.toHaveBeenCalled();
+    expect(api.getEvents()).toEqual(eventsBefore);
+    expect(onEventClick).not.toHaveBeenCalled();
+  });
+
+  it('右端のリサイズで元の終了日へ戻して離した場合も onEventChange は呼ばれない', () => {
+    const api = makeCalendarApi({ timeZone: TOKYO, now: () => NOW, initialDate: NOW });
+    const created = api.createEvent({
+      title: '出張',
+      start: '2026-07-08',
+      end: '2026-07-10',
+      allDay: true,
+    });
+    const occurrence = api.getOccurrences(WIDE_RANGE).find((occ) => occ.eventId === created.id);
+    if (occurrence === undefined) {
+      throw new Error('オカレンスが見つかりません');
+    }
+    const eventsBefore = api.getEvents();
+    const onEventChange = vi.fn();
+    const resultRef: { current: DayDragHandlers | null } = { current: null };
+    const { container } = render(
+      <TestGrid
+        api={api}
+        segments={[makeSegment(occurrence)]}
+        callbacks={{ onEventChange }}
+        resultRef={resultRef}
+        renderResizeHandles
+      />,
+    );
+    setupCellRects(container);
+    const handle = container.querySelector(`[data-testid="resize-end-${occurrence.key}"]`);
+    if (!(handle instanceof HTMLElement)) {
+      throw new Error('リサイズハンドルが見つかりません');
+    }
+
+    pressPointer(handle, cellCenterX(3)); // 最終日 7/9
+    act(() => {
+      dispatchPointerMove(cellCenterX(5)); // 7/11 まで伸ばす
+    });
+    act(() => {
+      dispatchPointerMove(cellCenterX(3)); // 7/9 へ戻す
+    });
+    act(() => {
+      dispatchPointerUp(cellCenterX(3));
+    });
+
+    expect(onEventChange).not.toHaveBeenCalled();
+    expect(api.getEvents()).toEqual(eventsBefore);
+  });
+});
+
+describe('useDayDrag - ドラッグプレビューの後始末', () => {
+  /** 要素へ主ボタンの pointerdown をディスパッチする。 */
+  function pressPointer(element: HTMLElement, clientX: number): void {
+    act(() => {
+      element.dispatchEvent(
+        new MouseEvent('pointerdown', { clientX, clientY: 25, button: 0, bubbles: true }),
+      );
+    });
+  }
+
+  /** 終日の予定を 2 件（7/8・7/12）作り、それぞれの帯を描画する。 */
+  function renderTwoSegments(callbacks: CalendarInteractionCallbacks): {
+    api: CalendarApi;
+    firstSegment: HTMLElement;
+    secondSegment: HTMLElement;
+    secondKey: string;
+  } {
+    const api = makeCalendarApi({ timeZone: TOKYO, now: () => NOW, initialDate: NOW });
+    const first = api.createEvent({
+      title: '先に動かす予定',
+      start: '2026-07-08',
+      end: '2026-07-09',
+      allDay: true,
+    });
+    const second = api.createEvent({
+      title: '後から動かす予定',
+      start: '2026-07-12',
+      end: '2026-07-13',
+      allDay: true,
+    });
+    const occurrences = api.getOccurrences(WIDE_RANGE);
+    const firstOccurrence = occurrences.find((occ) => occ.eventId === first.id);
+    const secondOccurrence = occurrences.find((occ) => occ.eventId === second.id);
+    if (firstOccurrence === undefined || secondOccurrence === undefined) {
+      throw new Error('オカレンスが見つかりません');
+    }
+    const resultRef: { current: DayDragHandlers | null } = { current: null };
+    const { container } = render(
+      <TestGrid
+        api={api}
+        segments={[makeSegment(firstOccurrence), makeSegment(secondOccurrence)]}
+        callbacks={callbacks}
+        resultRef={resultRef}
+      />,
+    );
+    setupCellRects(container);
+    const firstSegment = container.querySelector(`[data-testid="seg-${firstOccurrence.key}"]`);
+    const secondSegment = container.querySelector(`[data-testid="seg-${secondOccurrence.key}"]`);
+    if (!(firstSegment instanceof HTMLElement) || !(secondSegment instanceof HTMLElement)) {
+      throw new Error('セグメント要素が見つかりません');
+    }
+    return { api, firstSegment, secondSegment, secondKey: secondOccurrence.key };
+  }
+
+  it('ドラッグ中にフックがアンマウントされると、ストアの dragPreview が消える', () => {
+    const api = makeCalendarApi({ timeZone: TOKYO, now: () => NOW, initialDate: NOW });
+    const resultRef: { current: DayDragHandlers | null } = { current: null };
+    const { container, unmount } = render(<TestGrid api={api} resultRef={resultRef} />);
+    setupCellRects(container);
+    const cell = container.querySelector('[data-testid="cell-2026-07-08"]');
+    if (!(cell instanceof HTMLElement)) {
+      throw new Error('セル要素が見つかりません');
+    }
+
+    pressPointer(cell, cellCenterX(2));
+    act(() => {
+      dispatchPointerMove(cellCenterX(4));
+    });
+    expect(api.getState().dragPreview).not.toBeNull();
+
+    act(() => {
+      unmount();
+    });
+
+    expect(api.getState().dragPreview).toBeNull();
+  });
+
+  it('ドラッグしていないフックのアンマウントでは、他の操作が設定した dragPreview を消さない', () => {
+    const api = makeCalendarApi({ timeZone: TOKYO, now: () => NOW, initialDate: NOW });
+    const resultRef: { current: DayDragHandlers | null } = { current: null };
+    const { unmount } = render(<TestGrid api={api} resultRef={resultRef} />);
+    const preview = {
+      kind: 'create',
+      occurrenceKey: null,
+      range: {
+        start: dateFromKey('2026-07-08', TOKYO),
+        end: dateFromKey('2026-07-09', TOKYO),
+      },
+      allDay: true,
+    } as const;
+    act(() => {
+      api.setDragPreview(preview);
+    });
+
+    act(() => {
+      unmount();
+    });
+
+    expect(api.getState().dragPreview).toEqual(preview);
+  });
+
+  it('非同期の適用前フックが保留中に始めた次のドラッグのプレビューは、先の確定処理が完了しても消えない', async () => {
+    let resolveGate: (allowed: boolean) => void = () => {};
+    const onBeforeEventChange = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveGate = resolve;
+        }),
+    );
+    const { api, firstSegment, secondSegment, secondKey } = renderTwoSegments({
+      onBeforeEventChange,
+    });
+
+    // 1 件目（7/8）を 7/9 へ移動して離す（適用前フックの解決待ち）
+    pressPointer(firstSegment, cellCenterX(2));
+    act(() => {
+      dispatchPointerMove(cellCenterX(3));
+    });
+    act(() => {
+      dispatchPointerUp(cellCenterX(3));
+    });
+    expect(onBeforeEventChange).toHaveBeenCalledTimes(1);
+
+    // 保留中に 2 件目（7/12）のドラッグを始める
+    pressPointer(secondSegment, cellCenterX(6));
+    act(() => {
+      dispatchPointerMove(cellCenterX(7));
+    });
+    expect(api.getState().dragPreview?.occurrenceKey).toBe(secondKey);
+
+    // 1 件目の適用前フックが解決する（2 件目のドラッグは継続中）
+    await act(async () => {
+      resolveGate(true);
+      await flush();
+    });
+
+    expect(api.getEvents()[0]?.start).toBe('2026-07-09');
+    expect(api.getState().dragPreview?.occurrenceKey).toBe(secondKey);
+    act(() => {
+      dispatchEscape();
+    });
+  });
+
+  it('矢印キー移動の適用前フックが保留中に始めたドラッグのプレビューは、キー操作の確定処理が完了しても消えない', async () => {
+    let resolveGate: (allowed: boolean) => void = () => {};
+    const onBeforeEventChange = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveGate = resolve;
+        }),
+    );
+    const { api, firstSegment, secondSegment, secondKey } = renderTwoSegments({
+      onBeforeEventChange,
+    });
+
+    fireEvent.keyDown(firstSegment, { key: 'ArrowRight' });
+    expect(onBeforeEventChange).toHaveBeenCalledTimes(1);
+
+    pressPointer(secondSegment, cellCenterX(6));
+    act(() => {
+      dispatchPointerMove(cellCenterX(7));
+    });
+    expect(api.getState().dragPreview?.occurrenceKey).toBe(secondKey);
+
+    await act(async () => {
+      resolveGate(true);
+      await flush();
+    });
+
+    expect(api.getEvents()[0]?.start).toBe('2026-07-09');
+    expect(api.getState().dragPreview?.occurrenceKey).toBe(secondKey);
+    act(() => {
+      dispatchEscape();
+    });
+  });
+});
+
+/** ポインタの識別情報（複数のポインタが同時に存在する場面の検証用）。 */
+interface PointerIdentity {
+  pointerId: number;
+  isPrimary: boolean;
+}
+
+/** 最初に触れた指（主ポインタ）。 */
+const FIRST_POINTER: PointerIdentity = { pointerId: 1, isPrimary: true };
+/** 1 本目が触れている間に触れた 2 本目の指（主ポインタでない）。 */
+const SECOND_POINTER: PointerIdentity = { pointerId: 2, isPrimary: false };
+
+/**
+ * ポインタイベントを作る。`pointer` を渡した場合は識別情報（`pointerId` / `isPrimary`）を
+ * 持たせる。他のヘルパと同じく `MouseEvent` を土台にする（`PointerEvent` の実装有無に依存しない）。
+ */
+function pointerEventOf(type: string, clientX: number, pointer?: PointerIdentity): MouseEvent {
+  const event = new MouseEvent(type, {
+    clientX,
+    clientY: 25,
+    button: 0,
+    bubbles: true,
+    cancelable: true,
+  });
+  if (pointer !== undefined) {
+    Object.defineProperty(event, 'pointerId', { value: pointer.pointerId });
+    Object.defineProperty(event, 'isPrimary', { value: pointer.isPrimary });
+    // 指（タッチ）のポインタとして作る。機器の種類が空のイベントは合成イベントとみなされる
+    Object.defineProperty(event, 'pointerType', { value: 'touch' });
+  }
+  return event;
+}
+
+/** ポインタイベントを `target` へディスパッチする（同期）。 */
+function dispatchTo(target: EventTarget, event: Event): void {
+  act(() => {
+    target.dispatchEvent(event);
+  });
+}
+
+/**
+ * 7/8〜7/9（2 日間）の終日の帯を 1 本持つグリッドを描画する（左右端のリサイズハンドル付き）。
+ * セル矩形は {@link setupCellRects} の固定配置。
+ */
+function renderBand(
+  options: { callbacks?: CalendarInteractionCallbacks; editable?: boolean } = {},
+): {
+  api: CalendarApi;
+  container: HTMLElement;
+  eventId: string;
+  segment: HTMLElement;
+  cell: (dayKey: string) => HTMLElement;
+  handle: (edge: 'start' | 'end') => HTMLElement;
+} {
+  const api = makeCalendarApi({ timeZone: TOKYO, now: () => NOW, initialDate: NOW });
+  const created = api.createEvent({
+    title: '出張',
+    start: '2026-07-08',
+    end: '2026-07-10',
+    allDay: true,
+    ...(options.editable !== undefined ? { editable: options.editable } : {}),
+  });
+  const occurrence = api.getOccurrences(WIDE_RANGE).find((occ) => occ.eventId === created.id);
+  if (occurrence === undefined) {
+    throw new Error('オカレンスが見つかりません');
+  }
+  const resultRef: { current: DayDragHandlers | null } = { current: null };
+  const { container } = render(
+    <TestGrid
+      api={api}
+      segments={[makeSegment(occurrence)]}
+      renderResizeHandles
+      resultRef={resultRef}
+      {...(options.callbacks !== undefined ? { callbacks: options.callbacks } : {})}
+    />,
+  );
+  setupCellRects(container);
+  const find = (testId: string): HTMLElement => {
+    const element = container.querySelector(`[data-testid="${testId}"]`);
+    if (!(element instanceof HTMLElement)) {
+      throw new Error(`要素が見つかりません: ${testId}`);
+    }
+    return element;
+  };
+  return {
+    api,
+    container,
+    eventId: created.id,
+    segment: find(`seg-${occurrence.key}`),
+    cell: (dayKey) => find(`cell-${dayKey}`),
+    handle: (edge) => find(`resize-${edge}-${occurrence.key}`),
+  };
+}
+
+describe('useDayDrag - 帯を押したときのフォーカス', () => {
+  it('帯の pointerdown で、その帯にフォーカスが移る', () => {
+    const { segment } = renderBand();
+
+    dispatchTo(segment, pointerEventOf('pointerdown', cellCenterX(2)));
+
+    expect(document.activeElement).toBe(segment);
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(2)));
+  });
+
+  it('フォーカスの移動でスクロールを起こさない（preventScroll を指定する）', () => {
+    const { segment } = renderBand();
+    const focus = vi.spyOn(segment, 'focus');
+
+    dispatchTo(segment, pointerEventOf('pointerdown', cellCenterX(2)));
+
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(2)));
+  });
+
+  it('帯の pointerdown の既定動作は抑止したままにする（帯の中のテキスト選択を始めさせない）', () => {
+    const { segment } = renderBand();
+    const down = pointerEventOf('pointerdown', cellCenterX(2));
+
+    dispatchTo(segment, down);
+
+    expect(down.defaultPrevented).toBe(true);
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(2)));
+  });
+
+  it('リサイズハンドルの pointerdown でも、ハンドルが属する帯にフォーカスが移る', () => {
+    const { segment, handle } = renderBand();
+
+    dispatchTo(handle('end'), pointerEventOf('pointerdown', cellCenterX(3)));
+
+    expect(document.activeElement).toBe(segment);
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(3)));
+  });
+
+  it('editable: false の帯の pointerdown は既定動作を抑止しない（ブラウザ既定のフォーカス移動に任せる）', () => {
+    const { segment } = renderBand({ editable: false });
+    const down = pointerEventOf('pointerdown', cellCenterX(2));
+
+    dispatchTo(segment, down);
+
+    expect(down.defaultPrevented).toBe(false);
+  });
+});
+
+describe('useDayDrag - ドラッグ中の帯の data-koyomi-dragging', () => {
+  it('移動ドラッグ中の帯に付き、離すと外れる', () => {
+    const { segment } = renderBand();
+
+    dispatchTo(segment, pointerEventOf('pointerdown', cellCenterX(2)));
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(4)));
+    expect(segment.getAttribute('data-koyomi-dragging')).toBe('true');
+
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(4)));
+    expect(segment.hasAttribute('data-koyomi-dragging')).toBe(false);
+  });
+
+  it('終了側のリサイズドラッグ中の帯にも付き、離すと外れる', () => {
+    const { segment, handle } = renderBand();
+
+    dispatchTo(handle('end'), pointerEventOf('pointerdown', cellCenterX(3)));
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(5)));
+    expect(segment.getAttribute('data-koyomi-dragging')).toBe('true');
+
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(5)));
+    expect(segment.hasAttribute('data-koyomi-dragging')).toBe(false);
+  });
+
+  it('開始側のリサイズドラッグ中の帯にも付く', () => {
+    const { segment, handle } = renderBand();
+
+    dispatchTo(handle('start'), pointerEventOf('pointerdown', cellCenterX(2)));
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(1)));
+
+    expect(segment.getAttribute('data-koyomi-dragging')).toBe('true');
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(1)));
+  });
+
+  it('セルの作成ドラッグ中は、既存の帯には付かない', () => {
+    const { segment, cell } = renderBand();
+
+    dispatchTo(cell('2026-07-12'), pointerEventOf('pointerdown', cellCenterX(6)));
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(7)));
+
+    expect(segment.hasAttribute('data-koyomi-dragging')).toBe(false);
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(7)));
+  });
+});
+
+describe('useDayDrag - 複数のポインタ（マルチタッチ）', () => {
+  it('主ポインタでない pointerdown ではセルの範囲選択が始まらない', () => {
+    const onSelectRange = vi.fn();
+    const { api, cell } = renderBand({ callbacks: { onSelectRange } });
+    const down = pointerEventOf('pointerdown', cellCenterX(6), SECOND_POINTER);
+
+    dispatchTo(cell('2026-07-12'), down);
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(7), SECOND_POINTER));
+    expect(api.getState().dragPreview).toBeNull();
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(7), SECOND_POINTER));
+
+    expect(onSelectRange).not.toHaveBeenCalled();
+    // 既定動作も抑止しない（ドラッグとして扱っていないため）
+    expect(down.defaultPrevented).toBe(false);
+  });
+
+  it('主ポインタでない pointerdown では帯の移動もリサイズも始まらず、フォーカスも移さない', () => {
+    const onEventChange = vi.fn();
+    const { api, eventId, segment, handle } = renderBand({ callbacks: { onEventChange } });
+    const down = pointerEventOf('pointerdown', cellCenterX(2), SECOND_POINTER);
+
+    dispatchTo(segment, down);
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(4), SECOND_POINTER));
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(4), SECOND_POINTER));
+    dispatchTo(handle('end'), pointerEventOf('pointerdown', cellCenterX(3), SECOND_POINTER));
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(5), SECOND_POINTER));
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(5), SECOND_POINTER));
+
+    expect(onEventChange).not.toHaveBeenCalled();
+    const unchanged = api.getEvents().find((event) => event.id === eventId);
+    expectDateKey(unchanged?.start, '2026-07-08');
+    expectDateKey(unchanged?.end, '2026-07-10');
+    expect(down.defaultPrevented).toBe(false);
+    expect(document.activeElement).not.toBe(segment);
+  });
+
+  it('帯の移動ドラッグ中に 2 本目の指が別のセルに触れて離れても、ドラッグは続き、範囲選択は起きない', () => {
+    const onSelectRange = vi.fn();
+    const onEventChange = vi.fn();
+    const { api, eventId, segment, cell } = renderBand({
+      callbacks: { onSelectRange, onEventChange },
+    });
+
+    dispatchTo(segment, pointerEventOf('pointerdown', cellCenterX(2), FIRST_POINTER));
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(3), FIRST_POINTER)); // +1 日
+
+    // 2 本目の指が 7/13 のセルに触れて、すぐ離れる
+    dispatchTo(cell('2026-07-13'), pointerEventOf('pointerdown', cellCenterX(7), SECOND_POINTER));
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(7), SECOND_POINTER));
+
+    expect(onSelectRange).not.toHaveBeenCalled();
+    expect(onEventChange).not.toHaveBeenCalled();
+    expect(api.getState().dragPreview?.kind).toBe('move');
+
+    // 1 本目の指を離すと、その位置で移動が確定する
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(3), FIRST_POINTER));
+    expect(onEventChange).toHaveBeenCalledTimes(1);
+    const moved = api.getEvents().find((event) => event.id === eventId);
+    expectDateKey(moved?.start, '2026-07-09');
+    expectDateKey(moved?.end, '2026-07-11');
+  });
+
+  it('進行中のドラッグは、別のポインタの pointermove / pointercancel を無視する', () => {
+    const { api, segment } = renderBand();
+
+    dispatchTo(segment, pointerEventOf('pointerdown', cellCenterX(2), FIRST_POINTER));
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(3), FIRST_POINTER)); // +1 日
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(7), SECOND_POINTER));
+    dispatchTo(document, pointerEventOf('pointercancel', 0, SECOND_POINTER));
+
+    expect(api.getState().dragPreview?.range).toEqual({
+      start: dateFromKey('2026-07-09', TOKYO),
+      end: dateFromKey('2026-07-11', TOKYO),
+    });
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(3), FIRST_POINTER));
+  });
+
+  it('ポインタ ID を持たないイベントは、進行中のドラッグのポインタのものとして扱う', () => {
+    const { api, eventId, segment } = renderBand();
+
+    dispatchTo(segment, pointerEventOf('pointerdown', cellCenterX(2), FIRST_POINTER));
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(3)));
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(3)));
+
+    const moved = api.getEvents().find((event) => event.id === eventId);
+    expectDateKey(moved?.start, '2026-07-09');
+    expectDateKey(moved?.end, '2026-07-11');
+  });
+});
+
+describe('useDayDrag - 書字方向が RTL の文書でのキーボード操作', () => {
+  beforeEach(() => {
+    document.documentElement.dir = 'rtl';
+  });
+
+  afterEach(() => {
+    document.documentElement.removeAttribute('dir');
+  });
+
+  /** 帯へキーを送り、送信後のイベントの開始日・終了日（日付キー）を返す。 */
+  function pressOnBand(init: KeyboardEventInit): { start: unknown; end: unknown } {
+    const { api, eventId, segment } = renderBand();
+    dispatchTo(segment, new KeyboardEvent('keydown', { ...init, bubbles: true }));
+    const event = api.getEvents().find((candidate) => candidate.id === eventId);
+    return { start: event?.start, end: event?.end };
+  }
+
+  it('← は翌日へ移動する（日セルが右から左へ並ぶため、画面上の左隣は翌日）', () => {
+    expect(pressOnBand({ key: 'ArrowLeft' })).toEqual({ start: '2026-07-09', end: '2026-07-11' });
+  });
+
+  it('→ は前日へ移動する（画面上の右隣は前日）', () => {
+    expect(pressOnBand({ key: 'ArrowRight' })).toEqual({ start: '2026-07-07', end: '2026-07-09' });
+  });
+
+  it('Shift+← は終了日を 1 日延ばす（帯の終了端は画面上の左側）', () => {
+    expect(pressOnBand({ key: 'ArrowLeft', shiftKey: true })).toEqual({
+      start: '2026-07-08',
+      end: '2026-07-11',
+    });
+  });
+
+  it('Shift+→ は終了日を 1 日縮める', () => {
+    expect(pressOnBand({ key: 'ArrowRight', shiftKey: true })).toEqual({
+      start: '2026-07-08',
+      end: '2026-07-09',
+    });
+  });
+
+  it('↓ の 7 日後への移動は書字方向に依存しない', () => {
+    expect(pressOnBand({ key: 'ArrowDown' })).toEqual({ start: '2026-07-15', end: '2026-07-17' });
+  });
+
+  it('↑ の 7 日前への移動は書字方向に依存しない', () => {
+    expect(pressOnBand({ key: 'ArrowUp' })).toEqual({ start: '2026-07-01', end: '2026-07-03' });
+  });
+});
+
+describe('useDayDrag - ポインタを止めたままセルがスクロールした場合', () => {
+  /**
+   * 全セルの矩形を、横方向のスクロール量 `offset.x` の分だけ左へずらして返すようにする
+   * （ページやスクロールコンテナがスクロールして、止まっているポインタの直下のセルが変わる状況）。
+   */
+  function mockScrollableCells(container: HTMLElement): { x: number } {
+    const offset = { x: 0 };
+    DAY_KEYS.forEach((key, index) => {
+      const element = container.querySelector(`[data-testid="cell-${key}"]`);
+      if (!(element instanceof HTMLElement)) {
+        throw new Error(`セルが見つかりません: ${key}`);
+      }
+      vi.spyOn(element, 'getBoundingClientRect').mockImplementation(() =>
+        DOMRect.fromRect({ x: index * CELL_WIDTH - offset.x, y: 0, width: CELL_WIDTH, height: 50 }),
+      );
+    });
+    return offset;
+  }
+
+  /** スクロールを再現する（セルをずらして scroll イベントを発火する）。 */
+  function scrollCellsTo(offset: { x: number }, x: number): void {
+    act(() => {
+      offset.x = x;
+      document.dispatchEvent(new Event('scroll'));
+    });
+  }
+
+  it('帯の移動ドラッグ中にスクロールされると、最後のポインタ位置の直下の日からプレビューを計算し直す', () => {
+    const { api, container, eventId, segment } = renderBand();
+    const offset = mockScrollableCells(container);
+
+    dispatchTo(segment, pointerEventOf('pointerdown', cellCenterX(2)));
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(3))); // +1 日
+    scrollCellsTo(offset, 2 * CELL_WIDTH); // ポインタの直下はさらに 2 日先のセルになる
+
+    expect(api.getState().dragPreview?.range).toEqual({
+      start: dateFromKey('2026-07-11', TOKYO),
+      end: dateFromKey('2026-07-13', TOKYO),
+    });
+
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(3)));
+    const moved = api.getEvents().find((event) => event.id === eventId);
+    expectDateKey(moved?.start, '2026-07-11');
+    expectDateKey(moved?.end, '2026-07-13');
+  });
+
+  it('セルの範囲選択中にスクロールされると、選択範囲のプレビューも計算し直す', () => {
+    const onSelectRange = vi.fn();
+    const { api, container, cell } = renderBand({ callbacks: { onSelectRange } });
+    const offset = mockScrollableCells(container);
+
+    dispatchTo(cell('2026-07-06'), pointerEventOf('pointerdown', cellCenterX(0)));
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(0)));
+    scrollCellsTo(offset, 2 * CELL_WIDTH);
+
+    const shown = api.getState().dragPreview?.range;
+    expect(shown).toEqual({
+      start: dateFromKey('2026-07-06', TOKYO),
+      end: dateFromKey('2026-07-09', TOKYO),
+    });
+
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(0)));
+    expect(onSelectRange).toHaveBeenCalledWith({ range: shown, allDay: true });
+  });
+
+  it('帯を押しただけで別の日へ動かしていない間のスクロールでは、移動にならない', () => {
+    const onEventChange = vi.fn();
+    const { api, container, segment } = renderBand({ callbacks: { onEventChange } });
+    const offset = mockScrollableCells(container);
+
+    dispatchTo(segment, pointerEventOf('pointerdown', cellCenterX(2)));
+    dispatchTo(document, pointerEventOf('pointermove', cellCenterX(2) + 1)); // 同じセル内の揺れ
+    scrollCellsTo(offset, 2 * CELL_WIDTH);
+
+    expect(api.getState().dragPreview?.range).toEqual({
+      start: dateFromKey('2026-07-08', TOKYO),
+      end: dateFromKey('2026-07-10', TOKYO),
+    });
+    dispatchTo(document, pointerEventOf('pointerup', cellCenterX(2) + 1));
+    expect(onEventChange).not.toHaveBeenCalled();
   });
 });

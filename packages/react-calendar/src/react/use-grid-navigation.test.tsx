@@ -15,6 +15,7 @@ import { CalendarView } from './components/calendar-view';
 import { CalendarProvider } from './context';
 import type { CalendarInteractionCallbacks } from './types';
 import { useCalendar } from './use-calendar';
+import { isRtl } from './use-grid-navigation';
 
 /** テストで使う表示タイムゾーン。 */
 const TOKYO = 'Asia/Tokyo';
@@ -418,5 +419,35 @@ describe('複数月ビューの roving tabindex', () => {
     act(() => jul31.focus());
     fireEvent.keyDown(jul31, { key: 'ArrowRight' });
     expect(document.activeElement).toBe(cellByKey(container, 'month-day', '2026-08-01'));
+  });
+});
+
+describe('isRtl', () => {
+  it('書字方向が RTL の要素では true を返す', () => {
+    const element = document.createElement('div');
+    element.style.direction = 'rtl';
+    document.body.appendChild(element);
+
+    expect(isRtl(element)).toBe(true);
+    element.remove();
+  });
+
+  it('書字方向を指定していない要素（LTR）では false を返す', () => {
+    const element = document.createElement('div');
+    document.body.appendChild(element);
+
+    expect(isRtl(element)).toBe(false);
+    element.remove();
+  });
+
+  it('祖先の dir="rtl" を継承した要素では true を返す', () => {
+    const ancestor = document.createElement('div');
+    ancestor.dir = 'rtl';
+    const element = document.createElement('span');
+    ancestor.appendChild(element);
+    document.body.appendChild(ancestor);
+
+    expect(isRtl(element)).toBe(true);
+    ancestor.remove();
   });
 });
