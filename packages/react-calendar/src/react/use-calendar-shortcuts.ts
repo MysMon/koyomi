@@ -35,16 +35,37 @@ const DEFAULT_SHORTCUT_VIEWS: readonly CalendarViewType[] = ['month', 'week', 'd
 const CONTENT_EDITABLE_SELECTOR = '[contenteditable]:not([contenteditable="false" i])';
 
 /**
- * ショートカットを無視すべきイベントターゲットかどうかを判定する。
+ * キーボードイベントが実際に発生した要素（最も内側のターゲット）を返す。
  *
- * - `target` が `Element` でない場合（例: `document` 自体がターゲット）
- * - `input` / `textarea` / `select` 要素
- * - `contentEditable` 要素の内側
+ * `document` のリスナーから見た `event.target` は、Shadow DOM の内側で発生した
+ * イベントではホスト要素に置き換わる。`composedPath()` の先頭を使うことで、
+ * Web Components 製の入力部品の内側の `input` や、Shadow DOM 内に描画された
+ * カレンダーの要素を取得する（closed な shadow root の内側は取得できず、
+ * ホスト要素が返る）。
  *
- * `useCalendarHistory` の keyboardShortcuts など、他のキーボードショートカット系
- * フックからも同じ判定を再利用できるよう export している。
+ * @param event - `document` で受け取ったキーボードイベント
+ * @returns 最も内側のターゲット。取得できなければ `event.target`
  */
-export function isIgnoredTarget(target: EventTarget | null): boolean {
+export function keyboardEventTarget(event: KeyboardEvent): EventTarget | null {
+  const innermost = event.composedPath()[0];
+  return innermost ?? event.target;
+}
+
+/**
+ * キーボードショートカットを無視すべきイベントかどうかを判定する。
+ *
+ * - 最も内側のターゲットが `Element` でない場合（例: `document` 自体がターゲット）
+ * - 最も内側のターゲットが `input` / `textarea` / `select` 要素
+ * - ターゲットが `contentEditable` 要素の内側にある（Shadow DOM の境界をまたぐ祖先も含む）
+ *
+ * `useCalendarHistory` / `useCalendarClipboard` の keyboardShortcuts など、他の
+ * キーボードショートカット系フックからも同じ判定を再利用できるよう export している。
+ *
+ * @param event - `document` で受け取ったキーボードイベント
+ * @returns 無視すべきなら `true`
+ */
+export function isIgnoredKeyboardEvent(event: KeyboardEvent): boolean {
+  const target = keyboardEventTarget(event);
   if (!(target instanceof Element)) {
     return true;
   }
@@ -52,7 +73,10 @@ export function isIgnoredTarget(target: EventTarget | null): boolean {
   if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
     return true;
   }
-  return target.closest(CONTENT_EDITABLE_SELECTOR) !== null;
+  // `closest` は shadow root を越えないため、伝播経路上の要素を順に調べる
+  return event
+    .composedPath()
+    .some((node) => node instanceof Element && node.matches(CONTENT_EDITABLE_SELECTOR));
 }
 
 /**
@@ -102,7 +126,7 @@ export function useCalendarShortcuts(params: {
     }
 
     function handleKeyDown(event: KeyboardEvent): void {
-      if (event.defaultPrevented || isIgnoredTarget(event.target)) {
+      if (event.defaultPrevented || isIgnoredKeyboardEvent(event)) {
         return;
       }
       const shortcut = shortcutForKey(event.key, {

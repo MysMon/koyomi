@@ -54,7 +54,7 @@ import {
   createOverlapBlockerCache,
 } from './drag-common';
 import type { CalendarInteractionCallbacks, RangeSelection, UseCalendarResult } from './types';
-import { isIgnoredTarget } from './use-calendar-shortcuts';
+import { isIgnoredKeyboardEvent, keyboardEventTarget } from './use-calendar-shortcuts';
 
 /** クリップボードに保持するコピー内容（内部用）。 */
 interface ClipboardSnapshot {
@@ -336,7 +336,7 @@ export function useCalendarClipboard(
     }
 
     function handleKeyDown(event: KeyboardEvent): void {
-      if (event.defaultPrevented || isIgnoredTarget(event.target)) {
+      if (event.defaultPrevented || isIgnoredKeyboardEvent(event)) {
         return;
       }
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) {
@@ -346,8 +346,8 @@ export function useCalendarClipboard(
       if (key !== 'c' && key !== 'v') {
         return;
       }
-      // isIgnoredTarget 通過後の target は Element であることが保証される
-      const target = event.target;
+      // isIgnoredKeyboardEvent 通過後の target は Element であることが保証される
+      const target = keyboardEventTarget(event);
       if (!(target instanceof Element)) {
         return;
       }

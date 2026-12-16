@@ -4,7 +4,11 @@ import { StrictMode, useState } from 'react';
 import { renderToString } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CalendarEvent, CalendarRangeChangeInfo, CalendarResource } from '../core/types';
+import { warnIfLowContrastEventColor } from './event-color-contrast';
 import { useCalendar } from './use-calendar';
+
+// 実装はそのまま、呼び出しだけを記録する（色の判定回数の検証に使う）
+vi.mock('./event-color-contrast', { spy: true });
 
 /** テスト用の固定「現在時刻」。東京の 2026-07-15 10:00。 */
 const NOW = new Date('2026-07-15T01:00:00Z');
@@ -463,6 +467,60 @@ describe('useCalendar', () => {
 
       expect(warn).toHaveBeenCalledTimes(1);
       expect(warn.mock.calls[0]?.[0]).toContain('#ffff00');
+    });
+
+    it('events / resources が変わらない再レンダー（ドラッグプレビューの更新）では色を判定し直さない', () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const events: readonly CalendarEvent[] = [
+        { id: '1', title: '予定1', start: '2026-07-15T10:00', color: '#14608f' },
+        { id: '2', title: '予定2', start: '2026-07-15T12:00', color: '#ffff00' },
+      ];
+      const resources: readonly CalendarResource[] = [
+        { id: 'room-1', title: '会議室A', color: '#0b8043' },
+      ];
+      const { result } = renderHook(() =>
+        useCalendar({
+          timeZone: 'Asia/Tokyo',
+          now: () => NOW,
+          initialDate: NOW,
+          events,
+          resources,
+        }),
+      );
+      vi.mocked(warnIfLowContrastEventColor).mockClear();
+
+      act(() => {
+        result.current.api.setDragPreview({
+          kind: 'create',
+          occurrenceKey: null,
+          range: { start: new Date('2026-07-16T01:00:00Z'), end: new Date('2026-07-16T02:00:00Z') },
+          allDay: false,
+        });
+      });
+
+      expect(result.current.state.dragPreview).not.toBeNull();
+      expect(warnIfLowContrastEventColor).not.toHaveBeenCalled();
+    });
+
+    it('同じ色の予定が何件あっても、色ごとに一度だけ判定する（予定の更新後も判定済みの色は判定し直さない）', () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.mocked(warnIfLowContrastEventColor).mockClear();
+      const events: readonly CalendarEvent[] = [
+        { id: '1', title: '予定1', start: '2026-07-15T10:00', color: '#14608f' },
+        { id: '2', title: '予定2', start: '2026-07-15T12:00', color: '#14608f' },
+        { id: '3', title: '予定3', start: '2026-07-15T14:00', color: '#14608f' },
+      ];
+      const { result } = renderHook(() =>
+        useCalendar({ timeZone: 'Asia/Tokyo', now: () => NOW, initialDate: NOW, events }),
+      );
+
+      expect(warnIfLowContrastEventColor).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        result.current.api.updateEvent('1', { title: '改題' });
+      });
+
+      expect(warnIfLowContrastEventColor).toHaveBeenCalledTimes(1);
     });
 
     it("eventConstraint: 'businessHours' なのに businessHours が未設定（空）だと console.warn で一度だけ警告する", () => {

@@ -174,6 +174,25 @@ describe('useCalendarHistory', () => {
     document.body.removeChild(input);
   });
 
+  it('keyboardShortcuts:true でも Shadow DOM 内の input にフォーカスがある間は Ctrl+Z が無視される', () => {
+    const calendar = makeCalendar([ev('a', { title: '変更後' })]);
+    const { result } = renderHook(() => useCalendarHistory({ calendar, keyboardShortcuts: true }));
+    act(() => {
+      result.current.push(makeChangeEntry());
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const input = document.createElement('input');
+    host.attachShadow({ mode: 'open' }).appendChild(input);
+    const notPrevented = fireEvent.keyDown(input, { key: 'z', ctrlKey: true, composed: true });
+
+    expect(result.current.canUndo).toBe(true);
+    expect(notPrevented).toBe(true);
+
+    document.body.removeChild(host);
+  });
+
   it('アンマウント時にkeydownリスナーが解除される（再マウント後に多重発火しない）', () => {
     const calendar = makeCalendar([ev('a', { title: '変更後' })]);
     const setEventsSpy = vi.spyOn(calendar.api, 'setEvents');

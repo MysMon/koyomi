@@ -349,6 +349,43 @@ describe('useCalendarClipboard', () => {
       expect(calendar.api.getEvents()).toHaveLength(1);
     });
 
+    it('Shadow DOM 内の input にフォーカスがある間は Ctrl+V が無視される（preventDefault もされない）', () => {
+      const calendar = makeCalendar([makeSingle()]);
+      const { result } = renderHook(() =>
+        useCalendarClipboard({ calendar, keyboardShortcuts: true }),
+      );
+      act(() => {
+        result.current.copy(firstOccurrence(calendar));
+      });
+      // カレンダーの DOM（data-koyomi 属性を持つ要素）の内側に置かれた Web Components 製の入力部品
+      const host = document.createElement('div');
+      host.setAttribute('data-koyomi', 'toolbar');
+      document.body.appendChild(host);
+      const input = document.createElement('input');
+      host.attachShadow({ mode: 'open' }).appendChild(input);
+
+      const notPrevented = fireEvent.keyDown(input, { key: 'v', ctrlKey: true, composed: true });
+
+      expect(calendar.api.getEvents()).toHaveLength(1);
+      expect(notPrevented).toBe(true);
+    });
+
+    it('Shadow DOM 内に描画されたオカレンス要素からの Ctrl+C でもコピーする', () => {
+      const calendar = makeCalendar([makeSingle()]);
+      const { result } = renderHook(() =>
+        useCalendarClipboard({ calendar, keyboardShortcuts: true }),
+      );
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const button = document.createElement('button');
+      button.setAttribute('data-koyomi-occurrence', firstOccurrence(calendar).key);
+      host.attachShadow({ mode: 'open' }).appendChild(button);
+
+      fireEvent.keyDown(button, { key: 'c', ctrlKey: true, composed: true });
+
+      expect(result.current.hasClipboard).toBe(true);
+    });
+
     it('アンマウント時に keydown リスナーが解除される', () => {
       const calendar = makeCalendar([makeSingle()]);
       const { result, unmount } = renderHook(() =>

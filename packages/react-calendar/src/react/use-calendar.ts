@@ -151,23 +151,32 @@ export function useCalendar(options?: UseCalendarOptions): UseCalendarResult {
   const viewModel = api.getViewModel();
 
   // event.color / resource.color の WCAG AA コントラスト警告（開発ビルド限定）。
-  // 同じ色を何度も警告しないよう、警告済みの色をマウント中保持する Set に積む
-  // （docs/accessibility.md 参照）。
+  // events / resources の参照が変わったときだけ走査し、判定済みの色は Set で読み飛ばす
+  // ため、色ごとの判定はマウント中に一度だけになる（docs/accessibility.md 参照）。
+  const checkedColorsRef = useRef<Set<string> | null>(null);
   const warnedColorsRef = useRef<Set<string> | null>(null);
-  if (isDevBuild()) {
+  const { events: stateEvents, resources: stateResources } = state;
+  useEffect(() => {
+    if (!isDevBuild()) {
+      return;
+    }
+    checkedColorsRef.current ??= new Set();
     warnedColorsRef.current ??= new Set();
+    const checked = checkedColorsRef.current;
     const warned = warnedColorsRef.current;
-    for (const event of state.events) {
-      if (event.color !== undefined) {
+    for (const event of stateEvents) {
+      if (event.color !== undefined && !checked.has(event.color)) {
+        checked.add(event.color);
         warnIfLowContrastEventColor(event.color, 'event', warned);
       }
     }
-    for (const resource of state.resources) {
-      if (resource.color !== undefined) {
+    for (const resource of stateResources) {
+      if (resource.color !== undefined && !checked.has(resource.color)) {
+        checked.add(resource.color);
         warnIfLowContrastEventColor(resource.color, 'resource', warned);
       }
     }
-  }
+  }, [stateEvents, stateResources]);
 
   // eventConstraint: 'businessHours' なのに businessHours が空（未設定）だと、
   // 制約の解決結果が空ルールになり時間指定イベントの移動・リサイズ・作成が

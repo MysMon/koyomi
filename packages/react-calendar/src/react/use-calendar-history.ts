@@ -13,7 +13,7 @@ import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { createEventHistory } from '../core/history';
 import type { EventChangeEntry } from '../core/types';
 import type { UseCalendarResult } from './types';
-import { isIgnoredTarget } from './use-calendar-shortcuts';
+import { isIgnoredKeyboardEvent } from './use-calendar-shortcuts';
 
 /** `useCalendarHistory` のオプション。 */
 export interface UseCalendarHistoryOptions {
@@ -129,7 +129,7 @@ export function useCalendarHistory(options: UseCalendarHistoryOptions): UseCalen
     }
 
     function handleKeyDown(event: KeyboardEvent): void {
-      if (event.defaultPrevented || isIgnoredTarget(event.target)) {
+      if (event.defaultPrevented || isIgnoredKeyboardEvent(event)) {
         return;
       }
       if (isUndoShortcut(event)) {
