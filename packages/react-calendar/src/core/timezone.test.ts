@@ -320,6 +320,149 @@ describe('fromWallClock / getWallClock: 不正な IANA タイムゾーン ID', (
   );
 });
 
+/**
+ * `Intl.DateTimeFormat` から直接求めた現地時刻の成分。
+ * `getWallClock` の実装とは独立に計算した基準値として使う（ミリ秒は絶対時刻と共通）。
+ */
+function wallClockViaIntl(date: Date, timeZone: string) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: 'numeric',
+    second: 'numeric',
+  }).formatToParts(date);
+  const read = (type: Intl.DateTimeFormatPartTypes): number =>
+    Number(parts.find((part) => part.type === type)?.value);
+  return {
+    year: read('year'),
+    month: read('month'),
+    day: read('day'),
+    hours: read('hour'),
+    minutes: read('minute'),
+    seconds: read('second'),
+    milliseconds: date.getUTCMilliseconds(),
+  };
+}
+
+describe('getWallClock / fromWallClock: オフセット切替の前後の時点', () => {
+  const MINUTE = 60_000;
+  const HOUR = 60 * MINUTE;
+  /** 切替時点からの差（ミリ秒）。切替と同じ UTC 日の前後・隣接日・数日離れた時点を含む */
+  const DELTAS = [
+    -72 * HOUR,
+    -25 * HOUR,
+    -24 * HOUR,
+    -23 * HOUR,
+    -12 * HOUR,
+    -3 * HOUR,
+    -HOUR,
+    -30 * MINUTE,
+    -MINUTE,
+    -1,
+    0,
+    1,
+    MINUTE,
+    30 * MINUTE,
+    HOUR,
+    3 * HOUR,
+    12 * HOUR,
+    23 * HOUR,
+    24 * HOUR,
+    25 * HOUR,
+    72 * HOUR,
+  ];
+  /** [タイムゾーン, オフセットが切り替わる絶対時刻, 説明] */
+  const TRANSITIONS: readonly (readonly [string, string, string])[] = [
+    [NY, '2026-03-08T07:00:00Z', '春の進み（EST → EDT）'],
+    [NY, '2026-11-01T06:00:00Z', '秋の巻き戻り（EDT → EST）'],
+    [SYDNEY, '2026-04-04T16:00:00Z', '巻き戻り（AEDT → AEST、実行環境より東）'],
+    [SYDNEY, '2026-10-03T16:00:00Z', '進み（AEST → AEDT、実行環境より東）'],
+    ['Europe/London', '2026-03-29T01:00:00Z', '切替が UTC の日の途中（01:00Z）'],
+    ['Europe/London', '2026-10-25T01:00:00Z', '巻き戻りが UTC の日の途中（01:00Z）'],
+    ['Australia/Lord_Howe', '2026-04-04T15:00:00Z', '30 分単位の巻き戻り'],
+    ['America/Santiago', '2026-09-06T04:00:00Z', '現地 0:00 が存在しない進み'],
+    ['America/Havana', '2026-11-01T05:00:00Z', '現地 0:00 が 2 回現れる巻き戻り'],
+    ['Pacific/Apia', '2011-12-30T10:00:00Z', '暦日が 1 日飛ぶ切替（UTC-10 → UTC+14）'],
+    ['Asia/Kathmandu', '2026-07-01T00:00:00Z', '切替のないゾーン（UTC+5:45）'],
+    [TOKYO, '2026-07-01T00:00:00Z', '切替のないゾーン（実行環境と同じ）'],
+  ];
+
+  describe.each(TRANSITIONS)('%s %s（%s）', (timeZone, transitionIso) => {
+    const transition = new Date(transitionIso).getTime();
+    const instants = DELTAS.map((delta) => new Date(transition + delta));
+
+    it('getWallClock は切替の前後どちらの時点も、その時点のオフセットで分解する', () => {
+      for (const instant of instants) {
+        expect(getWallClock(instant, timeZone), instant.toISOString()).toEqual(
+          wallClockViaIntl(instant, timeZone),
+        );
+      }
+    });
+
+    it('getWallClock の結果は問い合わせの順序に依存しない（降順・同じ UTC 日の前後を交互）', () => {
+      for (const instant of [...instants].reverse()) {
+        expect(getWallClock(instant, timeZone), instant.toISOString()).toEqual(
+          wallClockViaIntl(instant, timeZone),
+        );
+      }
+      for (let i = 0; i < 3; i += 1) {
+        for (const delta of [-MINUTE, MINUTE, -3 * HOUR, 3 * HOUR]) {
+          const instant = new Date(transition + delta);
+          expect(getWallClock(instant, timeZone), instant.toISOString()).toEqual(
+            wallClockViaIntl(instant, timeZone),
+          );
+        }
+      }
+    });
+
+    it("fromWallClock は 'earlier' で元の時点以前、'later' で元の時点以降の、同じ現地時刻の時点を返す", () => {
+      for (const instant of instants) {
+        const wall = getWallClock(instant, timeZone);
+        const earlier = fromWallClock(wall, timeZone);
+        const later = fromWallClock(wall, timeZone, 'later');
+        // 曖昧でない時刻は earlier === later === instant、曖昧な時刻は earlier < later
+        expect(earlier.getTime(), instant.toISOString()).toBeLessThanOrEqual(instant.getTime());
+        expect(later.getTime(), instant.toISOString()).toBeGreaterThanOrEqual(instant.getTime());
+        expect([earlier.getTime(), later.getTime()], instant.toISOString()).toContain(
+          instant.getTime(),
+        );
+        expect(getWallClock(earlier, timeZone)).toEqual(wall);
+        expect(getWallClock(later, timeZone)).toEqual(wall);
+      }
+    });
+  });
+
+  it('秒単位の端数を持つ歴史的なオフセット（Asia/Singapore 1900 年、UTC+6:55:25）も秒まで分解する', () => {
+    const instant = new Date('1900-01-01T00:00:00Z');
+    expect(getWallClock(instant, 'Asia/Singapore')).toEqual({
+      year: 1900,
+      month: 1,
+      day: 1,
+      hours: 6,
+      minutes: 55,
+      seconds: 25,
+      milliseconds: 0,
+    });
+    expect(
+      fromWallClock(
+        { year: 1900, month: 1, day: 1, hours: 6, minutes: 55, seconds: 25 },
+        'Asia/Singapore',
+      ).getTime(),
+    ).toBe(instant.getTime());
+  });
+
+  it('無効な Date は全成分が NaN になる', () => {
+    for (const timeZone of [TOKYO, UTC]) {
+      const wall = getWallClock(new Date(Number.NaN), timeZone);
+      expect(Object.values(wall).every((value) => Number.isNaN(value))).toBe(true);
+    }
+  });
+});
+
 describe('fromWallClock: 年 0〜99 の 2 桁年変換バグ回帰', () => {
   // TZDate の数値引数コンストラクタは Date コンストラクタの 2 桁年マッピング
   // （0〜99 年を 1900〜1999 年とみなす）を引き継いでしまう。
@@ -486,6 +629,49 @@ describe('addDaysInZone', () => {
   it('複数日をまとめて加算できる', () => {
     const date = new Date('2026-06-30T15:00:00Z'); // 7/1 0:00 JST
     expect(addDaysInZone(date, 30, TOKYO).toISOString()).toBe('2026-07-30T15:00:00.000Z');
+  });
+
+  it('加算結果が曖昧な時刻になる場合は早い方のオフセットで解決される', () => {
+    const date = new Date('2026-10-31T05:30:00Z'); // 10/31 1:30 EDT
+    // 11/1 1:30 は 2 回現れる → 早い方（EDT, UTC-4）= 05:30Z
+    expect(addDaysInZone(date, 1, NY).toISOString()).toBe('2026-11-01T05:30:00.000Z');
+  });
+
+  it('実行環境（Asia/Tokyo）より東のゾーンでも、曖昧な時刻は早い方のオフセットで解決される', () => {
+    const date = new Date('2026-04-03T15:30:00Z'); // Sydney 4/4 02:30 AEDT
+    // 4/5 02:30 は 2 回現れる → 早い方（AEDT, UTC+11）= 4/4 15:30Z
+    const next = addDaysInZone(date, 1, SYDNEY);
+    expect(next.toISOString()).toBe('2026-04-04T15:30:00.000Z');
+    expect(next.getTime()).toBe(
+      fromWallClock({ year: 2026, month: 4, day: 5, hours: 2, minutes: 30 }, SYDNEY).getTime(),
+    );
+  });
+
+  it('減算結果が曖昧な時刻になる場合も早い方のオフセットで解決される', () => {
+    const date = new Date('2026-04-05T16:30:00Z'); // Sydney 4/6 02:30 AEST
+    expect(addDaysInZone(date, -1, SYDNEY).toISOString()).toBe('2026-04-04T15:30:00.000Z');
+  });
+
+  it('加算結果が存在しない時刻になる場合は繰り上げて解決される', () => {
+    const date = new Date('2026-03-07T07:30:00Z'); // 3/7 2:30 EST
+    // 3/8 2:30 は存在しない → 3:30 EDT
+    expect(addDaysInZone(date, 1, NY).toISOString()).toBe('2026-03-08T07:30:00.000Z');
+  });
+
+  it('秒・ミリ秒を保持する', () => {
+    const date = new Date('2026-07-01T01:02:03.456Z');
+    expect(addDaysInZone(date, 1, TOKYO).toISOString()).toBe('2026-07-02T01:02:03.456Z');
+  });
+
+  it('西暦 0〜99 年を 1900 年代へ変換しない', () => {
+    const date = fromWallClock({ year: 50, month: 12, day: 31, hours: 9 }, UTC);
+    const wall = getWallClock(addDaysInZone(date, 1, UTC), UTC);
+    expect([wall.year, wall.month, wall.day, wall.hours]).toEqual([51, 1, 1, 9]);
+  });
+
+  it('不正な IANA タイムゾーン ID では Error を投げず Invalid Date を返す', () => {
+    const result = addDaysInZone(new Date('2026-07-01T01:00:00Z'), 1, 'Invalid/Zone');
+    expect(Number.isNaN(result.getTime())).toBe(true);
   });
 });
 

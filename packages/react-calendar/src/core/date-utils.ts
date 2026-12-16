@@ -6,8 +6,6 @@
  * 日付演算を提供する。タイムゾーン依存の基礎演算は {@link ./timezone} に委譲する。
  */
 
-import { TZDate } from '@date-fns/tz';
-import { addMonths } from 'date-fns';
 import {
   addDaysInZone,
   fromWallClock,
@@ -94,12 +92,42 @@ export function startOfMonthInZone(date: Date, timeZone: TimeZoneId): Date {
 
 /**
  * 指定タイムゾーンの現地時刻基準で月数を加算する。
+ *
  * 加算後に存在しない日（例: 1/31 + 1 ヶ月）は月末にクランプされる。
+ * 加算結果が存在しない時刻になる場合は繰り上げて、曖昧な時刻になる場合は
+ * 早い方のオフセットで解決される（{@link fromWallClock} と同じ規則）。
+ *
+ * @param date - 基準となる絶対時刻
+ * @param amount - 加算する月数（負数で減算）
+ * @param timeZone - タイムゾーン
  */
 export function addMonthsInZone(date: Date, amount: number, timeZone: TimeZoneId): Date {
-  // TZDate に対する date-fns の addMonths は指定 TZ の現地時刻を維持し、月末にクランプする
-  const zoned = addMonths(new TZDate(date.getTime(), timeZone), amount);
-  return new Date(zoned.getTime());
+  if (amount === 0) {
+    // 曖昧な時刻の 2 回目（切替後のオフセット側）を早い方へ解決し直さないよう、同じ時点を返す
+    return new Date(date.getTime());
+  }
+  const wall = getWallClock(date, timeZone);
+  // 移動先の月の 1 日を暦演算で求め（年への繰り上がり/繰り下がりは Date の正規化に任せる）、
+  // 元の日がその月に存在しなければ月末へクランプする。絶対時刻への変換は fromWallClock に
+  // 委ね、存在しない時刻・曖昧な時刻の解決規則を実行環境のローカル TZ に依存させない
+  const target = new Date(0);
+  target.setUTCFullYear(wall.year, wall.month - 1 + amount, 1);
+  const year = target.getUTCFullYear();
+  const monthIndex = target.getUTCMonth();
+  // 翌月の 0 日目 = 対象月の末日
+  target.setUTCFullYear(year, monthIndex + 1, 0);
+  return fromWallClock(
+    {
+      year,
+      month: monthIndex + 1,
+      day: Math.min(wall.day, target.getUTCDate()),
+      hours: wall.hours,
+      minutes: wall.minutes,
+      seconds: wall.seconds,
+      milliseconds: wall.milliseconds,
+    },
+    timeZone,
+  );
 }
 
 /**

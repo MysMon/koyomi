@@ -3,14 +3,13 @@
  * タイムゾーンユーティリティ。
  *
  * タイムゾーン依存の日時計算はすべてこのモジュールを経由して行う。
- * 内部的には date-fns v4 と `@date-fns/tz` の {@link TZDate} を利用する。
+ * タイムゾーンのオフセットは `@date-fns/tz` の `tzOffset`（`Intl.DateTimeFormat` 経由）で求める。
  *
  * 「絶対時刻（時点）」= `Date` が指す UTC 時点。
  * 「現地時刻（wall clock）」= あるタイムゾーンで時計が示す年月日・時分。
  */
 
-import { TZDate } from '@date-fns/tz';
-import { addDays } from 'date-fns';
+import { tzOffset } from '@date-fns/tz';
 import type { TimeZoneId, Weekday } from './types';
 
 /**
@@ -118,20 +117,94 @@ export function isValidTimeZone(timeZone: string): boolean {
  * @returns 現地時刻の成分（`month` は 1〜12）
  */
 export function getWallClock(date: Date, timeZone: TimeZoneId): Required<WallClockParts> {
-  const zoned = new TZDate(date.getTime(), timeZone);
+  // 現地時刻の成分を UTC 成分として持つ Date へ平行移動して読み出す
+  // （不正なタイムゾーン・無効な Date ではオフセットが NaN になり、全成分が NaN になる）
+  const shifted = new Date(date.getTime() + zoneOffsetMs(date.getTime(), timeZone));
   return {
-    year: zoned.getFullYear(),
-    month: zoned.getMonth() + 1,
-    day: zoned.getDate(),
-    hours: zoned.getHours(),
-    minutes: zoned.getMinutes(),
-    seconds: zoned.getSeconds(),
-    milliseconds: zoned.getMilliseconds(),
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+    hours: shifted.getUTCHours(),
+    minutes: shifted.getUTCMinutes(),
+    seconds: shifted.getUTCSeconds(),
+    milliseconds: shifted.getUTCMilliseconds(),
   };
 }
 
 /** 1 日のミリ秒数。 */
 const DAY_IN_MS = 86_400_000;
+
+/**
+ * タイムゾーンごとの「UTC の日境界（UTC 0:00）におけるオフセット（ミリ秒）」のキャッシュ。
+ * キーは UTC の日インデックス（`Math.floor(時点 / 86,400,000)`）。
+ *
+ * オフセットの算出は `Intl.DateTimeFormat` の整形を伴い、ビューモデル構築やイベント展開で
+ * 数万回単位で呼ばれると支配的なコストになる。DST の切替は年に数回しかないため、
+ * 日境界のオフセットを覚えておけば、ほとんどの時点のオフセットは整形なしで求まる
+ * （{@link zoneOffsetMs}）。
+ */
+const dayBoundaryOffsetCache = new Map<TimeZoneId, Map<number, number>>();
+
+/** {@link dayBoundaryOffsetCache} が保持するタイムゾーン数の上限（超えたら全体を破棄する）。 */
+const MAX_CACHED_ZONES = 64;
+
+/** 1 タイムゾーンあたりに保持する日境界数の上限（約 45 年分。超えたらそのゾーン分を破棄する）。 */
+const MAX_CACHED_DAY_BOUNDARIES = 16_384;
+
+/**
+ * 指定時点における UTC からのオフセット（ミリ秒）を `Intl` から直接求める。
+ * 秒単位の端数を持つ歴史的なオフセット（例: 1900 年の `Asia/Singapore` は UTC+6:55:25）は
+ * 秒へ丸める。不正なタイムゾーン・無効な時点では `NaN` を返す。
+ */
+function exactZoneOffsetMs(instantMs: number, timeZone: TimeZoneId): number {
+  return Math.round(tzOffset(timeZone, new Date(instantMs)) * 60) * 1000;
+}
+
+/** UTC の日境界 `dayIndex` におけるオフセット（ミリ秒）を、キャッシュを使って返す。 */
+function dayBoundaryOffsetMs(dayIndex: number, timeZone: TimeZoneId): number {
+  let boundaries = dayBoundaryOffsetCache.get(timeZone);
+  const cached = boundaries?.get(dayIndex);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const offsetMs = exactZoneOffsetMs(dayIndex * DAY_IN_MS, timeZone);
+  if (Number.isNaN(offsetMs)) {
+    // 不正なタイムゾーン・表現範囲外の時点は覚えない（任意の文字列でキャッシュを膨らませない）
+    return offsetMs;
+  }
+  if (boundaries === undefined) {
+    if (dayBoundaryOffsetCache.size >= MAX_CACHED_ZONES) {
+      dayBoundaryOffsetCache.clear();
+    }
+    boundaries = new Map();
+    dayBoundaryOffsetCache.set(timeZone, boundaries);
+  } else if (boundaries.size >= MAX_CACHED_DAY_BOUNDARIES) {
+    boundaries.clear();
+  }
+  boundaries.set(dayIndex, offsetMs);
+  return offsetMs;
+}
+
+/**
+ * 指定時点における、指定タイムゾーンの UTC からのオフセット（ミリ秒）を返す。
+ *
+ * その時点を含む UTC の 1 日の両端（前後の UTC 0:00）でオフセットが等しければ、その日は
+ * オフセットが一定とみなしてキャッシュ済みの値を返す。両端で異なる日（切替を含む日）は
+ * 毎回 `Intl` から直接求める。24 時間以内に進みと巻き戻りが打ち消し合う切替は現実の
+ * タイムゾーンに存在しないため、この判定で切替を見落とすことはない。
+ */
+function zoneOffsetMs(instantMs: number, timeZone: TimeZoneId): number {
+  if (timeZone === 'UTC') {
+    return 0;
+  }
+  const dayIndex = Math.floor(instantMs / DAY_IN_MS);
+  const before = dayBoundaryOffsetMs(dayIndex, timeZone);
+  if (before === dayBoundaryOffsetMs(dayIndex + 1, timeZone)) {
+    return before;
+  }
+  // 切替を含む日、または NaN（不正なタイムゾーン・無効な時点。NaN 同士は等しくならない）
+  return exactZoneOffsetMs(instantMs, timeZone);
+}
 
 /**
  * 現地時刻の成分を、オフセットのない UTC 上のミリ秒として組み立てる。
@@ -178,38 +251,28 @@ export function fromWallClock(
   const { year, month, day, hours = 0, minutes = 0, seconds = 0, milliseconds = 0 } = parts;
   // 現地時刻の成分を暦演算用ミリ秒に直し、DST 切替前後それぞれのオフセットで
   // 絶対時刻の候補を逆算して、現地時刻へ往復できる方を採用する。
-  // TZDate の setter に現地時刻→絶対時刻の解決を委ねると、曖昧な時刻の解決が
-  // 実行環境ローカル TZ の影響を受ける（ローカルより東のゾーンで反転する）ため使わない。
+  // 実行環境のローカル TZ を介さずオフセットだけで解決するため、曖昧な時刻の解決が
+  // 実行環境に依存しない（ローカルより東のゾーンでも反転しない）
   const wallMs = wallClockAsUtcMs({ year, month, day, hours, minutes, seconds, milliseconds });
   // 隣接する切替は数か月離れているため、対象の現地時刻に効きうる切替は高々 1 つで、
   // 切替前後のオフセットは前後 24 時間の時点のオフセットに必ず含まれる
-  const beforeOffsetMs = zoneOffsetMs(wallMs - DAY_IN_MS, timeZone);
-  const earlier = new Date(wallMs - beforeOffsetMs);
-  if (disambiguation === 'earlier' && resolvesToWall(earlier, timeZone, wallMs)) {
-    return earlier;
+  const earlierMs = wallMs - zoneOffsetMs(wallMs - DAY_IN_MS, timeZone);
+  if (disambiguation === 'earlier' && resolvesToWall(earlierMs, timeZone, wallMs)) {
+    return new Date(earlierMs);
   }
-  const afterOffsetMs = zoneOffsetMs(wallMs + DAY_IN_MS, timeZone);
-  const later = new Date(wallMs - afterOffsetMs);
-  if (resolvesToWall(later, timeZone, wallMs)) {
-    return later;
+  const laterMs = wallMs - zoneOffsetMs(wallMs + DAY_IN_MS, timeZone);
+  if (resolvesToWall(laterMs, timeZone, wallMs)) {
+    return new Date(laterMs);
   }
-  if (resolvesToWall(earlier, timeZone, wallMs)) {
-    // 'later' 指定でも、切替前オフセットでのみ実在する（曖昧でない）時刻は 'earlier' と同じ解決
-    return earlier;
-  }
-  // 存在しない時刻: 切替前オフセットでの逆算は直後の実在時刻への繰り上げと一致する。
+  // 'later' 指定でも、切替前オフセットでのみ実在する（曖昧でない）時刻は 'earlier' と同じ解決。
+  // 存在しない時刻は、切替前オフセットでの逆算が直後の実在時刻への繰り上げと一致する。
   // 不正なタイムゾーンでは NaN 比較が成立せず、ここで Invalid Date が返る
-  return earlier;
+  return new Date(earlierMs);
 }
 
-/** 指定時点における、指定タイムゾーンの UTC からのオフセット（ミリ秒）を返す。 */
-function zoneOffsetMs(instantMs: number, timeZone: TimeZoneId): number {
-  return wallClockAsUtcMs(getWallClock(new Date(instantMs), timeZone)) - instantMs;
-}
-
-/** 絶対時刻 `candidate` が指定タイムゾーンで目的の現地時刻（暦演算用ミリ秒）に写るかを検証する。 */
-function resolvesToWall(candidate: Date, timeZone: TimeZoneId, wallMs: number): boolean {
-  return wallClockAsUtcMs(getWallClock(candidate, timeZone)) === wallMs;
+/** 絶対時刻 `candidateMs` が指定タイムゾーンで目的の現地時刻（暦演算用ミリ秒）に写るかを検証する。 */
+function resolvesToWall(candidateMs: number, timeZone: TimeZoneId, wallMs: number): boolean {
+  return candidateMs + zoneOffsetMs(candidateMs, timeZone) === wallMs;
 }
 
 /**
@@ -227,15 +290,36 @@ export function startOfDayInZone(date: Date, timeZone: TimeZoneId): Date {
  * 指定タイムゾーンの現地時刻基準で日数を加算する。
  *
  * DST を跨いでも現地時刻が維持される（例: 9:00 の予定は加算後も 9:00）。
+ * 加算結果が存在しない時刻になる場合は繰り上げて、曖昧な時刻になる場合は
+ * 早い方のオフセットで解決される（{@link fromWallClock} と同じ規則）。
  *
  * @param date - 基準となる絶対時刻
  * @param amount - 加算する日数（負数で減算）
  * @param timeZone - タイムゾーン
  */
 export function addDaysInZone(date: Date, amount: number, timeZone: TimeZoneId): Date {
-  // TZDate に対する date-fns の addDays は指定 TZ の現地時刻を維持して日を進める
-  const zoned = addDays(new TZDate(date.getTime(), timeZone), amount);
-  return new Date(zoned.getTime());
+  if (amount === 0) {
+    // 曖昧な時刻の 2 回目（切替後のオフセット側）を早い方へ解決し直さないよう、同じ時点を返す
+    return new Date(date.getTime());
+  }
+  const wall = getWallClock(date, timeZone);
+  // 現地時刻の日付成分だけを暦演算で進め、月・年への繰り上がり/繰り下がりを Date の
+  // 正規化に任せる。絶対時刻への変換は fromWallClock に委ね、存在しない時刻・曖昧な時刻の
+  // 解決規則を実行環境のローカル TZ に依存させない
+  const shifted = new Date(0);
+  shifted.setUTCFullYear(wall.year, wall.month - 1, wall.day + amount);
+  return fromWallClock(
+    {
+      year: shifted.getUTCFullYear(),
+      month: shifted.getUTCMonth() + 1,
+      day: shifted.getUTCDate(),
+      hours: wall.hours,
+      minutes: wall.minutes,
+      seconds: wall.seconds,
+      milliseconds: wall.milliseconds,
+    },
+    timeZone,
+  );
 }
 
 /**
@@ -339,7 +423,7 @@ export function isSameDayInZone(a: Date, b: Date, timeZone: TimeZoneId): boolean
  * @returns 0 = 日曜日、…、6 = 土曜日
  */
 export function weekdayInZone(date: Date, timeZone: TimeZoneId): Weekday {
-  const day = new TZDate(date.getTime(), timeZone).getDay();
+  const day = new Date(date.getTime() + zoneOffsetMs(date.getTime(), timeZone)).getUTCDay();
   switch (day) {
     case 0:
     case 1:
