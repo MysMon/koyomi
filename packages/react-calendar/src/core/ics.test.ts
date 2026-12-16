@@ -733,7 +733,11 @@ describe('eventsFromIcs', () => {
           'END:VEVENT',
         ),
       );
-      expect(events[0]).toMatchObject({ title: ' A ', location: ' 会議室 ', description: ' メモ ' });
+      expect(events[0]).toMatchObject({
+        title: ' A ',
+        location: ' 会議室 ',
+        description: ' メモ ',
+      });
     });
   });
 
