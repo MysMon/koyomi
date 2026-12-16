@@ -898,6 +898,67 @@ describe('TimeGridView - A キーによる終日 ⇔ 時間指定の変換', () 
   });
 });
 
+describe('TimeGridView - 予定を動かした後のフォーカス', () => {
+  /** `selector` に一致する最初の要素を返す（なければ失敗させる）。 */
+  function elementOf(container: HTMLElement, selector: string): HTMLElement {
+    const element = container.querySelector<HTMLElement>(selector);
+    if (element === null) {
+      throw new Error(`要素が見つかりません: ${selector}`);
+    }
+    return element;
+  }
+
+  it('終日行の帯を矢印キーで隣の日へ動かした後も、動かした帯にフォーカスが残る', () => {
+    const events: CalendarEvent[] = [
+      { id: 'allday', title: '休暇', start: '2026-07-15', end: '2026-07-16', allDay: true },
+    ];
+    const { container } = render(<Harness initialView="week" events={events} />);
+    const band = elementOf(container, '[data-koyomi="allday-event"]');
+    band.focus();
+
+    act(() => {
+      fireEvent.keyDown(band, { key: 'ArrowRight' });
+    });
+
+    const moved = elementOf(container, '[data-koyomi="allday-event"]');
+    // 東京の 7/16 0:00
+    expect(moved.getAttribute('data-koyomi-occurrence')).toBe('allday@2026-07-15T15:00:00.000Z');
+    expect(document.activeElement).toBe(moved);
+  });
+
+  it('時間指定の予定を A キーで終日に変換した後は、終日行の帯にフォーカスが移る', () => {
+    const events: CalendarEvent[] = [
+      { id: 'timed', title: '会議', start: '2026-07-15T10:00', end: '2026-07-15T11:00' },
+    ];
+    const { container } = render(<Harness initialView="week" events={events} />);
+    const eventEl = elementOf(container, '[data-koyomi="timegrid-event"]');
+    eventEl.focus();
+
+    act(() => {
+      fireEvent.keyDown(eventEl, { key: 'a' });
+    });
+
+    expect(document.activeElement).toBe(elementOf(container, '[data-koyomi="allday-event"]'));
+  });
+
+  it('終日の帯を A キーで時間指定に変換した後は、時間グリッドの予定にフォーカスが移る', () => {
+    const events: CalendarEvent[] = [
+      { id: 'allday', title: '休暇', start: '2026-07-15', end: '2026-07-16', allDay: true },
+    ];
+    const { container } = render(
+      <Harness initialView="week" events={events} slotMinTime="08:00" />,
+    );
+    const band = elementOf(container, '[data-koyomi="allday-event"]');
+    band.focus();
+
+    act(() => {
+      fireEvent.keyDown(band, { key: 'a' });
+    });
+
+    expect(document.activeElement).toBe(elementOf(container, '[data-koyomi="timegrid-event"]'));
+  });
+});
+
 describe('TimeGridView - showWeekNumbers（週番号）', () => {
   it('省略時（既定 false）は data-koyomi-week-number 属性が付かない', () => {
     const { container } = render(<Harness initialView="week" />);

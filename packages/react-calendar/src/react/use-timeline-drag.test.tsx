@@ -1438,6 +1438,103 @@ describe('useTimelineDrag - キーボード削除後のフォーカス管理', (
   });
 });
 
+describe('useTimelineDrag - 予定を動かした後のフォーカス', () => {
+  const event: CalendarEvent = {
+    id: 'ev-move',
+    title: '荷揚げ',
+    start: `${DAY0}T09:00`,
+    end: `${DAY0}T10:00`,
+    resourceId: 'crane-1',
+  };
+
+  /** 東京の現地時刻に始まる `ev-move` のオカレンスのキー。 */
+  function keyAt(isoLocal: string): string {
+    return `ev-move@${at(isoLocal).toISOString()}`;
+  }
+
+  /** フォーカス中の要素が持つオカレンスキー（帯でなければ `null`）。 */
+  function focusedOccurrenceKey(): string | null {
+    return document.activeElement?.getAttribute('data-koyomi-occurrence') ?? null;
+  }
+
+  it('左右の矢印キーで時刻を動かした後も、動かした帯にフォーカスが残り、続けてキーで操作できる', async () => {
+    const { container, sink } = renderHarness({
+      resources: [CRANE_1, CRANE_2],
+      timelineDays: 1,
+      events: [event],
+    });
+    const itemEl = getItemElement(container, 'ev-move', `${DAY0}T09:00`);
+    itemEl.focus();
+
+    await act(async () => {
+      fireEvent.keyDown(itemEl, { key: 'ArrowRight' });
+    });
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${DAY0}T09:15`));
+
+    await act(async () => {
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'ArrowRight' });
+    });
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${DAY0}T09:30`));
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({ start: at(`${DAY0}T09:30`) });
+  });
+
+  it('上下の矢印キーで隣の行（リソース）へ動かした後も、動かした帯にフォーカスが残る', async () => {
+    const { container, sink } = renderHarness({
+      resources: [CRANE_1, CRANE_2],
+      timelineDays: 1,
+      events: [event],
+    });
+    const itemEl = getItemElement(container, 'ev-move', `${DAY0}T09:00`);
+    itemEl.focus();
+
+    await act(async () => {
+      fireEvent.keyDown(itemEl, { key: 'ArrowDown' });
+    });
+
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({ resourceId: 'crane-2' });
+    // 開始は変わらないためキーは同じだが、帯は隣の行に作り直される
+    expect(document.activeElement).toBe(getItemElement(container, 'ev-move', `${DAY0}T09:00`));
+  });
+
+  it('フォーカスを持つ帯をポインタで別の行・時刻へ動かした後も、動かした帯にフォーカスが残る', () => {
+    const { container } = renderHarness({
+      resources: [CRANE_1, CRANE_2],
+      timelineDays: 1,
+      events: [event],
+    });
+    mockAllRowRects(container, 1);
+    const itemEl = getItemElement(container, 'ev-move', `${DAY0}T09:00`);
+    itemEl.focus();
+
+    firePointerDown(itemEl, dm(0, 9, 0), rowCenterY(0));
+    movePointer(dm(0, 10, 0), rowCenterY(1));
+    releasePointer(dm(0, 10, 0), rowCenterY(1));
+
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${DAY0}T10:00`));
+  });
+
+  it('フォーカスが帯の外にあるときにポインタで動かしても、フォーカスは動かない', () => {
+    const { container } = renderHarness({
+      resources: [CRANE_1, CRANE_2],
+      timelineDays: 1,
+      events: [event],
+    });
+    mockAllRowRects(container, 1);
+    const outside = document.createElement('button');
+    document.body.appendChild(outside);
+    outside.focus();
+    const itemEl = getItemElement(container, 'ev-move', `${DAY0}T09:00`);
+
+    firePointerDown(itemEl, dm(0, 9, 0), rowCenterY(0));
+    movePointer(dm(0, 10, 0), rowCenterY(1));
+    releasePointer(dm(0, 10, 0), rowCenterY(1));
+
+    expect(getItemElement(container, 'ev-move', `${DAY0}T10:00`)).toBeInTheDocument();
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+});
+
 describe('useTimelineDrag - Escape キャンセル', () => {
   it('Escape でドラッグをキャンセルする（イベントは変更されない）', () => {
     const event: CalendarEvent = {

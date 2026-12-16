@@ -59,6 +59,7 @@ import {
 import { useCalendarContext } from '../context';
 import { eventNotificationSignature } from '../drag-common';
 import { isDevBuild } from '../is-dev-build';
+import { isFocusLost } from '../is-focus-lost';
 import type { CommonMessages } from '../locales/types';
 import { scrollContainerToTime } from '../scroll-to-time';
 import type {
@@ -1219,7 +1220,18 @@ export function VirtualResourceView(props: VirtualResourceViewProps): ReactEleme
     const target = Array.from(root.querySelectorAll<HTMLElement>('[data-koyomi-occurrence]')).find(
       (element) => element.getAttribute('data-koyomi-occurrence') === occurrenceKey,
     );
-    target?.focus({ preventScroll: true });
+    if (target === undefined) {
+      // 予定の要素そのものが無くなった（予定の削除・移動、表示期間の移動）。要素が取り除かれる
+      // ときは blur が発火しないため、ここで記録を捨てる。残しておくと、同じ予定が後から再び
+      // 描画されたときに、その間に利用者がビュー外へ移したフォーカスを奪ってしまう
+      focusedOccurrenceRef.current = null;
+      setFocusedKey(null);
+      return;
+    }
+    // 復元するのは、DOM の置き換えでフォーカスが失われた（body へ戻った）場合だけ
+    if (isFocusLost()) {
+      target.focus({ preventScroll: true });
+    }
   });
 
   if (viewModel.type !== 'resource') {

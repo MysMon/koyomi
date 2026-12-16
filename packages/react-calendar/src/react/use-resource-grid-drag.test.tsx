@@ -1439,6 +1439,88 @@ describe('useResourceGridDrag - キーボード削除後のフォーカス管理
   });
 });
 
+describe('useResourceGridDrag - 予定を動かした後のフォーカス', () => {
+  const event: CalendarEvent = {
+    id: 'ev-move',
+    title: 'A',
+    start: `${DAY}T09:00`,
+    end: `${DAY}T10:00`,
+    resourceId: 'room-a',
+  };
+
+  /** 東京の現地時刻に始まる `ev-move` のオカレンスのキー。 */
+  function keyAt(isoLocal: string): string {
+    return `ev-move@${at(isoLocal).toISOString()}`;
+  }
+
+  /** フォーカス中の要素が持つオカレンスキー（予定要素でなければ `null`）。 */
+  function focusedOccurrenceKey(): string | null {
+    return document.activeElement?.getAttribute('data-koyomi-occurrence') ?? null;
+  }
+
+  it('矢印キーで時刻を動かした後も、動かした予定にフォーカスが残り、続けてキーで操作できる', async () => {
+    const { container, sink } = renderHarness({ resources: [ROOM_A, ROOM_B], events: [event] });
+    const eventEl = getEventElement(container, 'ev-move', `${DAY}T09:00`);
+    eventEl.focus();
+
+    await act(async () => {
+      fireEvent.keyDown(eventEl, { key: 'ArrowDown' });
+    });
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${DAY}T09:15`));
+
+    await act(async () => {
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'ArrowDown' });
+    });
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${DAY}T09:30`));
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({ start: at(`${DAY}T09:30`) });
+  });
+
+  it('左右の矢印キーで隣のリソースの列へ動かした後も、動かした予定にフォーカスが残る', async () => {
+    const { container, sink } = renderHarness({ resources: [ROOM_A, ROOM_B], events: [event] });
+    const eventEl = getEventElement(container, 'ev-move', `${DAY}T09:00`);
+    eventEl.focus();
+
+    await act(async () => {
+      fireEvent.keyDown(eventEl, { key: 'ArrowRight' });
+    });
+
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({ resourceId: 'room-b' });
+    // 開始は変わらないためキーは同じだが、要素は隣の列に作り直される
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${DAY}T09:00`));
+    expect(document.activeElement).toBe(getEventElement(container, 'ev-move', `${DAY}T09:00`));
+  });
+
+  it('フォーカスを持つ予定をポインタで別のリソース・時刻へ動かした後も、動かした予定にフォーカスが残る', () => {
+    const { container } = renderHarness({ resources: [ROOM_A, ROOM_B], events: [event] });
+    mockAllColumnRects(container);
+    const eventEl = getEventElement(container, 'ev-move', `${DAY}T09:00`);
+    eventEl.focus();
+
+    firePointerDown(eventEl, columnCenterX(0), 9 * 60 + 30);
+    movePointer(columnCenterX(1), 13 * 60 + 30);
+    releasePointer(columnCenterX(1), 13 * 60 + 30);
+
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${DAY}T13:00`));
+  });
+
+  it('フォーカスが予定の外にあるときにポインタで動かしても、フォーカスは動かない', () => {
+    const { container } = renderHarness({ resources: [ROOM_A, ROOM_B], events: [event] });
+    mockAllColumnRects(container);
+    const outside = document.createElement('button');
+    document.body.appendChild(outside);
+    outside.focus();
+    const eventEl = getEventElement(container, 'ev-move', `${DAY}T09:00`);
+
+    firePointerDown(eventEl, columnCenterX(0), 9 * 60 + 30);
+    movePointer(columnCenterX(1), 13 * 60 + 30);
+    releasePointer(columnCenterX(1), 13 * 60 + 30);
+
+    expect(getEventElement(container, 'ev-move', `${DAY}T13:00`)).toBeInTheDocument();
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+});
+
 describe('useResourceGridDrag - Escape キャンセル', () => {
   it('Escape でドラッグをキャンセルする（イベントは変更されない）', () => {
     const event: CalendarEvent = {

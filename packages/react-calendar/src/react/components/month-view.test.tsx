@@ -1388,3 +1388,132 @@ describe('MonthView - ドラッグ中のイベント（data-koyomi-dragging）',
     expect(countFor('2026-07-29')).toBe(baselineWeek5);
   });
 });
+
+describe('MonthView - 予定を動かした後のフォーカス', () => {
+  /** 7/14（火）の単日イベント。 */
+  const events: readonly CalendarEvent[] = [
+    { id: 'moved', title: '動かす予定', start: '2026-07-14T10:00', end: '2026-07-14T11:00' },
+  ];
+
+  /** `moved` の帯（month-event）を返す。 */
+  function bandOf(container: HTMLElement): HTMLElement {
+    const band = container.querySelector<HTMLElement>(
+      '[data-koyomi="month-event"][data-koyomi-occurrence^="moved@"]',
+    );
+    if (band === null) {
+      throw new Error('帯が見つかりません');
+    }
+    return band;
+  }
+
+  /** 東京の現地時刻 10:00 に始まる `moved` のオカレンスのキー。 */
+  function keyOn(dateKey: string): string {
+    return `moved@${new Date(`${dateKey}T10:00:00+09:00`).toISOString()}`;
+  }
+
+  /** フォーカス中の要素が持つオカレンスキー（帯でなければ `null`）。 */
+  function focusedOccurrenceKey(): string | null {
+    return document.activeElement?.getAttribute('data-koyomi-occurrence') ?? null;
+  }
+
+  /**
+   * 日セルの `getBoundingClientRect` を、列 100px・行 100px の固定配置にモックする
+   * （DOM 順 = 行ごとに左から右）。
+   */
+  function mockCellRects(container: HTMLElement): void {
+    const cells = container.querySelectorAll<HTMLElement>('[data-koyomi="month-day"]');
+    cells.forEach((cell, index) => {
+      vi.spyOn(cell, 'getBoundingClientRect').mockReturnValue(
+        DOMRect.fromRect({
+          x: (index % 7) * 100,
+          y: Math.floor(index / 7) * 100,
+          width: 100,
+          height: 100,
+        }),
+      );
+    });
+  }
+
+  /** `dateKey` の日セルの中心座標を返す（{@link mockCellRects} の配置）。 */
+  function cellCenter(
+    container: HTMLElement,
+    dateKey: string,
+  ): { clientX: number; clientY: number } {
+    const cells = Array.from(container.querySelectorAll('[data-koyomi="month-day"]'));
+    const index = cells.findIndex((cell) => cell.getAttribute('data-koyomi-date') === dateKey);
+    if (index < 0) {
+      throw new Error(`日セルが見つかりません: ${dateKey}`);
+    }
+    return { clientX: (index % 7) * 100 + 50, clientY: Math.floor(index / 7) * 100 + 50 };
+  }
+
+  /** ポインタイベント（`MouseEvent` を土台にする）を `target` へディスパッチする。 */
+  function dispatchPointer(
+    target: EventTarget,
+    type: string,
+    point: { clientX: number; clientY: number },
+  ): void {
+    act(() => {
+      target.dispatchEvent(
+        new MouseEvent(type, { ...point, button: 0, bubbles: true, cancelable: true }),
+      );
+    });
+  }
+
+  it('矢印キーで隣の日へ動かした後も、動かした帯にフォーカスが残り、続けてキーで操作できる', () => {
+    const { container } = render(<Harness events={events} />);
+    const band = bandOf(container);
+    band.focus();
+
+    act(() => {
+      fireEvent.keyDown(band, { key: 'ArrowRight' });
+    });
+    expect(focusedOccurrenceKey()).toBe(keyOn('2026-07-15'));
+
+    act(() => {
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'ArrowRight' });
+    });
+    expect(focusedOccurrenceKey()).toBe(keyOn('2026-07-16'));
+  });
+
+  it('矢印キーで別の週へ動かした後も、動かした帯にフォーカスが残る', () => {
+    const { container } = render(<Harness events={events} />);
+    const band = bandOf(container);
+    band.focus();
+
+    act(() => {
+      fireEvent.keyDown(band, { key: 'ArrowDown' });
+    });
+
+    expect(focusedOccurrenceKey()).toBe(keyOn('2026-07-21'));
+  });
+
+  it('帯をポインタで別の日へ動かした後も、押した帯（動かした後の要素）がフォーカスを保つ', () => {
+    const { container } = render(<Harness events={events} />);
+    mockCellRects(container);
+    const from = cellCenter(container, '2026-07-14');
+    const to = cellCenter(container, '2026-07-23');
+
+    dispatchPointer(bandOf(container), 'pointerdown', from);
+    dispatchPointer(document, 'pointermove', to);
+    dispatchPointer(document, 'pointerup', to);
+
+    expect(focusedOccurrenceKey()).toBe(keyOn('2026-07-23'));
+    expect(document.activeElement).toBe(bandOf(container));
+  });
+
+  it('ドラッグを Escape で中断した場合は、押した帯がそのままフォーカスを保つ', () => {
+    const { container } = render(<Harness events={events} />);
+    mockCellRects(container);
+    const band = bandOf(container);
+
+    dispatchPointer(band, 'pointerdown', cellCenter(container, '2026-07-14'));
+    dispatchPointer(document, 'pointermove', cellCenter(container, '2026-07-23'));
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+
+    expect(document.activeElement).toBe(band);
+    expect(focusedOccurrenceKey()).toBe(keyOn('2026-07-14'));
+  });
+});

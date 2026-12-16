@@ -1342,6 +1342,123 @@ describe('useTimeGridDrag - キーボード削除後のフォーカス管理', (
   });
 });
 
+describe('useTimeGridDrag - 予定を動かした後のフォーカス', () => {
+  const event: CalendarEvent = {
+    id: 'ev-move',
+    title: 'A',
+    start: `${WED}T09:00`,
+    end: `${WED}T10:00`,
+  };
+
+  /** 東京の現地時刻に始まるオカレンスのキー。 */
+  function keyAt(isoLocal: string, id = 'ev-move'): string {
+    return `${id}@${at(isoLocal).toISOString()}`;
+  }
+
+  /** フォーカス中の要素が持つオカレンスキー（予定要素でなければ `null`）。 */
+  function focusedOccurrenceKey(): string | null {
+    return document.activeElement?.getAttribute('data-koyomi-occurrence') ?? null;
+  }
+
+  it('矢印キーで時刻を動かした後も、動かした予定にフォーカスが残り、続けてキーで操作できる', async () => {
+    const { sink } = renderHarness({ events: [event] });
+    const eventEl = screen.getByTestId(`event-${keyAt(`${WED}T09:00`)}`);
+    eventEl.focus();
+
+    await act(async () => {
+      fireEvent.keyDown(eventEl, { key: 'ArrowDown' });
+    });
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${WED}T09:15`));
+
+    await act(async () => {
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'ArrowDown' });
+    });
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${WED}T09:30`));
+    expect(sink.current?.calendar.api.getEvents()[0]).toMatchObject({
+      start: at(`${WED}T09:30`),
+      end: at(`${WED}T10:30`),
+    });
+  });
+
+  it('左右の矢印キーで別の日の列へ動かした後も、動かした予定にフォーカスが残る', async () => {
+    renderHarness({ events: [event] });
+    const eventEl = screen.getByTestId(`event-${keyAt(`${WED}T09:00`)}`);
+    eventEl.focus();
+
+    await act(async () => {
+      fireEvent.keyDown(eventEl, { key: 'ArrowRight' });
+    });
+
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${THU}T09:00`));
+  });
+
+  it('Shift+矢印キーで終了だけを変えた後も、予定はフォーカスを保つ', async () => {
+    renderHarness({ events: [event] });
+    const eventEl = screen.getByTestId(`event-${keyAt(`${WED}T09:00`)}`);
+    eventEl.focus();
+
+    await act(async () => {
+      fireEvent.keyDown(eventEl, { key: 'ArrowDown', shiftKey: true });
+    });
+
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${WED}T09:00`));
+  });
+
+  it('繰り返しの予定を「この予定のみ」で動かした後は、作られたオーバーライドの要素にフォーカスが移る', async () => {
+    const recurring: CalendarEvent = {
+      id: 'weekly',
+      title: '定例',
+      start: '2026-07-01T10:00',
+      end: '2026-07-01T11:00',
+      rrule: 'FREQ=WEEKLY;BYDAY=WE',
+    };
+    const { sink } = renderHarness({
+      events: [recurring],
+      callbacks: { resolveRecurringScope: async () => 'this' },
+    });
+    const eventEl = screen.getByTestId(`event-${keyAt(`${WED}T10:00`, 'weekly')}`);
+    eventEl.focus();
+
+    await act(async () => {
+      fireEvent.keyDown(eventEl, { key: 'ArrowDown' });
+    });
+
+    const override = sink.current?.calendar.api
+      .getEvents()
+      .find((candidate) => candidate.recurringEventId === 'weekly');
+    expect(override).toBeDefined();
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${WED}T10:15`, override?.id));
+  });
+
+  it('フォーカスを持つ予定をポインタで別の日時へ動かした後も、動かした予定にフォーカスが残る', () => {
+    renderHarness({ events: [event] });
+    const eventEl = screen.getByTestId(`event-${keyAt(`${WED}T09:00`)}`);
+    eventEl.focus();
+
+    firePointerDown(eventEl, columnCenterX(WED), 9 * 60 + 30);
+    movePointer(columnCenterX(FRI), 13 * 60 + 30);
+    releasePointer(columnCenterX(FRI), 13 * 60 + 30);
+
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${FRI}T13:00`));
+  });
+
+  it('フォーカスが予定の外にあるときにポインタで動かしても、フォーカスは動かない', () => {
+    renderHarness({ events: [event] });
+    const outside = document.createElement('button');
+    document.body.appendChild(outside);
+    outside.focus();
+    const eventEl = screen.getByTestId(`event-${keyAt(`${WED}T09:00`)}`);
+
+    firePointerDown(eventEl, columnCenterX(WED), 9 * 60 + 30);
+    movePointer(columnCenterX(FRI), 13 * 60 + 30);
+    releasePointer(columnCenterX(FRI), 13 * 60 + 30);
+
+    expect(screen.getByTestId(`event-${keyAt(`${FRI}T13:00`)}`)).toBeInTheDocument();
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+});
+
 describe('useTimeGridDrag - 表示時間帯制限（slotMinTime/slotMaxTime）', () => {
   it('空き領域のクリック位置が範囲外でも、作成位置は slotMinTime にクランプされる', () => {
     const { sink } = renderHarness({ slotMinTime: '08:00', slotMaxTime: '20:00' });

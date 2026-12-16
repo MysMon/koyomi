@@ -93,6 +93,7 @@ import {
   createCreatedEventFocusController,
   createDefaultEvent,
   createDragPreviewWriter,
+  createMovedOccurrenceFocusController,
   createOccurrenceDeleteFocusController,
   createOverlapBlockerCache,
   type DragPreviewWriter,
@@ -449,6 +450,8 @@ export function useResourceGridDrag(params: {
   const deleteFocusControllerRef = useRef(createOccurrenceDeleteFocusController());
   /** キーボード作成による既定即時作成後のフォーカス移動を管理するコントローラ。 */
   const createdEventFocusControllerRef = useRef(createCreatedEventFocusController());
+  /** フォーカス中の予定を動かした後、動かした予定へフォーカスを戻すコントローラ。 */
+  const movedFocusControllerRef = useRef(createMovedOccurrenceFocusController());
   const [isDragging, setIsDragging] = useState(false);
 
   // アンマウント時に進行中のセッションがあれば document リスナーを解除し、このフックの
@@ -465,12 +468,13 @@ export function useResourceGridDrag(params: {
   // click 抑制の予約を、次のポインタ操作の開始時に解除する（無関係な click を巻き込まない）
   useEffect(() => clickSuppressionRef.current.attach(), []);
 
-  // キーボード削除・キーボード作成の確定後、DOM 更新完了後（再レンダー後）に一度だけ
-  // フォーカス解決を試みる（`virtual-resource-view.tsx` の pinned フォーカス復元と同じ
+  // キーボード削除・キーボード作成・予定を動かす変更の確定後、DOM 更新完了後（再レンダー後）に
+  // 一度だけフォーカス解決を試みる（`virtual-resource-view.tsx` の pinned フォーカス復元と同じ
   // 「無条件・毎レンダーの useLayoutEffect」パターン）。
   useLayoutEffect(() => {
     deleteFocusControllerRef.current.consume();
     createdEventFocusControllerRef.current.consume();
+    movedFocusControllerRef.current.consume();
   });
 
   /** 例外を `onError`（なければ console.error）へ報告する。 */
@@ -754,12 +758,21 @@ export function useResourceGridDrag(params: {
       patch.start = patchRange.start;
       patch.end = patchRange.end;
     }
-    const changes = paramsRef.current.calendar.api.updateEvent(
-      occurrence.eventId,
-      patch,
-      recurringScope === null
-        ? undefined
-        : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+    const changes = movedFocusControllerRef.current.track(
+      {
+        occurrence,
+        // リソースだけを付け替える場合（range が null）は開始が変わらない
+        newStart: range?.start ?? occurrence.start,
+        viewRootSelector: RESOURCE_GRID_DRAG_VIEW_ROOT_SELECTOR,
+      },
+      () =>
+        paramsRef.current.calendar.api.updateEvent(
+          occurrence.eventId,
+          patch,
+          recurringScope === null
+            ? undefined
+            : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+        ),
     );
     paramsRef.current.callbacks?.onEventChange?.({
       occurrence,
@@ -796,12 +809,20 @@ export function useResourceGridDrag(params: {
         : { start: range.start, end: range.end }),
       allDay,
     };
-    const changes = paramsRef.current.calendar.api.updateEvent(
-      occurrence.eventId,
-      patch,
-      recurringScope === null
-        ? undefined
-        : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+    const changes = movedFocusControllerRef.current.track(
+      {
+        occurrence,
+        newStart: range.start,
+        viewRootSelector: RESOURCE_GRID_DRAG_VIEW_ROOT_SELECTOR,
+      },
+      () =>
+        paramsRef.current.calendar.api.updateEvent(
+          occurrence.eventId,
+          patch,
+          recurringScope === null
+            ? undefined
+            : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+        ),
     );
     paramsRef.current.callbacks?.onEventChange?.({
       occurrence,

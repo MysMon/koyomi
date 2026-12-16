@@ -30,6 +30,7 @@ import {
 } from '../../core/virtualization';
 import { useCalendarContext } from '../context';
 import { isDevBuild } from '../is-dev-build';
+import { isFocusLost } from '../is-focus-lost';
 import type { EventContentContext, SlotRenderContext } from '../types';
 import { useVirtualizer } from '../use-virtualizer';
 import { type ListDayItemWindow, ListDaySection } from './list-view-parts';
@@ -405,7 +406,20 @@ export function VirtualListView(props: VirtualListViewProps): ReactElement | nul
     if (root === null || focused === null || root.contains(document.activeElement)) {
       return;
     }
-    findEventRow(root, focused, days)?.focus({ preventScroll: true });
+    const row = findEventRow(root, focused, days);
+    if (row === undefined) {
+      // 行そのものが無くなった（予定の削除・表示期間の移動）。要素が取り除かれるときは blur が
+      // 発火しないため、ここで記録を捨てる。残しておくと、同じ予定が後から再び描画されたときに、
+      // その間に利用者がリスト外へ移したフォーカスを奪ってしまう
+      focusedRowRef.current = null;
+      setFocusedKey(null);
+      setFocusedOccurrenceKey(null);
+      return;
+    }
+    // 復元するのは、DOM の置き換えでフォーカスが失われた（body へ戻った）場合だけ
+    if (isFocusLost()) {
+      row.focus({ preventScroll: true });
+    }
   });
 
   const timeZone = state.timeZone;

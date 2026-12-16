@@ -1139,6 +1139,114 @@ describe('VirtualListView - pinned への切り替えとブラウザのフォー
     // フォーカスしていた「朝会」の行は無くなり、繰り上がった「昼会」の行は代わりにならない
     expect(document.activeElement).toBe(document.body);
   });
+
+  it('フォーカス中の予定が削除された後、リスト外の要素へ移したフォーカスは、同じ予定が戻っても奪わない', async () => {
+    const outside = document.createElement('input');
+    document.body.appendChild(outside);
+    try {
+      const events = makeDailyEvents(5);
+      let calendar: UseCalendarResult | undefined;
+      const { container } = render(
+        <TestVirtualList
+          events={events}
+          listDays={60}
+          estimateDayHeight={50}
+          onCalendarReady={(api) => {
+            calendar = api;
+          }}
+        />,
+      );
+      await setViewport(container, 400, 0);
+      act(() => {
+        getEventRow(container, '予定0').focus();
+      });
+      // 行が DOM から消えるときは blur が発火しない
+      await act(async () => {
+        calendar?.api.setEvents(events.slice(1));
+      });
+      expect(document.activeElement).toBe(document.body);
+      act(() => {
+        outside.focus();
+      });
+
+      // 取り消しや再同期で同じ予定が戻る
+      await act(async () => {
+        calendar?.api.setEvents(events);
+      });
+
+      expect(getEventRow(container, '予定0')).toBeInTheDocument();
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it('フォーカス中の行が表示期間の移動で消えた後、リスト外の要素へ移したフォーカスは、元の期間へ戻っても奪わない', async () => {
+    const outside = document.createElement('button');
+    document.body.appendChild(outside);
+    try {
+      let calendar: UseCalendarResult | undefined;
+      const { container } = render(
+        <TestVirtualList
+          events={makeDailyEvents(5)}
+          listDays={7}
+          estimateDayHeight={50}
+          onCalendarReady={(api) => {
+            calendar = api;
+          }}
+        />,
+      );
+      await setViewport(container, 400, 0);
+      act(() => {
+        getEventRow(container, '予定0').focus();
+      });
+      await act(async () => {
+        calendar?.api.next();
+      });
+      expect(document.activeElement).toBe(document.body);
+      act(() => {
+        outside.focus();
+      });
+
+      await act(async () => {
+        calendar?.api.prev();
+      });
+
+      expect(getEventRow(container, '予定0')).toBeInTheDocument();
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it('フォーカス中の予定が削除された後は、同じ予定が戻ってもフォーカスを移さない（body のまま）', async () => {
+    const events = makeDailyEvents(5);
+    let calendar: UseCalendarResult | undefined;
+    const { container } = render(
+      <TestVirtualList
+        events={events}
+        listDays={60}
+        estimateDayHeight={50}
+        onCalendarReady={(api) => {
+          calendar = api;
+        }}
+      />,
+    );
+    await setViewport(container, 400, 0);
+    act(() => {
+      getEventRow(container, '予定0').focus();
+    });
+    await act(async () => {
+      calendar?.api.setEvents(events.slice(1));
+    });
+
+    await act(async () => {
+      calendar?.api.setEvents(events);
+    });
+
+    expect(getEventRow(container, '予定0')).toBeInTheDocument();
+    expect(document.activeElement).toBe(document.body);
+  });
 });
 
 describe('VirtualListView - カスタム描画 props', () => {

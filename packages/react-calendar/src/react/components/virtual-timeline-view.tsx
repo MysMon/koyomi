@@ -59,6 +59,7 @@ import {
 } from '../../core/virtualization';
 import { useCalendarContext } from '../context';
 import { isDevBuild } from '../is-dev-build';
+import { isFocusLost } from '../is-focus-lost';
 import type { CommonMessages, TimelineMessages } from '../locales/types';
 import type { EventContentContext, EventContentRenderer, SlotRenderContext } from '../types';
 import type { TimelinePreviewSegment } from '../use-timeline-drag';
@@ -821,7 +822,19 @@ export function VirtualTimelineView(props: VirtualTimelineViewProps): ReactEleme
     const target = Array.from(root.querySelectorAll<HTMLElement>('[data-koyomi-occurrence]')).find(
       (element) => element.getAttribute('data-koyomi-occurrence') === occurrenceKey,
     );
-    target?.focus({ preventScroll: true });
+    if (target === undefined) {
+      // 帯そのものが無くなった（予定の削除・移動、表示期間の移動）。要素が取り除かれるときは
+      // blur が発火しないため、ここで記録を捨てる。残しておくと、同じ予定が後から再び描画された
+      // ときに、その間に利用者がビュー外へ移したフォーカスを奪ってしまう
+      focusedOccurrenceRef.current = null;
+      setFocusedItemKey(null);
+      setFocusedKey(null);
+      return;
+    }
+    // 復元するのは、DOM の置き換えでフォーカスが失われた（body へ戻った）場合だけ
+    if (isFocusLost()) {
+      target.focus({ preventScroll: true });
+    }
   });
 
   if (viewModel.type !== 'timeline') {

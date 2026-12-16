@@ -19,6 +19,7 @@ import type {
   CalendarEvent,
   CalendarResource,
   DragPreview,
+  EventChangeEntry,
   EventOccurrence,
 } from '../core/types';
 import {
@@ -30,6 +31,7 @@ import {
   createClickSuppression,
   createDefaultEvent,
   createDragPreviewWriter,
+  createMovedOccurrenceFocusController,
   createOccurrenceDeleteFocusController,
   createOverlapBlockerCache,
   eventNotificationProps,
@@ -859,11 +861,15 @@ describe('reportOperationRejected', () => {
 });
 
 describe('createClickSuppression', () => {
-  /** document へ pointerdown をディスパッチする（`isPrimary` を指定した場合のみ持たせる）。 */
+  /**
+   * document へ pointerdown をディスパッチする。`isPrimary` を指定した場合は、指（タッチ）の
+   * ポインタとして `isPrimary` / `pointerType` を持たせる。
+   */
   function dispatchPointerDown(isPrimary?: boolean): void {
     const event = new MouseEvent('pointerdown', { bubbles: true });
     if (isPrimary !== undefined) {
       Object.defineProperty(event, 'isPrimary', { value: isPrimary });
+      Object.defineProperty(event, 'pointerType', { value: 'touch' });
     }
     document.body.dispatchEvent(event);
   }
@@ -896,7 +902,7 @@ describe('createClickSuppression', () => {
     detach();
   });
 
-  it('attach 中でも、主ポインタでない pointerdown（isPrimary: false）では予約が解除されない', () => {
+  it('attach 中でも、主ポインタでない pointerdown（2 本目以降の指）では予約が解除されない', () => {
     const suppression = createClickSuppression();
     const detach = suppression.attach();
     suppression.arm();
@@ -1217,9 +1223,10 @@ describe('pointerIdOf / isNonPrimaryPointer', () => {
     expect(pointerIdOf(makePointerDown({}))).toBeUndefined();
   });
 
-  it('isNonPrimaryPointer は isPrimary が false のイベントでのみ true を返す', () => {
-    expect(isNonPrimaryPointer(makePointerDown({ isPrimary: false }))).toBe(true);
-    expect(isNonPrimaryPointer(makePointerDown({ isPrimary: true }))).toBe(false);
+  it('isNonPrimaryPointer は isPrimary が true のイベントを主ポインタとして扱う', () => {
+    expect(isNonPrimaryPointer(makePointerDown({ isPrimary: true, pointerType: 'touch' }))).toBe(
+      false,
+    );
   });
 
   it('isNonPrimaryPointer は isPrimary を持たないイベント（MouseEvent）を主ポインタとして扱う', () => {
@@ -1236,6 +1243,19 @@ describe('pointerIdOf / isNonPrimaryPointer', () => {
     // 初期化値を指定せずに合成した PointerEvent は isPrimary: false・pointerType: '' になる
     // （テストコードの `fireEvent.pointerDown` 等）。実際の 2 本目以降の指は機器の種類を持つ
     expect(isNonPrimaryPointer(makePointerDown({ isPrimary: false, pointerType: '' }))).toBe(false);
+  });
+
+  it.each(['mouse', 'pen'])(
+    'isNonPrimaryPointer は pointerType が %s のイベントを、isPrimary が false でも主ポインタとして扱う',
+    (pointerType) => {
+      // マウスは常に主ポインタで、isPrimary が false になるのは isPrimary を指定せずに合成した
+      // イベント（`fireEvent.pointerDown(element, { pointerType: 'mouse' })` 等）だけ
+      expect(isNonPrimaryPointer(makePointerDown({ isPrimary: false, pointerType }))).toBe(false);
+    },
+  );
+
+  it('isNonPrimaryPointer は pointerType を持たないイベントを、isPrimary が false でも主ポインタとして扱う', () => {
+    expect(isNonPrimaryPointer(makePointerDown({ isPrimary: false }))).toBe(false);
   });
 });
 
@@ -1255,11 +1275,17 @@ describe('attachDragSessionListeners', () => {
     };
   }
 
-  /** document へポインタイベントをディスパッチする（`pointerId` は指定した場合のみ持たせる）。 */
-  function dispatchPointer(type: string, pointerId?: number): void {
+  /**
+   * document へポインタイベントをディスパッチする（`pointerId` / `pointerType` は指定した
+   * 場合のみ持たせる）。
+   */
+  function dispatchPointer(type: string, pointerId?: number, pointerType?: string): void {
     const event = new MouseEvent(type, { bubbles: true });
     if (pointerId !== undefined) {
       Object.defineProperty(event, 'pointerId', { value: pointerId });
+    }
+    if (pointerType !== undefined) {
+      Object.defineProperty(event, 'pointerType', { value: pointerType });
     }
     document.dispatchEvent(event);
   }
@@ -1303,6 +1329,36 @@ describe('attachDragSessionListeners', () => {
     expect(handlers.pointermove).toHaveBeenCalledTimes(1);
     expect(handlers.pointerup).toHaveBeenCalledTimes(1);
     expect(handlers.pointercancel).toHaveBeenCalledTimes(1);
+    detach();
+  });
+
+  it('機器の種類が空（pointerType が空文字）のイベントは、ポインタ ID が違ってもセッションのポインタのものとして扱う', () => {
+    // 初期化値を指定せずに合成した PointerEvent は pointerId: 0・pointerType: '' になる
+    // （pointerdown にだけ pointerId を指定したテストコードの move / up 等）
+    const handlers = makeHandlers();
+    const detach = attachDragSessionListeners(handlers, 1);
+
+    dispatchPointer('pointermove', 0, '');
+    dispatchPointer('pointerup', 0, '');
+    dispatchPointer('pointercancel', 0, '');
+
+    expect(handlers.pointermove).toHaveBeenCalledTimes(1);
+    expect(handlers.pointerup).toHaveBeenCalledTimes(1);
+    expect(handlers.pointercancel).toHaveBeenCalledTimes(1);
+    detach();
+  });
+
+  it('機器の種類を持つ別のポインタ（2 本目の指など）のイベントはハンドラへ渡さない', () => {
+    const handlers = makeHandlers();
+    const detach = attachDragSessionListeners(handlers, 1);
+
+    dispatchPointer('pointermove', 2, 'touch');
+    dispatchPointer('pointerup', 2, 'touch');
+    dispatchPointer('pointercancel', 2, 'touch');
+
+    expect(handlers.pointermove).not.toHaveBeenCalled();
+    expect(handlers.pointerup).not.toHaveBeenCalled();
+    expect(handlers.pointercancel).not.toHaveBeenCalled();
     detach();
   });
 
@@ -1361,5 +1417,259 @@ describe('attachDragSessionListeners', () => {
     expect(handlers.pointercancel).not.toHaveBeenCalled();
     expect(handlers.keydown).not.toHaveBeenCalled();
     expect(scroll).not.toHaveBeenCalled();
+  });
+});
+
+describe('createMovedOccurrenceFocusController', () => {
+  const VIEW_ROOT_SELECTOR = '[data-koyomi="timegrid"]';
+  const OLD_START = new Date('2026-07-15T01:00:00Z');
+  const NEW_START = new Date('2026-07-16T01:00:00Z');
+  const OLD_KEY = `e1@${OLD_START.toISOString()}`;
+  const NEW_KEY = `e1@${NEW_START.toISOString()}`;
+
+  /** 動かす対象のオカレンス（キーは `イベント ID@開始`）。 */
+  function makeMovingOccurrence(): EventOccurrence {
+    return { ...makeOccurrence(), key: OLD_KEY };
+  }
+
+  /** ビュールートと、その中の予定要素を追加・削除するヘルパを作る。 */
+  function mountView(): {
+    root: HTMLElement;
+    add: (key: string) => HTMLElement;
+    outside: HTMLButtonElement;
+  } {
+    const root = document.createElement('div');
+    root.setAttribute('data-koyomi', 'timegrid');
+    const outside = document.createElement('button');
+    document.body.append(root, outside);
+    const add = (key: string): HTMLElement => {
+      const element = document.createElement('div');
+      element.tabIndex = 0;
+      element.setAttribute('data-koyomi-occurrence', key);
+      root.appendChild(element);
+      return element;
+    };
+    return { root, add, outside };
+  }
+
+  /** `id` のイベントを表す最小限の `CalendarEvent`。 */
+  function eventOf(id: string): CalendarEvent {
+    return { id, title: '会議', start: '2026-07-15T10:00' };
+  }
+
+  afterEach(() => {
+    document.body.replaceChildren();
+  });
+
+  it('フォーカス中の予定を動かすと、次の consume で動かした後の要素へフォーカスが移る', () => {
+    const { add } = mountView();
+    const before = add(OLD_KEY);
+    before.focus();
+    const controller = createMovedOccurrenceFocusController();
+    const changes: EventChangeEntry[] = [{ before: eventOf('e1'), after: eventOf('e1') }];
+
+    const result = controller.track(
+      {
+        occurrence: makeMovingOccurrence(),
+        newStart: NEW_START,
+        viewRootSelector: VIEW_ROOT_SELECTOR,
+      },
+      () => changes,
+    );
+    // 再レンダー: キーが変わるため、元の要素は取り除かれて新しい要素が作られる
+    before.remove();
+    const after = add(NEW_KEY);
+    expect(document.activeElement).toBe(document.body);
+    controller.consume();
+
+    expect(result).toBe(changes);
+    expect(document.activeElement).toBe(after);
+  });
+
+  it('予定の内側の要素（リサイズハンドル等）にフォーカスがある場合も、動かした後の要素へフォーカスが移る', () => {
+    const { add } = mountView();
+    const before = add(OLD_KEY);
+    const inner = document.createElement('button');
+    before.appendChild(inner);
+    inner.focus();
+    const controller = createMovedOccurrenceFocusController();
+
+    controller.track(
+      {
+        occurrence: makeMovingOccurrence(),
+        newStart: NEW_START,
+        viewRootSelector: VIEW_ROOT_SELECTOR,
+      },
+      () => [{ before: eventOf('e1'), after: eventOf('e1') }],
+    );
+    before.remove();
+    const after = add(NEW_KEY);
+    controller.consume();
+
+    expect(document.activeElement).toBe(after);
+  });
+
+  it('変更で新しく作られたイベント（オーバーライド・分割後のシリーズ）の要素を、元のイベントの要素より優先する', () => {
+    const { add } = mountView();
+    const before = add(OLD_KEY);
+    before.focus();
+    const controller = createMovedOccurrenceFocusController();
+
+    controller.track(
+      {
+        occurrence: makeMovingOccurrence(),
+        newStart: NEW_START,
+        viewRootSelector: VIEW_ROOT_SELECTOR,
+      },
+      // マスターの変更（EXDATE の追加）と、オーバーライドの作成
+      () => [{ before: eventOf('e1'), after: eventOf('e1') }, { after: eventOf('override-1') }],
+    );
+    before.remove();
+    // 元のシリーズにも、動かした先と同じ開始のオカレンスがある
+    add(NEW_KEY);
+    const override = add(`override-1@${NEW_START.toISOString()}`);
+    controller.consume();
+
+    expect(document.activeElement).toBe(override);
+  });
+
+  it('対象の予定にフォーカスがなければ、変更後もフォーカスを動かさない', () => {
+    const { add, outside } = mountView();
+    const before = add(OLD_KEY);
+    outside.focus();
+    const controller = createMovedOccurrenceFocusController();
+
+    controller.track(
+      {
+        occurrence: makeMovingOccurrence(),
+        newStart: NEW_START,
+        viewRootSelector: VIEW_ROOT_SELECTOR,
+      },
+      () => [{ before: eventOf('e1'), after: eventOf('e1') }],
+    );
+    before.remove();
+    add(NEW_KEY);
+    controller.consume();
+
+    expect(document.activeElement).toBe(outside);
+  });
+
+  it('別の予定にフォーカスがある場合は、変更後もフォーカスを動かさない', () => {
+    const { add } = mountView();
+    const before = add(OLD_KEY);
+    const other = add('other@2026-07-15T03:00:00.000Z');
+    other.focus();
+    const controller = createMovedOccurrenceFocusController();
+
+    controller.track(
+      {
+        occurrence: makeMovingOccurrence(),
+        newStart: NEW_START,
+        viewRootSelector: VIEW_ROOT_SELECTOR,
+      },
+      () => [{ before: eventOf('e1'), after: eventOf('e1') }],
+    );
+    before.remove();
+    add(NEW_KEY);
+    controller.consume();
+
+    expect(document.activeElement).toBe(other);
+  });
+
+  it('変更の適用後に利用者側が別の要素へフォーカスを移していたら、そのフォーカスを奪わない', () => {
+    const { add, outside } = mountView();
+    const before = add(OLD_KEY);
+    before.focus();
+    const controller = createMovedOccurrenceFocusController();
+
+    controller.track(
+      {
+        occurrence: makeMovingOccurrence(),
+        newStart: NEW_START,
+        viewRootSelector: VIEW_ROOT_SELECTOR,
+      },
+      () => [{ before: eventOf('e1'), after: eventOf('e1') }],
+    );
+    // onEventChange でダイアログを開いてフォーカスを移した場合など
+    outside.focus();
+    before.remove();
+    add(NEW_KEY);
+    controller.consume();
+
+    expect(document.activeElement).toBe(outside);
+  });
+
+  it('動かした後の要素が見つからなければ何もせず、予約は 1 回で消える', () => {
+    const { add } = mountView();
+    const before = add(OLD_KEY);
+    before.focus();
+    const controller = createMovedOccurrenceFocusController();
+
+    controller.track(
+      {
+        occurrence: makeMovingOccurrence(),
+        newStart: NEW_START,
+        viewRootSelector: VIEW_ROOT_SELECTOR,
+      },
+      () => [{ before: eventOf('e1'), after: eventOf('e1') }],
+    );
+    // 表示範囲の外へ動いた場合など
+    before.remove();
+    controller.consume();
+    expect(document.activeElement).toBe(document.body);
+
+    // 後から同じキーの要素が現れても、消費済みの予約ではフォーカスを移さない
+    add(NEW_KEY);
+    controller.consume();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('適用が例外を投げた場合は例外をそのまま伝え、フォーカスの移動を予約しない', () => {
+    const { add } = mountView();
+    const before = add(OLD_KEY);
+    before.focus();
+    const controller = createMovedOccurrenceFocusController();
+
+    expect(() =>
+      controller.track(
+        {
+          occurrence: makeMovingOccurrence(),
+          newStart: NEW_START,
+          viewRootSelector: VIEW_ROOT_SELECTOR,
+        },
+        () => {
+          throw new Error('適用に失敗');
+        },
+      ),
+    ).toThrow('適用に失敗');
+    before.remove();
+    add(NEW_KEY);
+    controller.consume();
+
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('ビュールートが見つからない要素にフォーカスがある場合は、フォーカスの移動を予約しない', () => {
+    const stray = document.createElement('div');
+    stray.tabIndex = 0;
+    stray.setAttribute('data-koyomi-occurrence', OLD_KEY);
+    document.body.appendChild(stray);
+    stray.focus();
+    const controller = createMovedOccurrenceFocusController();
+
+    controller.track(
+      {
+        occurrence: makeMovingOccurrence(),
+        newStart: NEW_START,
+        viewRootSelector: VIEW_ROOT_SELECTOR,
+      },
+      () => [{ before: eventOf('e1'), after: eventOf('e1') }],
+    );
+    stray.remove();
+    const { add } = mountView();
+    add(NEW_KEY);
+    controller.consume();
+
+    expect(document.activeElement).toBe(document.body);
   });
 });

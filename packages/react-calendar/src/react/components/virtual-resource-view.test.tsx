@@ -1516,3 +1516,88 @@ describe('VirtualResourceView - イベント・リソース更新の反映', () 
     expect(container.querySelector('[data-testid="header-details"]')?.textContent).toBe('3階:2件');
   });
 });
+
+describe('VirtualResourceView - フォーカスの復元とビュー外のフォーカス', () => {
+  const events: CalendarEvent[] = [
+    { id: 'x', title: 'X', start: '2026-07-15T09:00', end: '2026-07-15T10:00', resourceId: 'r0' },
+    { id: 'y', title: 'Y', start: '2026-07-15T11:00', end: '2026-07-15T12:00', resourceId: 'r0' },
+  ];
+
+  /** 予定 `x` の要素を返す（無ければ例外）。 */
+  function elementOfX(container: HTMLElement): HTMLElement {
+    const element = container.querySelector<HTMLElement>('[data-koyomi-occurrence^="x@"]');
+    if (element === null) {
+      throw new Error('予定 x の要素が見つかりません');
+    }
+    return element;
+  }
+
+  it('フォーカス中の予定が削除された後、ビュー外の要素へ移したフォーカスは、同じ予定が戻っても奪わない', async () => {
+    const outside = document.createElement('input');
+    document.body.appendChild(outside);
+    try {
+      const sink: { current: UseCalendarResult | null } = { current: null };
+      const { container } = render(
+        <Harness resources={makeResources(3)} events={events} sink={sink} />,
+      );
+      act(() => {
+        elementOfX(container).focus();
+      });
+      // 要素が DOM から消えるときは blur が発火しない
+      await act(async () => {
+        sink.current?.api.setEvents(events.slice(1));
+      });
+      expect(document.activeElement).toBe(document.body);
+      act(() => {
+        outside.focus();
+      });
+
+      // 取り消しや再同期で同じ予定が戻る
+      await act(async () => {
+        sink.current?.api.setEvents(events);
+      });
+
+      expect(elementOfX(container)).toBeInTheDocument();
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it('フォーカス中の予定を矢印キーで動かした後は、動かした予定にフォーカスが残る', async () => {
+    const { container } = render(<Harness resources={makeResources(3)} events={events} />);
+    const element = elementOfX(container);
+    act(() => {
+      element.focus();
+    });
+
+    await act(async () => {
+      fireEvent.keyDown(element, { key: 'ArrowDown' });
+    });
+
+    const moved = elementOfX(container);
+    // 東京の 9:15 へ動く（キーが変わり、要素は作り直される）
+    expect(moved.getAttribute('data-koyomi-occurrence')).toBe('x@2026-07-15T00:15:00.000Z');
+    expect(document.activeElement).toBe(moved);
+  });
+
+  it('フォーカス中の予定が削除された後は、同じ予定が戻ってもフォーカスを移さない（body のまま）', async () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness resources={makeResources(3)} events={events} sink={sink} />,
+    );
+    act(() => {
+      elementOfX(container).focus();
+    });
+    await act(async () => {
+      sink.current?.api.setEvents(events.slice(1));
+    });
+
+    await act(async () => {
+      sink.current?.api.setEvents(events);
+    });
+
+    expect(elementOfX(container)).toBeInTheDocument();
+    expect(document.activeElement).toBe(document.body);
+  });
+});

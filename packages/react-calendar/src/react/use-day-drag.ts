@@ -62,6 +62,7 @@ import {
   createClickSuppression,
   createDefaultEvent,
   createDragPreviewWriter,
+  createMovedOccurrenceFocusController,
   createOccurrenceDeleteFocusController,
   createOverlapBlockerCache,
   type DragPreviewWriter,
@@ -345,6 +346,8 @@ export function useDayDrag(params: {
   const clickSuppressionRef = useRef(createClickSuppression());
   /** キーボード削除後のフォーカス復帰を管理するコントローラ（本フック内で使い回す）。 */
   const deleteFocusControllerRef = useRef(createOccurrenceDeleteFocusController());
+  /** フォーカス中の予定を動かした後、動かした予定へフォーカスを戻すコントローラ。 */
+  const movedFocusControllerRef = useRef(createMovedOccurrenceFocusController());
 
   // document に登録するリスナーは pointerdown 発火時点でクロージャとして
   // 生成されるため、常に最新の api / timeZone / callbacks を参照できるよう ref に保持する
@@ -377,11 +380,12 @@ export function useDayDrag(params: {
   // click 抑制の予約を、次のポインタ操作の開始時に解除する（無関係な click を巻き込まない）
   useEffect(() => clickSuppressionRef.current.attach(), []);
 
-  // キーボード削除確定後、DOM 更新完了後（再レンダー後）に一度だけフォーカス解決を試みる
-  // （`virtual-resource-view.tsx` の pinned フォーカス復元と同じ「無条件・毎レンダーの
-  // useLayoutEffect」パターン）。
+  // キーボード削除・予定を動かす変更の確定後、DOM 更新完了後（再レンダー後）に一度だけ
+  // フォーカス解決を試みる（`virtual-resource-view.tsx` の pinned フォーカス復元と同じ
+  // 「無条件・毎レンダーの useLayoutEffect」パターン）。
   useLayoutEffect(() => {
     deleteFocusControllerRef.current.consume();
+    movedFocusControllerRef.current.consume();
   });
 
   /**
@@ -552,6 +556,11 @@ export function useDayDrag(params: {
     const patchRange = occurrence.allDay
       ? allDayPatchRange(range, timeZoneRef.current)
       : { start: range.start, end: range.end };
+    const focusTarget = {
+      occurrence,
+      newStart: range.start,
+      viewRootSelector: DAY_DRAG_VIEW_ROOT_SELECTOR,
+    };
     if (occurrence.isRecurring) {
       const resolveRecurringScope = callbacksRef.current?.resolveRecurringScope;
       scope =
@@ -561,12 +570,17 @@ export function useDayDrag(params: {
       if (scope === null) {
         return;
       }
-      changes = apiRef.current.updateEvent(occurrence.eventId, patchRange, {
-        occurrenceStart: occurrence.originalStart,
-        scope,
-      });
+      const resolvedScope = scope;
+      changes = movedFocusControllerRef.current.track(focusTarget, () =>
+        apiRef.current.updateEvent(occurrence.eventId, patchRange, {
+          occurrenceStart: occurrence.originalStart,
+          scope: resolvedScope,
+        }),
+      );
     } else {
-      changes = apiRef.current.updateEvent(occurrence.eventId, patchRange);
+      changes = movedFocusControllerRef.current.track(focusTarget, () =>
+        apiRef.current.updateEvent(occurrence.eventId, patchRange),
+      );
     }
     callbacksRef.current?.onEventChange?.({
       occurrence,
@@ -631,6 +645,11 @@ export function useDayDrag(params: {
     }
     let scope: RecurringEditScope | null = null;
     let changes: readonly EventChangeEntry[];
+    const focusTarget = {
+      occurrence,
+      newStart: range.start,
+      viewRootSelector: DAY_DRAG_VIEW_ROOT_SELECTOR,
+    };
     if (occurrence.isRecurring) {
       const resolveRecurringScope = callbacksRef.current?.resolveRecurringScope;
       scope =
@@ -640,17 +659,22 @@ export function useDayDrag(params: {
       if (scope === null) {
         return;
       }
-      changes = apiRef.current.updateEvent(
-        occurrence.eventId,
-        { start: range.start, end: range.end, allDay: false },
-        { occurrenceStart: occurrence.originalStart, scope },
+      const resolvedScope = scope;
+      changes = movedFocusControllerRef.current.track(focusTarget, () =>
+        apiRef.current.updateEvent(
+          occurrence.eventId,
+          { start: range.start, end: range.end, allDay: false },
+          { occurrenceStart: occurrence.originalStart, scope: resolvedScope },
+        ),
       );
     } else {
-      changes = apiRef.current.updateEvent(occurrence.eventId, {
-        start: range.start,
-        end: range.end,
-        allDay: false,
-      });
+      changes = movedFocusControllerRef.current.track(focusTarget, () =>
+        apiRef.current.updateEvent(occurrence.eventId, {
+          start: range.start,
+          end: range.end,
+          allDay: false,
+        }),
+      );
     }
     callbacksRef.current?.onEventChange?.({
       occurrence,

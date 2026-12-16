@@ -65,6 +65,9 @@
  *   （3フックのキーボード作成の二重処理防止で共通）
  * - {@link createCreatedEventFocusController} — キーボード作成による既定即時作成の
  *   確定後、新規予定の要素へフォーカスを移す管理（3フック共通）
+ * - {@link createMovedOccurrenceFocusController} — フォーカス中の予定を動かす変更
+ *   （移動・リサイズ・終日 ⇔ 時間指定の変換・リソースや行の付け替え）の確定後、動かした
+ *   予定の要素へフォーカスを戻す管理（4フック共通。`use-day-drag.ts` を含む）
  *
  * 逆に、`startSession` 本体（`DragSession` の構造・pointermove 時の座標→日時変換や
  * レーン追従ロジック・`cancelSession`/`commitSession` の中身）は意図的に共通化して
@@ -77,6 +80,7 @@
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { type OverlapBlocker, occurrenceBlocksOverlap } from '../core/constraints';
 import { rangesOverlap } from '../core/date-utils';
+import { occurrenceKey } from '../core/expansion';
 import { assignedLaneIds, effectiveResourceIds } from '../core/resource-assignment';
 import {
   addDaysInZone,
@@ -95,6 +99,7 @@ import type {
   TimeZoneId,
 } from '../core/types';
 import { resourceIdFromLaneKey } from '../core/views/lane-key';
+import { isFocusLost } from './is-focus-lost';
 import type {
   CalendarInteractionCallbacks,
   EventChangeProposal,
@@ -638,26 +643,35 @@ export function pointerIdOf(event: object): number | undefined {
 }
 
 /**
- * 主ポインタでないポインタのイベント（マルチタッチで 2 本目以降に触れた指など）かを返す。
+ * 主ポインタでないポインタのイベント（マルチタッチで 2 本目以降に触れた指）かを返す。
  *
  * ドラッグ系フックは、主ポインタでない `pointerdown` ではセッションを始めない
  * （進行中のドラッグが 2 本目の指に置き換えられたり、指が触れただけで予定が作成されたり
- * しないようにする）。次のイベントは主ポインタとして扱う。
+ * しないようにする）。
+ *
+ * 主ポインタでないと判定するのは、機器の種類（`pointerType`）が `'touch'` で `isPrimary` が
+ * `false` のイベントだけ。次のイベントは `isPrimary` が `false` でも主ポインタとして扱う。
  *
  * - `isPrimary` を持たないイベント（`PointerEvent` を実装していない環境の `MouseEvent`）
- * - 機器の種類（`pointerType`）が空文字のイベント。初期化値を指定せずにスクリプトから
- *   合成した `PointerEvent`（テストコードの `fireEvent.pointerDown` 等）は `isPrimary` が
- *   既定値の `false` になるが、どの機器の何本目のポインタかを表してはいない。実際の
- *   2 本目以降の指は必ず機器の種類（`'touch'` 等）を持つ
+ * - 機器の種類がタッチ以外のイベント。マウスは常に主ポインタで、マウス・ペンのイベントの
+ *   `isPrimary` が `false` になるのは、`isPrimary` を指定せずにスクリプトから合成した
+ *   `PointerEvent`（テストコードの `fireEvent.pointerDown(element, { pointerType: 'mouse' })`
+ *   等。`isPrimary` の既定値は `false`）にほぼ限られる
+ * - 機器の種類が空文字のイベント（初期化値を指定せずに合成した `PointerEvent`）。
+ *   どの機器の何本目のポインタかを表していない
+ *
+ * タッチのイベントを合成する場合は、1 本目の指に `isPrimary: true` を指定する。
  *
  * @param event - ポインタイベント（React の合成イベントではなく `nativeEvent` を渡す）
- * @returns `isPrimary` が `false` で、機器の種類が空文字でないときだけ `true`
+ * @returns 機器の種類が `'touch'` で `isPrimary` が `false` のときだけ `true`
  */
 export function isNonPrimaryPointer(event: object): boolean {
-  if (!('isPrimary' in event) || event.isPrimary !== false) {
-    return false;
-  }
-  return !('pointerType' in event) || event.pointerType !== '';
+  return (
+    'isPrimary' in event &&
+    event.isPrimary === false &&
+    'pointerType' in event &&
+    event.pointerType === 'touch'
+  );
 }
 
 /** {@link attachDragSessionListeners} に渡すハンドラ集。 */
@@ -688,9 +702,13 @@ export interface DragSessionListenerHandlers {
  *
  * `pointerId` を渡すと、別のポインタの pointermove / pointerup / pointercancel を
  * ハンドラへ渡さない（マルチタッチで、ドラッグしていない指の動きや離れた位置で
- * セッションが更新・確定・キャンセルされないようにする）。`pointerId` を持たない
- * イベント（{@link pointerIdOf} が `undefined` を返すもの）は、セッションのポインタの
- * ものとして扱う。keydown と scroll はポインタに依存しないため常にハンドラへ渡す。
+ * セッションが更新・確定・キャンセルされないようにする）。どのポインタのものか
+ * 識別できないイベントは、セッションのポインタのものとして扱う。識別できないのは、
+ * `pointerId` を持たないイベント（{@link pointerIdOf} が `undefined` を返すもの）と、
+ * 機器の種類（`pointerType`）が空文字のイベント（初期化値を指定せずにスクリプトから
+ * 合成した `PointerEvent`。`pointerId` は既定値の `0` になり、`pointerdown` にだけ
+ * `pointerId` を指定したテストコードの move / up がこれに当たる）。
+ * keydown と scroll はポインタに依存しないため常にハンドラへ渡す。
  *
  * scroll はバブルしないため、キャプチャフェーズで受けて文書内のどの要素の
  * スクロールにも反応できるようにする。
@@ -707,7 +725,12 @@ export function attachDragSessionListeners(
   /** セッションを始めたポインタのイベントか（識別できないイベントは同じポインタとみなす）。 */
   const isSessionPointer = (event: Event): boolean => {
     const eventPointerId = pointerIdOf(event);
-    return pointerId === undefined || eventPointerId === undefined || eventPointerId === pointerId;
+    return (
+      pointerId === undefined ||
+      eventPointerId === undefined ||
+      eventPointerId === pointerId ||
+      ('pointerType' in event && event.pointerType === '')
+    );
   };
   const handlePointerMove = (event: MouseEvent): void => {
     if (isSessionPointer(event)) {
@@ -1154,6 +1177,139 @@ export function createCreatedEventFocusController(): CreatedEventFocusController
       findOccurrenceElementByKey(context.viewRoot, context.occurrenceKey)?.focus({
         preventScroll: true,
       });
+    },
+  };
+}
+
+/**
+ * 予定を動かす変更の確定後、動かした予定の要素へフォーカスを戻すために、変更の適用時に
+ * 記録しておく情報（{@link createMovedOccurrenceFocusController} 内部専用）。
+ */
+interface MovedOccurrenceFocusContext {
+  /** 変更前にフォーカスを持っていた予定要素が属するビューのルート要素。 */
+  readonly viewRoot: Element;
+  /** 動かした後の予定要素を探すためのオカレンスキーの候補（優先順）。 */
+  readonly occurrenceKeys: readonly string[];
+}
+
+/** {@link createMovedOccurrenceFocusController} が返すコントローラ。 */
+export interface MovedOccurrenceFocusController {
+  /**
+   * 予定を動かす変更を `apply` で適用する。適用の直前にフォーカスが対象オカレンスの要素
+   * （またはその内側）にあれば、次の再レンダー（DOM 更新）後に一度だけ、動かした後の要素へ
+   * フォーカスを戻すよう予約する。
+   *
+   * @param params.occurrence - 動かす対象のオカレンス（変更前）
+   * @param params.newStart - 変更後のオカレンスの開始（絶対時刻）
+   * @param params.viewRootSelector - ビュールート要素を特定するセレクタ（呼び出し元のビューの
+   *   `data-koyomi` 属性値。複数候補がある場合はカンマ区切り）
+   * @param apply - 変更を適用して `changes`（`api.updateEvent` の戻り値）を返す関数。
+   *   同期的に 1 回だけ呼ばれる。例外を投げた場合はそのまま伝わり、予約は行わない
+   * @returns `apply` の戻り値
+   */
+  track(
+    params: { occurrence: EventOccurrence; newStart: Date; viewRootSelector: string },
+    apply: () => readonly EventChangeEntry[],
+  ): readonly EventChangeEntry[];
+  /**
+   * 予約されたフォーカス移動を消費する。呼び出し元フックの、依存配列なし（＝毎レンダー
+   * 実行される）の `useLayoutEffect` から呼ぶこと
+   * （{@link OccurrenceDeleteFocusController.consume} と同じパターン）。予約がなければ
+   * 何もしない。動かした後の要素が見つからない場合（表示範囲の外へ動いた場合等）と、
+   * 予約後にフォーカスが別の要素へ移っていた場合は、フォーカスを移さない。
+   */
+  consume(): void;
+}
+
+/**
+ * フォーカスが `occurrenceKey` の予定要素（またはその内側）にあれば、その要素が属する
+ * ビューのルート要素を返す。なければ `null`
+ * （{@link createMovedOccurrenceFocusController} 内部専用）。
+ */
+function focusedOccurrenceViewRoot(key: string, viewRootSelector: string): Element | null {
+  const element = document.activeElement?.closest('[data-koyomi-occurrence]') ?? null;
+  if (element === null || element.getAttribute('data-koyomi-occurrence') !== key) {
+    return null;
+  }
+  return element.closest(viewRootSelector);
+}
+
+/**
+ * 動かした後のオカレンスのキーの候補を、優先順に返す
+ * （{@link createMovedOccurrenceFocusController} 内部専用）。
+ *
+ * 動かした後のオカレンスがどのイベントに属するかは、適用したスコープで変わる
+ * （単発・`'all'` は元のイベント、`'this'` は新しく作られたオーバーライド、
+ * `'thisAndFollowing'` は分割で作られた新しいシリーズ）。`changes` から候補を集め、
+ * 新しく作られたイベント → 元のイベント → そのほかの変更されたイベントの順に並べる
+ * （新しいシリーズを元のシリーズの別のオカレンスと同じ日時へ動かした場合に、
+ * 元のシリーズ側の要素を選ばないようにする）。
+ */
+function movedOccurrenceKeys(
+  eventId: CalendarEvent['id'],
+  changes: readonly EventChangeEntry[],
+  newStart: Date,
+): string[] {
+  const created: CalendarEvent['id'][] = [];
+  const changed: CalendarEvent['id'][] = [];
+  for (const entry of changes) {
+    if (entry.after !== undefined) {
+      (entry.before === undefined ? created : changed).push(entry.after.id);
+    }
+  }
+  const ids = new Set([...created, eventId, ...changed]);
+  return Array.from(ids, (id) => occurrenceKey(id, newStart));
+}
+
+/**
+ * フォーカス中の予定を動かす変更（移動・リサイズ・終日 ⇔ 時間指定の変換・リソースや行の
+ * 付け替え）の確定後、動かした予定の要素へフォーカスを戻す管理を行うコントローラを作る。
+ *
+ * 予定要素の React の key はオカレンスキー（イベント ID と開始）で、所属する列・行・週も
+ * 親要素として現れるため、予定を動かすと元の要素は取り除かれて新しい要素が作られる。
+ * フォーカスを持っていた要素が取り除かれると、ブラウザはフォーカスを `body` へ戻すので、
+ * そのままでは続けてキーボードで操作できない。
+ *
+ * 4 つのドラッグ系フックが `useRef(createMovedOccurrenceFocusController())` で 1 つ保持し、
+ * キーボード・ポインタのどちらの経路でも、`api.updateEvent` の呼び出しを
+ * {@link MovedOccurrenceFocusController.track} で包む。
+ *
+ * @returns 空のコントローラ（未予約の状態）
+ */
+export function createMovedOccurrenceFocusController(): MovedOccurrenceFocusController {
+  let pending: MovedOccurrenceFocusContext | null = null;
+  return {
+    track(params, apply): readonly EventChangeEntry[] {
+      const { occurrence, newStart, viewRootSelector } = params;
+      const viewRoot = focusedOccurrenceViewRoot(occurrence.key, viewRootSelector);
+      const changes = apply();
+      if (viewRoot !== null) {
+        pending = {
+          viewRoot,
+          occurrenceKeys: movedOccurrenceKeys(occurrence.eventId, changes, newStart),
+        };
+      }
+      return changes;
+    },
+    consume(): void {
+      if (pending === null) {
+        return;
+      }
+      const context = pending;
+      pending = null;
+      // 戻すのは、要素の作り直しでフォーカスが失われた場合だけ。要素がそのまま残って
+      // フォーカスを保っている場合（開始が変わらないリサイズ等）は何もする必要がなく、
+      // 利用者側が別の要素へ移したフォーカス（onEventChange で開いたダイアログ等）は奪わない
+      if (!isFocusLost()) {
+        return;
+      }
+      for (const key of context.occurrenceKeys) {
+        const element = findOccurrenceElementByKey(context.viewRoot, key);
+        if (element !== null) {
+          element.focus({ preventScroll: true });
+          return;
+        }
+      }
     },
   };
 }
