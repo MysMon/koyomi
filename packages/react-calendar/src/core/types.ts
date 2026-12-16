@@ -1465,6 +1465,11 @@ export interface CalendarApi {
   createEvent(input: CalendarEventInput): CalendarEvent;
   /**
    * イベントを更新する。
+   *
+   * 時間指定のイベントに `{ allDay: true }` だけを指定した場合（`start` / `end` を含まない
+   * `patch`）は、`start` / `end` も、時間指定の範囲がかかっていた日をすべて含む終日の範囲へ
+   * 書き換える（イベントのタイムゾーンにおける日付。終了がちょうど 0:00 なら、その日は含まない）。
+   *
    * @param id - 対象イベントの ID
    * @param patch - 変更内容
    * @param target - 繰り返しイベントの場合の対象オカレンスと適用範囲。

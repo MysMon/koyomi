@@ -10,7 +10,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { expandRecurrence } from './recurrence';
-import { shiftRRule } from './rrule-shift';
+import { planSeriesMove, type SeriesMove, shiftRRule } from './rrule-shift';
 
 /** 現地日時の文字列を「UTC 成分が現地時刻の成分と一致する Date」にする。 */
 function wall(text: string): Date {
@@ -358,11 +358,11 @@ describe('shiftRRule', () => {
       ).toBe('FREQ=DAILY;BYHOUR=9,15');
     });
 
-    it('対象オカレンスの時刻と一致しない単一値は変更しない', () => {
-      const rrule = 'FREQ=DAILY;BYHOUR=8';
-      expect(shiftRRule(rrule, wall('2026-07-03T09:00:00'), wall('2026-07-03T10:00:00'))).toBe(
-        rrule,
-      );
+    it('対象の時刻が単一値と一致しない（ルール外の臨時回を動かす） → ルールのオカレンスの時刻から同じだけ動かす', () => {
+      // ルールのオカレンスは 8:00。対象（9:00 の臨時回）を 1 時間後ろへ動かすと、ルールは 9:00 になる
+      expect(
+        shiftRRule('FREQ=DAILY;BYHOUR=8', wall('2026-07-03T09:00:00'), wall('2026-07-03T10:00:00')),
+      ).toBe('FREQ=DAILY;BYHOUR=9');
     });
 
     it('DAILY 以上の頻度で複数値の BYHOUR の時が変わる移動は、ルールを変えない', () => {
@@ -454,6 +454,56 @@ describe('shiftRRule', () => {
     });
   });
 
+  describe('対象とルールのオカレンスで時刻が異なる場合', () => {
+    it('ルールのオカレンスだけが日をまたぐ移動 → 対象が同じ日の中で動いても曜日を回す', () => {
+      // ルールのオカレンスは 23:00（起点の時刻）。対象は 10:00 の臨時回で、2 時間後ろへ動かす
+      expect(
+        shiftRRule(
+          'FREQ=WEEKLY;BYDAY=MO,WE',
+          wall('2026-07-09T10:00:00'),
+          wall('2026-07-09T12:00:00'),
+          wall('2026-07-06T23:00:00'),
+        ),
+      ).toBe('FREQ=WEEKLY;BYDAY=TU,TH');
+    });
+
+    it('対象だけが日をまたぐ移動 → ルールのオカレンスが同じ日の中で動くなら曜日を回さない', () => {
+      // ルールのオカレンスは 9:00。対象は 23:00 の臨時回で、翌日の 1:00 へ動かす
+      const rrule = 'FREQ=WEEKLY;BYDAY=MO,WE';
+      expect(
+        shiftRRule(
+          rrule,
+          wall('2026-07-09T23:00:00'),
+          wall('2026-07-10T01:00:00'),
+          wall('2026-07-06T09:00:00'),
+        ),
+      ).toBe(rrule);
+    });
+
+    it('起点の時刻が BYHOUR と一致しない → BYHOUR の時刻から同じだけ動かす', () => {
+      expect(
+        shiftRRule(
+          'FREQ=WEEKLY;BYHOUR=22;COUNT=3',
+          wall('2026-07-13T22:00:00'),
+          wall('2026-07-14T00:00:00'),
+          wall('2026-07-06T21:00:00'),
+        ),
+      ).toBe('FREQ=WEEKLY;BYHOUR=0;COUNT=3');
+    });
+
+    it('MONTHLY の BYMONTHDAY で、ルールのオカレンスが同じ日の中で動く → 日は変えず UNTIL だけ動かす', () => {
+      // ルールのオカレンスは毎月 3 日 9:00。対象は 7/9 23:00 の臨時回で、翌日の 1:00 へ動かす
+      expect(
+        shiftRRule(
+          'FREQ=MONTHLY;BYMONTHDAY=3;UNTIL=20261003T090000Z',
+          wall('2026-07-09T23:00:00'),
+          wall('2026-07-10T01:00:00'),
+          wall('2026-07-03T09:00:00'),
+        ),
+      ).toBe('FREQ=MONTHLY;BYMONTHDAY=3;UNTIL=20261003T110000Z');
+    });
+  });
+
   describe('解釈できない入力', () => {
     it.each(['BYDAY=MO', 'FREQ=FORTNIGHTLY;BYDAY=MO', 'FREQ=WEEKLY;BYDAY=XX'])(
       '%s は例外を投げず、そのまま返す',
@@ -463,5 +513,300 @@ describe('shiftRRule', () => {
         );
       },
     );
+  });
+});
+
+describe('planSeriesMove', () => {
+  /** `mapLocal` の結果を現地日時の ISO 文字列（秒まで）で返す。 */
+  function mapped(move: SeriesMove, text: string): string {
+    return move.mapLocal(wall(text)).toISOString().slice(0, 19);
+  }
+
+  /** `mapStart` の結果を現地日時の ISO 文字列（秒まで）で返す。 */
+  function mappedStart(move: SeriesMove, text: string): string {
+    return move.mapStart(wall(text)).toISOString().slice(0, 19);
+  }
+
+  describe('月・年単位の位置を持たないルール', () => {
+    it('どの日時値も、対象オカレンスと同じ現地時刻差だけ動く', () => {
+      const move = planSeriesMove({
+        rrule: 'FREQ=WEEKLY;BYDAY=MO',
+        from: wall('2026-07-13T09:00:00'),
+        to: wall('2026-07-14T10:30:00'),
+        seriesStart: wall('2026-07-06T09:00:00'),
+      });
+      expect(mapped(move, '2026-07-31T23:00:00')).toBe('2026-08-02T00:30:00');
+      expect(mappedStart(move, '2026-07-06T09:00:00')).toBe('2026-07-07T10:30:00');
+    });
+
+    it('ルールのないシリーズ（rrule 省略）も同じ現地時刻差だけ動く', () => {
+      const move = planSeriesMove({
+        from: wall('2026-07-13T09:00:00'),
+        to: wall('2026-07-12T08:00:00'),
+      });
+      expect(mapped(move, '2026-07-01T00:30:00')).toBe('2026-06-29T23:30:00');
+    });
+
+    it('時刻を落とす移動（dropTime） → 各値は「その値の日付 + 動かした日数」の 0:00 になる', () => {
+      const move = planSeriesMove({
+        rrule: 'FREQ=DAILY',
+        from: wall('2026-07-03T09:00:00'),
+        to: wall('2026-07-05T00:00:00'),
+        seriesStart: wall('2026-07-01T09:00:00'),
+        dropTime: true,
+      });
+      // 対象より早い時刻の値も、前日へずれずにその日の日付のまま動く
+      expect(mapped(move, '2026-07-08T06:00:00')).toBe('2026-07-10T00:00:00');
+      expect(mapped(move, '2026-07-08T23:00:00')).toBe('2026-07-10T00:00:00');
+    });
+
+    it('時刻を落とす移動の UNTIL → ルールのオカレンスの時刻を基準に動き、最後の日が残る', () => {
+      // ルールのオカレンスは 9:00。対象は 15:00 の臨時回
+      const move = planSeriesMove({
+        rrule: 'FREQ=DAILY;UNTIL=20260705T090000Z',
+        from: wall('2026-07-03T15:00:00'),
+        to: wall('2026-07-03T00:00:00'),
+        seriesStart: wall('2026-07-01T09:00:00'),
+        dropTime: true,
+      });
+      expect(move.shiftRule('FREQ=DAILY;UNTIL=20260705T090000Z')).toBe(
+        'FREQ=DAILY;UNTIL=20260705T000000Z',
+      );
+    });
+
+    it('月・年単位でも対応しない形（BYSETPOS）は、同じ現地時刻差だけ動かす', () => {
+      const move = planSeriesMove({
+        rrule: 'FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1',
+        from: wall('2026-07-31T09:00:00'),
+        to: wall('2026-08-03T09:00:00'),
+        seriesStart: wall('2026-06-30T09:00:00'),
+      });
+      expect(mapped(move, '2026-06-30T09:00:00')).toBe('2026-07-03T09:00:00');
+    });
+
+    it('対象が月内の位置に一致しない（ルール外の臨時回） → 同じ現地時刻差だけ動かす', () => {
+      const move = planSeriesMove({
+        rrule: 'FREQ=MONTHLY;BYMONTHDAY=3',
+        from: wall('2026-07-09T09:00:00'),
+        to: wall('2026-08-20T09:00:00'),
+        seriesStart: wall('2026-02-03T09:00:00'),
+      });
+      expect(mapped(move, '2026-04-03T09:00:00')).toBe('2026-05-15T09:00:00');
+    });
+  });
+
+  describe('MONTHLY の「毎月 n 日」', () => {
+    // 3/3 のオカレンスを 2/25 へ動かす（1 か月前の 25 日）
+    const rrule = 'FREQ=MONTHLY;BYMONTHDAY=3;COUNT=5';
+    const move = planSeriesMove({
+      rrule,
+      from: wall('2026-03-03T10:00:00'),
+      to: wall('2026-02-25T10:30:00'),
+      seriesStart: wall('2026-02-03T10:00:00'),
+    });
+
+    it('位置に一致する日付 → 動かした月数だけ先（前）の月の、新しい日になる', () => {
+      expect(mapped(move, '2026-04-03T10:00:00')).toBe('2026-03-25T10:30:00');
+      expect(mappedStart(move, '2026-02-03T10:00:00')).toBe('2026-01-25T10:30:00');
+    });
+
+    it('位置に一致しない日付 → 動かした月数だけ先（前）の月の、日の差だけ動かした日になる', () => {
+      expect(mapped(move, '2026-04-05T10:00:00')).toBe('2026-03-27T10:30:00');
+    });
+
+    it('日の差だけ動かした日がその月にない → 月の中へ収める', () => {
+      // 3/20 → 2 月の「20 + 22 日」は存在しないので 2/28
+      expect(mapped(move, '2026-03-20T10:00:00')).toBe('2026-02-28T10:30:00');
+    });
+
+    it('時刻の差は日付を写した後に足す（日をまたぐ繰り上がりを含む）', () => {
+      expect(mapped(move, '2026-04-05T23:45:00')).toBe('2026-03-28T00:15:00');
+    });
+
+    it('BYMONTHDAY を新しい日に書き換える', () => {
+      expect(move.shiftRule(rrule)).toBe('FREQ=MONTHLY;BYMONTHDAY=25;COUNT=5');
+    });
+
+    it('同じ月の中の移動で、どの月にも新しい日がある → 同じ現地時刻差だけ動かした結果と一致する', () => {
+      const inMonth = planSeriesMove({
+        rrule,
+        from: wall('2026-03-03T10:00:00'),
+        to: wall('2026-03-25T11:00:00'),
+        seriesStart: wall('2026-02-03T10:00:00'),
+      });
+      const delta = wall('2026-03-25T11:00:00').getTime() - wall('2026-03-03T10:00:00').getTime();
+      for (const text of ['2026-02-03T10:00:00', '2026-04-03T10:00:00', '2026-05-06T08:00:00']) {
+        expect(inMonth.mapLocal(wall(text)).getTime()).toBe(wall(text).getTime() + delta);
+      }
+    });
+  });
+
+  describe('対象が月内の位置の日にあり、時刻だけがルールのオカレンスと異なる場合', () => {
+    // ルールのオカレンスは毎月 3 日 10:00。対象は 3/3 15:00 の臨時回
+    const rrule = 'FREQ=MONTHLY;BYMONTHDAY=3';
+    const seriesStart = wall('2026-02-03T10:00:00');
+
+    it('ルールのオカレンスが日をまたがずに動く → 月数と月内の位置で動かす', () => {
+      // 1 か月後の 5 日へ、時刻は 1 時間後ろへ（ルールのオカレンスは 10:00 → 11:00）
+      const move = planSeriesMove({
+        rrule,
+        from: wall('2026-03-03T15:00:00'),
+        to: wall('2026-04-05T16:00:00'),
+        seriesStart,
+      });
+      expect(mapped(move, '2026-04-03T10:00:00')).toBe('2026-05-05T11:00:00');
+      expect(move.shiftRule(rrule)).toBe('FREQ=MONTHLY;BYMONTHDAY=5');
+    });
+
+    it('ルールのオカレンスが日をまたいで動く → 同じ現地時刻差だけ動かし、日は書き換えない', () => {
+      // 対象を 14 時間前（同じ日の 1:00）へ動かすと、ルールのオカレンス（10:00）は前日の 20:00 になる
+      const move = planSeriesMove({
+        rrule,
+        from: wall('2026-03-03T15:00:00'),
+        to: wall('2026-03-03T01:00:00'),
+        seriesStart,
+      });
+      expect(mapped(move, '2026-04-03T10:00:00')).toBe('2026-04-02T20:00:00');
+      expect(move.shiftRule(rrule)).toBe(rrule);
+    });
+  });
+
+  describe('BY* を持たない MONTHLY / YEARLY（位置は起点の日・月日）', () => {
+    it('MONTHLY → 起点の日を位置として、月数と新しい日で動かす', () => {
+      const move = planSeriesMove({
+        rrule: 'FREQ=MONTHLY',
+        from: wall('2026-03-03T10:00:00'),
+        to: wall('2026-04-20T10:00:00'),
+        seriesStart: wall('2026-02-03T10:00:00'),
+      });
+      expect(mappedStart(move, '2026-02-03T10:00:00')).toBe('2026-03-20T10:00:00');
+      expect(mapped(move, '2026-05-03T10:00:00')).toBe('2026-06-20T10:00:00');
+      expect(move.shiftRule('FREQ=MONTHLY')).toBe('FREQ=MONTHLY');
+    });
+
+    it('YEARLY → 起点の月日を位置として、年をまたぐ月数でも動かす', () => {
+      const move = planSeriesMove({
+        rrule: 'FREQ=YEARLY',
+        from: wall('2027-12-20T10:00:00'),
+        to: wall('2028-01-05T10:00:00'),
+        seriesStart: wall('2026-12-20T10:00:00'),
+      });
+      expect(mappedStart(move, '2026-12-20T10:00:00')).toBe('2027-01-05T10:00:00');
+      expect(mapped(move, '2029-12-20T10:00:00')).toBe('2030-01-05T10:00:00');
+    });
+
+    it('YEARLY の BYMONTH + BYMONTHDAY → 月日を書き換え、位置に一致する値を新しい月日へ動かす', () => {
+      const rrule = 'FREQ=YEARLY;BYMONTH=7;BYMONTHDAY=15';
+      const move = planSeriesMove({
+        rrule,
+        from: wall('2027-07-15T09:00:00'),
+        to: wall('2027-08-02T09:00:00'),
+        seriesStart: wall('2026-07-15T09:00:00'),
+      });
+      expect(move.shiftRule(rrule)).toBe('FREQ=YEARLY;BYMONTH=8;BYMONTHDAY=2');
+      expect(mappedStart(move, '2026-07-15T09:00:00')).toBe('2026-08-02T09:00:00');
+      expect(mapped(move, '2028-07-15T09:00:00')).toBe('2028-08-02T09:00:00');
+    });
+  });
+
+  describe('MONTHLY の「毎月第 n ○曜日」', () => {
+    // 第 2 火曜（7/14）を第 3 木曜（7/16）へ動かす
+    const rrule = 'FREQ=MONTHLY;BYDAY=2TU;COUNT=4';
+    const move = planSeriesMove({
+      rrule,
+      from: wall('2026-07-14T10:00:00'),
+      to: wall('2026-07-16T10:00:00'),
+      seriesStart: wall('2026-06-09T10:00:00'),
+    });
+
+    it('位置に一致する日付 → その月の新しい第 n ○曜日になる（日の差は月によって異なる）', () => {
+      expect(mappedStart(move, '2026-06-09T10:00:00')).toBe('2026-06-18T10:00:00');
+      expect(mapped(move, '2026-08-11T10:00:00')).toBe('2026-08-20T10:00:00');
+      expect(mapped(move, '2026-09-08T10:00:00')).toBe('2026-09-17T10:00:00');
+    });
+
+    it('位置に一致しない日付 → 対象オカレンスの日の差だけ動かす', () => {
+      expect(mapped(move, '2026-08-12T10:00:00')).toBe('2026-08-14T10:00:00');
+    });
+
+    it('UNTIL → 動かした後も同じオカレンスまでを含む', () => {
+      // 8/11（第 2 火曜）の翌日までを含む UNTIL。8 月の新しいオカレンスは 8/20
+      const until = 'FREQ=MONTHLY;BYDAY=2TU;UNTIL=20260812T100000Z';
+      const shifted = move.shiftRule(until);
+      expect(expandInUtc(shifted, wall('2026-06-18T10:00:00'), 200)).toEqual([
+        '2026-06-18T10:00:00.000Z',
+        '2026-07-16T10:00:00.000Z',
+        '2026-08-20T10:00:00.000Z',
+      ]);
+    });
+
+    it('次のオカレンスの前日を指す UNTIL → 動かした後も次のオカレンスを含まない', () => {
+      // 9/8（第 2 火曜）の前日まで。動かした後の 9 月のオカレンス（9/17）は含まない
+      const until = 'FREQ=MONTHLY;BYDAY=2TU;UNTIL=20260907T100000Z';
+      const shifted = move.shiftRule(until);
+      expect(expandInUtc(shifted, wall('2026-06-18T10:00:00'), 200)).toEqual([
+        '2026-06-18T10:00:00.000Z',
+        '2026-07-16T10:00:00.000Z',
+        '2026-08-20T10:00:00.000Z',
+      ]);
+    });
+  });
+
+  describe('新しい位置の日がない月', () => {
+    it('31 日のない月の値 → その月の末日になる', () => {
+      const move = planSeriesMove({
+        rrule: 'FREQ=MONTHLY;BYMONTHDAY=3',
+        from: wall('2026-03-03T10:00:00'),
+        to: wall('2026-03-31T10:00:00'),
+        seriesStart: wall('2026-01-03T10:00:00'),
+      });
+      expect(mapped(move, '2026-04-03T10:00:00')).toBe('2026-04-30T10:00:00');
+      expect(mapped(move, '2026-02-03T10:00:00')).toBe('2026-02-28T10:00:00');
+    });
+
+    it('起点の月に新しい日がない → INTERVAL か月ずつ先の、その日がある月へ進める', () => {
+      const move = planSeriesMove({
+        rrule: 'FREQ=MONTHLY',
+        from: wall('2026-03-03T10:00:00'),
+        to: wall('2026-03-31T10:00:00'),
+        seriesStart: wall('2026-02-03T10:00:00'),
+      });
+      expect(mappedStart(move, '2026-02-03T10:00:00')).toBe('2026-03-31T10:00:00');
+
+      const everyTwoMonths = planSeriesMove({
+        rrule: 'FREQ=MONTHLY;INTERVAL=2',
+        from: wall('2026-06-03T10:00:00'),
+        to: wall('2026-06-30T10:00:00'),
+        seriesStart: wall('2026-02-03T10:00:00'),
+      });
+      // 2 月には 30 日がないため、2 か月先の 4/30 へ進める
+      expect(mappedStart(everyTwoMonths, '2026-02-03T10:00:00')).toBe('2026-04-30T10:00:00');
+    });
+
+    it('第 5 ○曜日のない月 → 値は末日になり、起点はその曜日がある月へ進める', () => {
+      // 10/1（第 1 木曜）を 10/29（第 5 木曜）へ動かす。8 月・9 月には第 5 木曜がない
+      const rrule = 'FREQ=MONTHLY;BYDAY=1TH;COUNT=4';
+      const move = planSeriesMove({
+        rrule,
+        from: wall('2026-10-01T10:00:00'),
+        to: wall('2026-10-29T10:00:00'),
+        seriesStart: wall('2026-08-06T10:00:00'),
+      });
+      expect(move.shiftRule(rrule)).toBe('FREQ=MONTHLY;BYDAY=5TH;COUNT=4');
+      expect(mapped(move, '2026-09-03T10:00:00')).toBe('2026-09-30T10:00:00');
+      expect(mappedStart(move, '2026-08-06T10:00:00')).toBe('2026-10-29T10:00:00');
+    });
+
+    it('2 月 29 日への移動（YEARLY） → 起点は INTERVAL 年ずつ先の、うるう年へ進める', () => {
+      const move = planSeriesMove({
+        rrule: 'FREQ=YEARLY',
+        from: wall('2028-03-01T10:00:00'),
+        to: wall('2028-02-29T10:00:00'),
+        seriesStart: wall('2025-03-01T10:00:00'),
+      });
+      expect(mappedStart(move, '2025-03-01T10:00:00')).toBe('2028-02-29T10:00:00');
+      // 起点以外の値は、うるう年でなければ 2 月の末日になる
+      expect(mapped(move, '2026-03-01T10:00:00')).toBe('2026-02-28T10:00:00');
+    });
   });
 });
