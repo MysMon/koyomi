@@ -475,7 +475,7 @@ resolveMessageCatalog('fr', undefined, 'en').toolbar.today; // => 'Today'（'fr'
 
 ### messages prop での部分上書き
 
-`CalendarProvider` の `messages` prop（`MessageCatalogOverrides` 型）は、`MessageCatalog` の各グループ（`common` / `toolbar` / `list` / `month` / `multiMonth` / `resource` / `timeline` / `year` / `announcer` / `recurrenceEditor`）単位で既定カタログに浅くマージされます。グループ自体を省略すればそのグループ全体が既定のまま、グループの一部のリーフだけを指定すればそのリーフだけが差し替わります。
+`CalendarProvider` の `messages` prop（`MessageCatalogOverrides` 型）は、`MessageCatalog` の各グループ（`common` / `toolbar` / `list` / `month` / `multiMonth` / `resource` / `timeline` / `year` / `announcer` / `recurrenceEditor`）単位で既定カタログに浅くマージされます。グループ自体を省略すればそのグループ全体が既定のまま、グループの一部のリーフだけを指定すればそのリーフだけが差し替わります。値が `undefined` のリーフは指定していないものとして扱われ、既定の文言のままになります。
 
 ```tsx
 import { CalendarProvider, CalendarView, Toolbar, useCalendar } from '@koyomi-cal/react';

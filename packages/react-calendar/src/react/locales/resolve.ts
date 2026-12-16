@@ -32,9 +32,21 @@ function languageSubtag(locale: string): string {
  * `base` の 1 グループへ `override` を浅くマージする。
  * `override` が省略されたグループは `base` のグループをそのまま返す
  * （新しいオブジェクトを作らず参照を維持し、下流の不要な再計算を避ける）。
+ * 値が `undefined` のリーフは未指定として扱い、`base` の値を残す。
  */
 function mergeGroup<Group>(base: Group, override: Partial<Group> | undefined): Group {
-  return override === undefined ? base : { ...base, ...override };
+  if (override === undefined) {
+    return base;
+  }
+  const merged = { ...base };
+  for (const key in override) {
+    const value = override[key];
+    // 型の上では現れないが、利用側の型設定や JavaScript からは undefined が明示されうる
+    if (Object.hasOwn(override, key) && value !== undefined) {
+      merged[key] = value;
+    }
+  }
+  return merged;
 }
 
 /**
@@ -44,7 +56,8 @@ function mergeGroup<Group>(base: Group, override: Partial<Group> | undefined): G
  * `MessageCatalog` は 2 階層固定（グループ→リーフ）のため、グループ単位で
  * `{ ...base[group], ...overrides[group] }` を繰り返すだけで型安全に部分適用できる。
  * `overrides` に含まれないグループ・リーフは `base` の値をそのまま使う
- * （グループ自体を省略した場合は参照も維持する）。
+ * （グループ自体を省略した場合は参照も維持する）。値が `undefined` のリーフも
+ * 含まれないものとして扱う。
  *
  * `base` には同梱の {@link jaMessages} / {@link enMessages} に限らず、任意の
  * 完全なカタログを渡せる。既存の言語に近いカタログを追加したい場合、この関数で

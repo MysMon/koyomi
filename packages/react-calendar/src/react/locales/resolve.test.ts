@@ -118,6 +118,42 @@ describe('createMessageCatalog', () => {
     expect(resolved.month.overflow(1)).toBe(jaMessages.month.overflow(1));
   });
 
+  describe('値が undefined のリーフを含む overrides', () => {
+    /**
+     * `exactOptionalPropertyTypes` を使わない TypeScript や JavaScript の利用側が書ける
+     * 「任意の値をそのまま渡した」形の overrides を作る。
+     */
+    function looseOverrides(value: unknown): MessageCatalogOverrides {
+      // このライブラリの型設定では書けない形（明示的な undefined）を再現するためのキャスト
+      return value as MessageCatalogOverrides;
+    }
+
+    it('文字列のリーフが undefined なら base の文言を使う', () => {
+      const resolved = createMessageCatalog(
+        enMessages,
+        looseOverrides({ toolbar: { today: undefined } }),
+      );
+      expect(resolved.toolbar.today).toBe('Today');
+      expect(resolved.toolbar.week).toBe(enMessages.toolbar.week);
+    });
+
+    it('関数のリーフが undefined なら base の関数を使う', () => {
+      const resolved = createMessageCatalog(
+        jaMessages,
+        looseOverrides({ month: { overflow: undefined } }),
+      );
+      expect(resolved.month.overflow(3)).toBe(jaMessages.month.overflow(3));
+    });
+
+    it('resolveMessageCatalog でも同じく同梱カタログの文言を使う', () => {
+      const resolved = resolveMessageCatalog(
+        'en',
+        looseOverrides({ toolbar: { today: undefined } }),
+      );
+      expect(resolved.toolbar.today).toBe('Today');
+    });
+  });
+
   it('resolveMessageCatalog の overrides 適用結果と同じ合成結果になる（内部実装を共有する）', () => {
     const overrides: MessageCatalogOverrides = { month: { overflow: (count) => `他${count}件` } };
     const direct = createMessageCatalog(jaMessages, overrides);
