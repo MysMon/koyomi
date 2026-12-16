@@ -219,6 +219,16 @@ describe('formatViewTitle', () => {
     );
   });
 
+  it('list: 1 日表示（range が 1 日分）なら日ビューと同じ形式（currentDate 基準）になる', () => {
+    const range: DateRange = {
+      start: new Date('2026-07-14T15:00:00Z'), // 東京 2026-07-15 0:00
+      end: new Date('2026-07-15T15:00:00Z'), // 東京 2026-07-16 0:00（排他）
+    };
+    expect(formatViewTitle('list', currentDate, range, 'Asia/Tokyo', 'ja', '〜')).toBe(
+      '2026年7月15日(水)',
+    );
+  });
+
   it('timeline: 1 日表示（range が 1 日分）なら日ビューと同じ形式（currentDate 基準）になる', () => {
     const range: DateRange = {
       start: new Date('2026-07-14T15:00:00Z'), // 東京 2026-07-15 0:00

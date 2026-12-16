@@ -306,10 +306,11 @@ export function formatWeekday(weekday: Weekday, locale: string): string {
  * @param timeZone - 表示に使うタイムゾーン
  * @param locale - ロケール
  * @param rangeSeparator - 開始側・終了側を連結する区切り記号
- *   （{@link MessageCatalog.common.rangeSeparator}。週・リスト・複数日のリソース/
+ *   （{@link MessageCatalog.common.rangeSeparator}。週・複数日のリスト/リソース/
  *   タイムライン・複数月ビューでのみ使う）
- * @returns 例: `'2026年7月'`（月）、`'2026年7月15日(水)'`（日・1 日表示のリソース）、
- *   `'7月12日〜7月18日'`（週・リスト・複数日表示のリソース）、`'2026年'`（年）（`ja`）
+ * @returns 例: `'2026年7月'`（月）、`'2026年7月15日(水)'`（日・1 日表示のリスト/リソース/
+ *   タイムライン）、`'7月12日〜7月18日'`（週・複数日表示のリスト/リソース/タイムライン）、
+ *   `'2026年'`（年）（`ja`）
  * @example
  * ```ts
  * formatViewTitle(
@@ -336,8 +337,8 @@ export function formatViewTitle(
     case 'day':
       return formatDayTitle(currentDate, timeZone, locale);
     case 'week':
-    case 'list':
       return formatRangeTitle(range, timeZone, locale, rangeSeparator);
+    case 'list':
     case 'resource':
     case 'timeline': {
       // 1 日表示なら日ビューと同じ形式、複数日なら範囲形式
