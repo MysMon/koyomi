@@ -82,7 +82,7 @@ interface AllDaySpan {
  * `end` 省略時は開始から `defaultEventMinutes` 分とみなす。
  */
 function resolveTimedSpan(
-  event: CalendarEvent,
+  event: Pick<CalendarEvent, 'start' | 'end'>,
   timeZone: TimeZoneId,
   defaultEventMinutes: number,
 ): TimedSpan {
@@ -100,7 +100,10 @@ function resolveTimedSpan(
  * （時間指定イベントの `end <= start` に相当）なら `dayCount` は 0 以下になり、
  * 呼び出し側でオカレンスが生成されない。
  */
-function resolveAllDaySpan(event: CalendarEvent, interpretTimeZone: TimeZoneId): AllDaySpan {
+function resolveAllDaySpan(
+  event: Pick<CalendarEvent, 'start' | 'end'>,
+  interpretTimeZone: TimeZoneId,
+): AllDaySpan {
   const startInstant = parseDateValue(event.start, interpretTimeZone, true);
   const startKey = dateKeyInZone(startInstant, interpretTimeZone);
   if (event.end === undefined) {
@@ -134,6 +137,44 @@ function projectAllDaySpan(
     start: dateFromKey(startKey, displayTimeZone),
     end: dateFromKey(addDaysToKey(startKey, dayCount), displayTimeZone),
   };
+}
+
+/**
+ * イベント（または作成前の入力）自身の `start` / `end` を、単発イベントのオカレンスと
+ * 同じ規則で絶対時刻の範囲に変換する。
+ *
+ * - 時間指定: オフセットなしの日時文字列はイベントの `timeZone`（なければ表示
+ *   タイムゾーン）の現地時刻として読む。`end` 省略時は `defaultEventMinutes` 分
+ * - 終日: `start` / `end` をイベントの `timeZone`（なければ表示タイムゾーン）での
+ *   日付として読み、表示タイムゾーンのその日の 0:00 から始まる範囲にする。
+ *   `end` 省略時は 1 日
+ *
+ * `rrule` / `rdates` / `exdates` は見ない（繰り返しの展開は {@link expandEvents}）。
+ *
+ * @param event - `start` / `end` / `allDay` / `timeZone` を持つイベントまたは入力
+ * @param context - 表示タイムゾーンと、`end` 省略時の既定の長さ（分）
+ * @returns 絶対時刻の範囲（`end` は排他）
+ * @example
+ * ```ts
+ * // ニューヨークの終日イベントを東京で表示する
+ * resolveEventRange(
+ *   { start: '2026-07-10', allDay: true, timeZone: 'America/New_York' },
+ *   { displayTimeZone: 'Asia/Tokyo', defaultEventMinutes: 60 },
+ * );
+ * // => { start: 2026-07-09T15:00:00.000Z, end: 2026-07-10T15:00:00.000Z }（東京 7/10 0:00〜7/11 0:00）
+ * ```
+ */
+export function resolveEventRange(
+  event: Pick<CalendarEvent, 'start' | 'end' | 'allDay' | 'timeZone'>,
+  context: { displayTimeZone: TimeZoneId; defaultEventMinutes: number },
+): DateRange {
+  const interpretTimeZone = event.timeZone ?? context.displayTimeZone;
+  if (event.allDay === true) {
+    const { startKey, dayCount } = resolveAllDaySpan(event, interpretTimeZone);
+    return projectAllDaySpan(startKey, dayCount, context.displayTimeZone);
+  }
+  const { start, end } = resolveTimedSpan(event, interpretTimeZone, context.defaultEventMinutes);
+  return { start, end };
 }
 
 /** {@link EventOccurrence} を組み立てる。 */
@@ -496,6 +537,79 @@ function expandRegularEvent(params: {
 }
 
 /**
+ * {@link resolveOverrideOriginalStart} の戻り値。
+ *
+ * - 終日マスターのオカレンスを指す場合 — 日付キーと、表示タイムゾーンにおけるその日の 0:00
+ * - 時間指定マスターのオカレンスを指す場合 — そのオカレンスの開始時刻
+ */
+export type ResolvedOverrideOriginalStart =
+  | {
+      /** 終日のオカレンスを指す。 */
+      allDay: true;
+      /** 置き換える元オカレンスの日付キー（`'YYYY-MM-DD'`）。 */
+      key: string;
+      /** 表示タイムゾーンにおけるその日付の 0:00（オカレンスの `originalStart` になる値）。 */
+      start: Date;
+    }
+  | {
+      /** 時間指定のオカレンスを指す。 */
+      allDay: false;
+      /** 置き換える元オカレンスの開始時刻（オカレンスの `originalStart` になる値）。 */
+      start: Date;
+    };
+
+/**
+ * オーバーライドの `originalStart`（置き換える元オカレンス）を解釈する。
+ *
+ * `originalStart` はマスターのオカレンスを指すため、終日かどうかはオーバーライド自身
+ * ではなくマスターの区分に従う（時間指定の繰り返しを終日へ変えたオーバーライドでも
+ * 時刻として読み、終日の繰り返しを時間指定へ変えたオーバーライドでも日付として読む）。
+ * 現地時刻・日付の解釈には「オーバーライドの `timeZone` → マスターの `timeZone` →
+ * 表示タイムゾーン」の順で最初に定まるタイムゾーンを使う。
+ *
+ * 展開（{@link expandEvents} / {@link resolveOccurrence}）と変更操作
+ * （`core/mutations.ts`）が同じ解釈を共有するための関数で、`index.ts` / `core.ts`
+ * からは re-export しない（公開 API ではない）。
+ *
+ * @param params.override - オーバーライドイベント
+ * @param params.originalStart - 解釈する `originalStart` の値
+ * @param params.master - 親（マスター）イベント。分からない場合は `undefined`
+ *   （終日の区分とタイムゾーンをオーバーライド自身から決める）
+ * @param params.displayTimeZone - 表示タイムゾーン
+ * @returns 解釈結果（{@link ResolvedOverrideOriginalStart}）
+ * @throws `originalStart` が日時として解釈できない場合は `Error`
+ * @example
+ * ```ts
+ * // ニューヨークの終日マスターの 7/3 を置き換えるオーバーライド（表示は東京）
+ * resolveOverrideOriginalStart({
+ *   override,
+ *   originalStart: '2026-07-03',
+ *   master,
+ *   displayTimeZone: 'Asia/Tokyo',
+ * });
+ * // => { allDay: true, key: '2026-07-03', start: 2026-07-02T15:00:00.000Z }（東京 7/3 0:00）
+ * ```
+ */
+export function resolveOverrideOriginalStart(params: {
+  override: CalendarEvent;
+  originalStart: Date | string;
+  master: CalendarEvent | undefined;
+  displayTimeZone: TimeZoneId;
+}): ResolvedOverrideOriginalStart {
+  const { override, originalStart, master, displayTimeZone } = params;
+  const interpretTimeZone = override.timeZone ?? master?.timeZone ?? displayTimeZone;
+  if ((master ?? override).allDay === true) {
+    const key = dateKeyInZone(
+      parseDateValue(originalStart, interpretTimeZone, true),
+      interpretTimeZone,
+    );
+    // 終日の元オカレンスは表示 TZ におけるその日付の 0:00
+    return { allDay: true, key, start: dateFromKey(key, displayTimeZone) };
+  }
+  return { allDay: false, start: parseDateValue(originalStart, interpretTimeZone, false) };
+}
+
+/**
  * オカレンスの表示順比較関数。
  * start 昇順 → 同時刻なら長い方が先 → 同長なら `eventId` の辞書順。
  */
@@ -586,32 +700,30 @@ export function expandEvents(params: {
       continue;
     }
     masterTimeZoneByOverride.set(event.id, master.timeZone);
-    // originalStart はマスターのオカレンスを指すため、オーバーライド TZ →
-    // マスター TZ → 表示 TZ の順でフォールバックして現地時刻を解釈する
-    const interpretTimeZone = event.timeZone ?? master.timeZone ?? displayTimeZone;
-    if (master.allDay === true) {
-      const key = dateKeyInZone(
-        parseDateValue(original, interpretTimeZone, true),
-        interpretTimeZone,
-      );
+    // originalStart はマスターのオカレンスを指す（終日の区分はマスターに従い、
+    // オーバーライド TZ → マスター TZ → 表示 TZ の順で解釈する）
+    const resolved = resolveOverrideOriginalStart({
+      override: event,
+      originalStart: original,
+      master,
+      displayTimeZone,
+    });
+    if (resolved.allDay) {
       let keys = overriddenKeysByMaster.get(masterId);
       if (keys === undefined) {
         keys = new Set();
         overriddenKeysByMaster.set(masterId, keys);
       }
-      keys.add(key);
-      // 終日の元オカレンスは表示 TZ におけるその日付の 0:00
-      resolvedOriginalStarts.set(event.id, dateFromKey(key, displayTimeZone));
+      keys.add(resolved.key);
     } else {
-      const instant = parseDateValue(original, interpretTimeZone, false);
       let times = overriddenTimesByMaster.get(masterId);
       if (times === undefined) {
         times = new Set();
         overriddenTimesByMaster.set(masterId, times);
       }
-      times.add(instant.getTime());
-      resolvedOriginalStarts.set(event.id, instant);
+      times.add(resolved.start.getTime());
     }
+    resolvedOriginalStarts.set(event.id, resolved.start);
   }
 
   const occurrences: EventOccurrence[] = [];
@@ -659,8 +771,9 @@ export function expandEvents(params: {
  *   （`exdates` で除外済みのオカレンスは `null`）。終日の繰り返しは表示 TZ の
  *   0:00 ちょうど、かつ有効なオカレンスの日の場合のみ一致する
  * - **オーバーライドイベント** — 現在の `start` に一致した場合のみオカレンスを返し、
- *   `originalStart` には元オカレンスの開始時刻を設定する。オーバーライドされた
- *   元オカレンスの時刻（移動済みで存在しないオカレンス）には `null` を返す
+ *   `originalStart` には元オカレンスの開始時刻を設定する（`params.master` を渡した場合、
+ *   終日かどうかはマスターの区分で読む。expandEvents が返すオカレンスと同じ値になる）。
+ *   オーバーライドされた元オカレンスの時刻（移動済みで存在しないオカレンス）には `null` を返す
  *
  * `event.timeZone` 省略時の解釈に用いるタイムゾーンは `params.master` を渡せば
  * `event.timeZone ?? master.timeZone ?? displayTimeZone` の 3 段フォールバックになり、
@@ -691,20 +804,27 @@ export function resolveOccurrence(params: {
   // オーバーライドイベント: 現在の start に一致した場合のみオカレンスとする
   const original = event.originalStart;
   if (event.recurringEventId !== undefined && original !== undefined) {
+    /** 元オカレンスの開始時刻（expandEvents と同じ解釈。一致した場合にだけ求める）。 */
+    const resolveOriginal = (): Date =>
+      resolveOverrideOriginalStart({
+        override: event,
+        originalStart: original,
+        master,
+        displayTimeZone,
+      }).start;
     if (event.allDay === true) {
       const span = resolveAllDaySpan(event, timeZone);
       const projected = projectAllDaySpan(span.startKey, span.dayCount, displayTimeZone);
       if (projected.start.getTime() !== targetTime) {
         return null;
       }
-      const originalKey = dateKeyInZone(parseDateValue(original, timeZone, true), timeZone);
       return buildOccurrence({
         event,
         start: projected.start,
         end: projected.end,
         allDay: true,
         isRecurring: true,
-        originalStart: dateFromKey(originalKey, displayTimeZone),
+        originalStart: resolveOriginal(),
       });
     }
     const span = resolveTimedSpan(event, timeZone, defaultEventMinutes);
@@ -717,7 +837,7 @@ export function resolveOccurrence(params: {
       end: span.end,
       allDay: false,
       isRecurring: true,
-      originalStart: parseDateValue(original, timeZone, false),
+      originalStart: resolveOriginal(),
     });
   }
 

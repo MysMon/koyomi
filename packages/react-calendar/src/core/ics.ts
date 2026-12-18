@@ -59,6 +59,18 @@ const LOCAL_ISO_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?
 /** RRULE 文字列内の UNTIL 値。 */
 const UNTIL_PATTERN = /(^|;)UNTIL=([0-9TZ]+)/;
 
+/** 日付形式（`YYYYMMDD`）の UNTIL を持つ RRULE（正規化前の値に対して使う）。 */
+const DATE_ONLY_UNTIL_PATTERN = /(?:^|;)\s*UNTIL=\d{8}\s*(?:;|$)/i;
+
+/**
+ * iCalendar の DURATION 値（RFC 5545 §3.3.6）。週（`P1W`）、または日と時刻部
+ * （`P1D` / `P1DT2H` / `PT1H30M`）の形式。キャプチャは順に符号・週・日・時刻部全体・時・分・秒。
+ */
+const DURATION_PATTERN = /^([+-]?)P(?:(\d+)W|(?:(\d+)D)?(T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?)$/i;
+
+/** テキスト先頭のバイト順マーク（BOM、U+FEFF）。 */
+const BYTE_ORDER_MARK = '\uFEFF';
+
 /**
  * {@link eventsToIcs} のオプション。
  */
@@ -89,13 +101,33 @@ export interface EventsToIcsOptions {
 export interface EventsFromIcsOptions {
   /**
    * `TZID` を持たない日時の解釈に用いるタイムゾーン（カレンダーの表示タイムゾーンに
-   * 相当）。UTC 形式の `DTSTART` を持つ VEVENT の `UNTIL` の変換と、フローティング・
-   * 終日のシリーズ分割点（`RECURRENCE-ID;RANGE=THISANDFUTURE`）の解釈に使う。
+   * 相当）。UTC 形式の `DTSTART` を持つ VEVENT の `UNTIL` と日付形式の `EXDATE` /
+   * `RECURRENCE-ID` の変換、フローティング・終日のシリーズ分割点
+   * （`RECURRENCE-ID;RANGE=THISANDFUTURE`）の解釈に使う。
    * {@link eventsToIcs} の `timeZone` と同じ値を渡すと往復変換が対称になる。
    * 省略時は実行環境のローカルタイムゾーン。
    */
   timeZone?: TimeZoneId;
+  /**
+   * IANA タイムゾーン ID として無効な `TZID`（Outlook が出力する Windows のタイムゾーン名
+   * 等）を、IANA タイムゾーン ID に読み替える関数。`DTSTART` / `DTEND` / `EXDATE` /
+   * `RDATE` / `RECURRENCE-ID` の `TZID` に適用され、IANA として有効な `TZID` では
+   * 呼ばれない。引数は引用符を除いた `TZID` の値。
+   *
+   * `undefined` を返した `TZID`、IANA として無効な ID を返した `TZID` は、読み替えずに
+   * 取り込み不能（`Error`）として扱う。省略時は無効な `TZID` をすべて取り込み不能とする。
+   *
+   * @example
+   * ```ts
+   * const windowsZones: Record<string, string> = { 'Tokyo Standard Time': 'Asia/Tokyo' };
+   * eventsFromIcs(icsText, { resolveTimeZone: (tzid) => windowsZones[tzid] });
+   * ```
+   */
+  resolveTimeZone?: (tzid: string) => TimeZoneId | undefined;
 }
+
+/** {@link EventsFromIcsOptions.resolveTimeZone} の型。 */
+type TimeZoneResolver = NonNullable<EventsFromIcsOptions['resolveTimeZone']>;
 
 // ---------------------------------------------------------------------------
 // 共通: 書式・エスケープ・折り返し
@@ -122,6 +154,14 @@ function formatDateDigits(key: string): string {
 /** 絶対時刻を iCalendar の UTC 表記（`YYYYMMDDTHHMMSSZ`）にする。 */
 function formatUtcDigits(instant: Date): string {
   return `${formatWallDigits(getWallClock(instant, 'UTC'))}Z`;
+}
+
+/** 現地時刻の成分をオフセットなし ISO 8601（`YYYY-MM-DDTHH:mm:ss`）にする。 */
+function formatLocalIso(wall: Required<WallClockParts>): string {
+  return `${pad(wall.year, 4)}-${pad(wall.month, 2)}-${pad(wall.day, 2)}T${pad(wall.hours, 2)}:${pad(
+    wall.minutes,
+    2,
+  )}:${pad(wall.seconds, 2)}`;
 }
 
 /**
@@ -291,19 +331,29 @@ function untilForExport(
  * `timeZone` のないイベントは表示 TZ の現地時刻）に合わせて DTSTART の形式ごとに変換する:
  *
  * - 終日イベント（DATE 形式の DTSTART）: 日付形式へ切り詰める
+ * - 時間指定イベントの日付形式の UNTIL（`untilIsDateOnly`）: 「その日の終わりまで
+ *   （その日を含む）」として、その日付の 23:59:59 にする。rrule 文字列の UNTIL の数字は
+ *   それ自体が解釈に用いるタイムゾーンの現地時刻を表すため、タイムゾーン変換は行わない
  * - フローティングの DTSTART: UNTIL も現地時刻を表すため数字をそのまま使う
  * - TZID 付きの DTSTART: UTC 表記からイベント TZ の現地時刻へ変換する
  * - UTC 形式の DTSTART: UTC 表記から表示タイムゾーン（`displayTimeZone`）の
  *   現地時刻へ変換する
+ *
+ * @param untilIsDateOnly - 正規化前の RRULE の UNTIL が日付形式（`YYYYMMDD`）だったか。
+ *   正規化後は日付形式でも `YYYYMMDDT000000Z` になり区別できないため、呼び出し側で判定して渡す
  */
 function untilForImport(
   normalizedRRule: string,
   dtstart: IcsDateValue,
   displayTimeZone: TimeZoneId,
+  untilIsDateOnly: boolean,
 ): string {
   return replaceUntilValue(normalizedRRule, (value) => {
     if (dtstart.type === 'date') {
       return value.slice(0, 8);
+    }
+    if (untilIsDateOnly) {
+      return `${value.slice(0, 8)}T235959Z`;
     }
     if (dtstart.type === 'floating' || !value.endsWith('Z')) {
       return value;
@@ -542,10 +592,11 @@ interface ContentLine {
   value: string;
 }
 
-/** 折り返された行を連結し、空行を除いた論理行の配列にする。 */
+/** 折り返された行を連結し、空行を除いた論理行の配列にする。先頭の BOM は取り除く。 */
 function unfoldIcsLines(text: string): string[] {
+  const body = text.startsWith(BYTE_ORDER_MARK) ? text.slice(BYTE_ORDER_MARK.length) : text;
   const lines: string[] = [];
-  for (const raw of text.split(/\r\n|\n|\r/)) {
+  for (const raw of body.split(/\r\n|\n|\r/)) {
     if (raw.startsWith(' ') || raw.startsWith('\t')) {
       const last = lines.pop();
       if (last === undefined) {
@@ -623,12 +674,46 @@ type IcsDateValue =
   | { type: 'utc'; iso: string }
   | { type: 'floating'; local: string };
 
-/** DATE / DATE-TIME 値を解析する。値の検証（暦上の実在・時刻の範囲）も行う。 */
+/**
+ * `TZID` パラメータの値を IANA タイムゾーン ID にする。IANA として有効な値はそのまま返し、
+ * 無効な値は `resolveTimeZone` で読み替える。
+ *
+ * @throws 読み替えられない（関数がない・`undefined` を返した）場合、読み替え先が IANA として
+ *   無効な場合は `Error`
+ */
+function resolveTzid(
+  tzid: string,
+  propertyName: string,
+  resolveTimeZone: TimeZoneResolver | undefined,
+): TimeZoneId {
+  if (isValidTimeZone(tzid)) {
+    return tzid;
+  }
+  const resolved = resolveTimeZone?.(tzid);
+  if (resolved === undefined) {
+    throw new Error(
+      `${propertyName} の TZID が有効な IANA タイムゾーン ID ではありません: '${tzid}'`,
+    );
+  }
+  if (!isValidTimeZone(resolved)) {
+    throw new Error(
+      `${propertyName} の TZID '${tzid}' の読み替え先が有効な IANA タイムゾーン ID ではありません: '${resolved}'`,
+    );
+  }
+  return resolved;
+}
+
+/**
+ * DATE / DATE-TIME 値を解析する。値の検証（暦上の実在・時刻の範囲）も行う。
+ * 値の前後の空白は無視する。
+ */
 function parseIcsDateValue(
-  raw: string,
+  rawValue: string,
   params: ReadonlyMap<string, string>,
   propertyName: string,
+  resolveTimeZone: TimeZoneResolver | undefined,
 ): IcsDateValue {
+  const raw = rawValue.trim();
   const dateMatch = DATE_DIGITS_PATTERN.exec(raw);
   if (dateMatch !== null) {
     const [, year, month, day] = dateMatch;
@@ -657,12 +742,7 @@ function parseIcsDateValue(
   }
   const tzid = params.get('TZID');
   if (tzid !== undefined) {
-    if (!isValidTimeZone(tzid)) {
-      throw new Error(
-        `${propertyName} の TZID が有効な IANA タイムゾーン ID ではありません: '${tzid}'`,
-      );
-    }
-    return { type: 'zoned', local, tzid };
+    return { type: 'zoned', local, tzid: resolveTzid(tzid, propertyName, resolveTimeZone) };
   }
   return { type: 'floating', local };
 }
@@ -700,6 +780,154 @@ function toEventValue(value: IcsDateValue, eventTimeZone: TimeZoneId | undefined
   }
 }
 
+/** 解析済みの日時値を絶対時刻にする（分割点の整列・日時値同士の比較に使う）。 */
+function icsDateValueToInstant(value: IcsDateValue, displayTimeZone: TimeZoneId): Date {
+  switch (value.type) {
+    case 'date':
+      // 終日の分割点は表示タイムゾーンにおけるその日付の 0:00
+      return dateFromKey(value.key, displayTimeZone);
+    case 'zoned':
+      return fromWallClock(wallPartsFromLocal(value.local), value.tzid);
+    case 'utc':
+      return parseDateValue(value.iso, displayTimeZone, false);
+    case 'floating':
+      return fromWallClock(wallPartsFromLocal(value.local), displayTimeZone);
+  }
+}
+
+/**
+ * 日付形式（`VALUE=DATE`）の値を、時間指定シリーズの「その日付に開始するオカレンス」を
+ * 指す日時値にする。日付にシリーズの `DTSTART` と同じ現地時刻を組み合わせる:
+ *
+ * - TZID 付き / フローティングの `DTSTART`: 同じ形式のまま、同じ現地時刻の値にする
+ * - UTC 形式の `DTSTART`: 表示タイムゾーンにおける `DTSTART` の現地時刻を、表示タイムゾーンの
+ *   その日付に組み合わせた絶対時刻にする（`timeZone` のないイベントの繰り返しは、表示
+ *   タイムゾーンの現地時刻を維持して展開されるため）
+ *
+ * 日付形式でない値と、終日シリーズ（日付形式の `DTSTART`）に対する値はそのまま返す。
+ */
+function onSeriesStartTime(
+  value: IcsDateValue,
+  seriesStart: IcsDateValue,
+  displayTimeZone: TimeZoneId,
+): IcsDateValue {
+  if (value.type !== 'date' || seriesStart.type === 'date') {
+    return value;
+  }
+  switch (seriesStart.type) {
+    case 'zoned':
+      return {
+        type: 'zoned',
+        local: `${value.key}T${seriesStart.local.slice(11)}`,
+        tzid: seriesStart.tzid,
+      };
+    case 'floating':
+      return { type: 'floating', local: `${value.key}T${seriesStart.local.slice(11)}` };
+    case 'utc': {
+      const startWall = getWallClock(
+        icsDateValueToInstant(seriesStart, displayTimeZone),
+        displayTimeZone,
+      );
+      const occurrence = fromWallClock(
+        {
+          ...wallPartsFromLocal(`${value.key}T00:00:00`),
+          hours: startWall.hours,
+          minutes: startWall.minutes,
+          seconds: startWall.seconds,
+        },
+        displayTimeZone,
+      );
+      return { type: 'utc', iso: `${formatLocalIso(getWallClock(occurrence, 'UTC'))}Z` };
+    }
+  }
+}
+
+/** 解析済みの DURATION 値（正の長さのみ）。 */
+interface IcsDuration {
+  /** 週・日の部分を合算した暦日数。 */
+  days: number;
+  /** 時・分・秒の部分を合算した秒数（実時間）。 */
+  seconds: number;
+}
+
+/**
+ * DURATION 値を解析する。解釈できない値・負の値・長さ 0 の値は `undefined` を返す
+ * （呼び出し側は DURATION がないものとして扱う）。
+ */
+function parseIcsDuration(raw: string): IcsDuration | undefined {
+  const match = DURATION_PATTERN.exec(raw.trim());
+  if (match === null) {
+    return undefined;
+  }
+  const [, sign, weeks, days, timePart, hours, minutes, seconds] = match;
+  // 'T' の後に時・分・秒が 1 つもないもの（'PT' / 'P1DT'）は不正
+  if (sign === '-' || timePart?.length === 1) {
+    return undefined;
+  }
+  const dayCount = Number(weeks ?? 0) * 7 + Number(days ?? 0);
+  const secondCount = Number(hours ?? 0) * 3600 + Number(minutes ?? 0) * 60 + Number(seconds ?? 0);
+  if (dayCount === 0 && secondCount === 0) {
+    return undefined;
+  }
+  return { days: dayCount, seconds: secondCount };
+}
+
+/**
+ * 現地時刻の成分が、取り込み結果の日時文字列（西暦 4 桁）で表せる範囲にあるか。
+ * 無効な時点（成分が `NaN`）も範囲外として扱う。
+ */
+function isRepresentableWall(wall: Required<WallClockParts>): boolean {
+  return wall.year >= 0 && wall.year <= 9999;
+}
+
+/**
+ * `DTSTART` に DURATION を加算した終了（{@link CalendarEvent.end} の値）を返す。
+ *
+ * 日・週は暦日として、時・分・秒は実時間として、この順に加算する（RFC 5545 §3.3.6）。
+ * 暦日の加算に使うタイムゾーンは `DTSTART` の形式に従う:
+ *
+ * - TZID 付き: イベント TZ（DST を跨いでも同じ現地時刻になる）
+ * - フローティング / UTC 形式: タイムゾーンを持たない現地時刻・UTC の時刻のため、
+ *   どちらも DST のない UTC 空間で加算する
+ * - 終日（日付形式）: 日・週だけの DURATION が排他的な終了日になる。時・分・秒を含む
+ *   DURATION は使わない
+ *
+ * 終了が表現できる範囲を超える場合と、終日で使えない DURATION の場合は `undefined` を返す。
+ */
+function endFromDuration(dtstart: IcsDateValue, duration: IcsDuration): Date | string | undefined {
+  if (dtstart.type === 'date') {
+    if (duration.seconds !== 0) {
+      return undefined;
+    }
+    const endWall = getWallClock(
+      addDaysInZone(dateFromKey(dtstart.key, 'UTC'), duration.days, 'UTC'),
+      'UTC',
+    );
+    return isRepresentableWall(endWall) ? formatLocalIso(endWall).slice(0, 10) : undefined;
+  }
+  const zone = dtstart.type === 'zoned' ? dtstart.tzid : 'UTC';
+  const start = icsDateValueToInstant(dtstart, zone);
+  const end = new Date(
+    addDaysInZone(start, duration.days, zone).getTime() + duration.seconds * 1000,
+  );
+  const endWall = getWallClock(end, zone);
+  if (!isRepresentableWall(endWall)) {
+    return undefined;
+  }
+  switch (dtstart.type) {
+    case 'utc':
+      return `${formatLocalIso(endWall)}Z`;
+    case 'floating':
+      return formatLocalIso(endWall);
+    case 'zoned':
+      // オフセットなし文字列は、DST の巻き戻りで 2 回現れる現地時刻では 1 回目として
+      // 解釈される。終了が 2 回目に当たる場合は文字列で表せないため、絶対時刻で保持する
+      return fromWallClock(endWall, zone).getTime() === end.getTime()
+        ? formatLocalIso(endWall)
+        : end;
+  }
+}
+
 /** VEVENT 1 件分のプロパティの集約結果。 */
 interface CollectedVEvent {
   uid: string | undefined;
@@ -709,6 +937,8 @@ interface CollectedVEvent {
   status: string | undefined;
   dtstart: IcsDateValue | undefined;
   dtend: IcsDateValue | undefined;
+  /** 解析済みの DURATION（解釈できない・0 以下の値は `undefined`）。 */
+  duration: IcsDuration | undefined;
   rruleRaw: string | undefined;
   exdates: IcsDateValue[];
   rdates: IcsDateValue[];
@@ -716,7 +946,10 @@ interface CollectedVEvent {
 }
 
 /** VEVENT のプロパティ行を集約する。対応しないプロパティは無視する。 */
-function collectVEventProperties(props: readonly ContentLine[]): CollectedVEvent {
+function collectVEventProperties(
+  props: readonly ContentLine[],
+  resolveTimeZone: TimeZoneResolver | undefined,
+): CollectedVEvent {
   const collected: CollectedVEvent = {
     uid: undefined,
     summary: undefined,
@@ -725,6 +958,7 @@ function collectVEventProperties(props: readonly ContentLine[]): CollectedVEvent
     status: undefined,
     dtstart: undefined,
     dtend: undefined,
+    duration: undefined,
     rruleRaw: undefined,
     exdates: [],
     rdates: [],
@@ -732,9 +966,12 @@ function collectVEventProperties(props: readonly ContentLine[]): CollectedVEvent
   };
   for (const prop of props) {
     switch (prop.name) {
-      case 'UID':
-        collected.uid = unescapeTextValue(prop.value);
+      case 'UID': {
+        // 値が空の UID は UID がないものとして扱う（ID の自動生成に回す）
+        const uid = unescapeTextValue(prop.value).trim();
+        collected.uid = uid === '' ? undefined : uid;
         break;
+      }
       case 'SUMMARY':
         collected.summary = unescapeTextValue(prop.value);
         break;
@@ -745,39 +982,43 @@ function collectVEventProperties(props: readonly ContentLine[]): CollectedVEvent
         collected.description = unescapeTextValue(prop.value);
         break;
       case 'STATUS':
-        collected.status = prop.value.toUpperCase();
+        collected.status = prop.value.trim().toUpperCase();
         break;
       case 'DTSTART':
-        collected.dtstart = parseIcsDateValue(prop.value, prop.params, 'DTSTART');
+        collected.dtstart = parseIcsDateValue(prop.value, prop.params, 'DTSTART', resolveTimeZone);
         break;
       case 'DTEND':
-        collected.dtend = parseIcsDateValue(prop.value, prop.params, 'DTEND');
+        collected.dtend = parseIcsDateValue(prop.value, prop.params, 'DTEND', resolveTimeZone);
+        break;
+      case 'DURATION':
+        collected.duration = parseIcsDuration(prop.value);
         break;
       case 'RRULE':
-        collected.rruleRaw = prop.value;
+        collected.rruleRaw = prop.value.trim();
         break;
       case 'EXDATE':
         for (const value of prop.value.split(',')) {
-          collected.exdates.push(parseIcsDateValue(value, prop.params, 'EXDATE'));
+          collected.exdates.push(parseIcsDateValue(value, prop.params, 'EXDATE', resolveTimeZone));
         }
         break;
       case 'RDATE':
-        if (prop.params.get('VALUE') === 'PERIOD') {
+        // パラメータ値は大文字小文字を区別しない（RFC 5545 §2）
+        if (prop.params.get('VALUE')?.toUpperCase() === 'PERIOD') {
           break; // VALUE=PERIOD の RDATE は無視する
         }
         for (const value of prop.value.split(',')) {
-          collected.rdates.push(parseIcsDateValue(value, prop.params, 'RDATE'));
+          collected.rdates.push(parseIcsDateValue(value, prop.params, 'RDATE', resolveTimeZone));
         }
         break;
       case 'RECURRENCE-ID':
         collected.recurrenceId = {
-          value: parseIcsDateValue(prop.value, prop.params, 'RECURRENCE-ID'),
-          raw: prop.value,
+          value: parseIcsDateValue(prop.value, prop.params, 'RECURRENCE-ID', resolveTimeZone),
+          raw: prop.value.trim(),
           thisAndFuture: prop.params.get('RANGE')?.toUpperCase() === 'THISANDFUTURE',
         };
         break;
       default:
-        // EXRULE・DURATION・DTSTAMP・X- プロパティなど対応しないものは無視する
+        // EXRULE・DTSTAMP・X- プロパティなど対応しないものは無視する
         break;
     }
   }
@@ -793,15 +1034,17 @@ function extractVEventBlocks(ics: string): ContentLine[][] {
   for (const line of unfoldIcsLines(ics)) {
     const content = parseContentLine(line);
     if (content.name === 'BEGIN') {
-      stack.push(content.value.toUpperCase());
-      if (content.value.toUpperCase() === 'VEVENT' && currentEvent === null) {
+      // コンポーネント名は前後の空白を除いて比較する（行末に空白が付いた ICS を受け付ける）
+      const component = content.value.trim().toUpperCase();
+      stack.push(component);
+      if (component === 'VEVENT' && currentEvent === null) {
         currentEvent = [];
         eventDepth = stack.length;
       }
       continue;
     }
     if (content.name === 'END') {
-      const component = content.value.toUpperCase();
+      const component = content.value.trim().toUpperCase();
       const top = stack.pop();
       if (top !== component) {
         throw new Error(
@@ -855,9 +1098,60 @@ type ThisAndFutureRequest =
 
 /** VEVENT 1 件を処理した結果（{@link buildEventFromVEvent} の戻り値）。 */
 type VEventOutcome =
-  | { kind: 'event'; event: CalendarEvent; splitRequest?: ThisAndFutureRequest }
+  | {
+      kind: 'event';
+      event: CalendarEvent;
+      /** VEVENT の `UID`（省略されていた場合は自動生成した ID）。 */
+      uid: string;
+      /** VEVENT の `DTSTART`。 */
+      dtstart: IcsDateValue;
+      /** `RECURRENCE-ID` の値（オーバーライドでない VEVENT は `undefined`）。 */
+      recurrenceId: IcsDateValue | undefined;
+      splitRequest?: ThisAndFutureRequest;
+    }
   | { kind: 'cancelledOverride'; uid: string; value: IcsDateValue; thisAndFuture: boolean }
   | { kind: 'skipped' };
+
+/**
+ * VEVENT の終了（{@link CalendarEvent.end} の値）を決める。`end` を設定しない場合は
+ * `undefined` を返す（展開時に、時間指定は既定の長さ、終日は 1 日になる）。
+ *
+ * - `DTEND` があればそれを使い、`DURATION` は使わない。ただし長さを持たない `DTEND`
+ *   （時間指定は `DTSTART` 以前の時点、終日は `DTSTART` 以前の日付）は `DTEND` が
+ *   ないものとして扱い、`end` を設定しない
+ * - `DTEND` がなく `DURATION` があれば、`DTSTART` に加算した値にする
+ *
+ * 時間指定の前後関係は絶対時刻で比較する。フローティング同士はタイムゾーンを持たないため、
+ * 表示タイムゾーンに依存しないよう DST のない UTC 空間で比較する。`DTSTART` と `DTEND` の
+ * 一方だけが日付形式の場合は比較せず、`DTEND` の値をそのまま使う。
+ */
+function resolveEventEnd(
+  collected: CollectedVEvent,
+  dtstart: IcsDateValue,
+  displayTimeZone: TimeZoneId,
+): Date | string | undefined {
+  const { dtend } = collected;
+  if (dtend === undefined) {
+    return collected.duration !== undefined
+      ? endFromDuration(dtstart, collected.duration)
+      : undefined;
+  }
+  if (dtstart.type === 'date' && dtend.type === 'date') {
+    // 日付キー（'YYYY-MM-DD'）は文字列比較がそのまま日付の前後関係になる
+    return dtend.key > dtstart.key ? dtend.key : undefined;
+  }
+  if (dtstart.type !== 'date' && dtend.type !== 'date') {
+    const compareZone =
+      dtstart.type === 'floating' && dtend.type === 'floating' ? 'UTC' : displayTimeZone;
+    const lengthMs =
+      icsDateValueToInstant(dtend, compareZone).getTime() -
+      icsDateValueToInstant(dtstart, compareZone).getTime();
+    if (lengthMs <= 0) {
+      return undefined;
+    }
+  }
+  return toEventValue(dtend, dtstart.type === 'zoned' ? dtstart.tzid : undefined);
+}
 
 /**
  * VEVENT 1 件分のプロパティ行から {@link CalendarEvent} を構成する
@@ -870,18 +1164,22 @@ type VEventOutcome =
  *
  * @param props - VEVENT 直下のプロパティ行
  * @param index - ICS 内の VEVENT の出現順（0 始まり。`UID` 省略時の自動生成 ID に使う）
- * @param displayTimeZone - UTC 形式の `DTSTART` を持つ VEVENT の `UNTIL` の解釈に使う
- *   表示タイムゾーン
+ * @param displayTimeZone - `TZID` を持たない日時の解釈に使う表示タイムゾーン（UTC 形式の
+ *   `DTSTART` を持つ VEVENT の `UNTIL`・日付形式の `EXDATE` の変換など）
+ * @param resolveTimeZone - IANA として無効な `TZID` を読み替える関数
+ *   （{@link EventsFromIcsOptions.resolveTimeZone}）
  * @throws `DTSTART` がない、日時・`TZID`・`RRULE` を解釈できない場合は `Error`
  */
 function buildEventFromVEvent(
   props: readonly ContentLine[],
   index: number,
   displayTimeZone: TimeZoneId,
+  resolveTimeZone: TimeZoneResolver | undefined,
 ): VEventOutcome {
-  const collected = collectVEventProperties(props);
+  const collected = collectVEventProperties(props, resolveTimeZone);
   const uid = collected.uid ?? `ics-event-${index + 1}`;
-  if (collected.dtstart === undefined) {
+  const { dtstart } = collected;
+  if (dtstart === undefined) {
     throw new Error(`DTSTART のない VEVENT は取り込めません（UID: '${uid}'）`);
   }
   if (collected.status === 'CANCELLED') {
@@ -897,12 +1195,12 @@ function buildEventFromVEvent(
     }
     return { kind: 'skipped' };
   }
-  const allDay = collected.dtstart.type === 'date';
-  const timeZone = collected.dtstart.type === 'zoned' ? collected.dtstart.tzid : undefined;
+  const allDay = dtstart.type === 'date';
+  const timeZone = dtstart.type === 'zoned' ? dtstart.tzid : undefined;
   const event: CalendarEvent = {
     id: collected.recurrenceId !== undefined ? `${uid}@${collected.recurrenceId.raw}` : uid,
     title: collected.summary ?? '',
-    start: toEventValue(collected.dtstart, timeZone),
+    start: toEventValue(dtstart, timeZone),
   };
   if (allDay) {
     event.allDay = true;
@@ -910,24 +1208,34 @@ function buildEventFromVEvent(
   if (timeZone !== undefined) {
     event.timeZone = timeZone;
   }
-  if (collected.dtend !== undefined) {
-    event.end = toEventValue(collected.dtend, timeZone);
+  const end = resolveEventEnd(collected, dtstart, displayTimeZone);
+  if (end !== undefined) {
+    event.end = end;
   }
   if (collected.rruleRaw !== undefined) {
     event.rrule = untilForImport(
       normalizeRRuleString(collected.rruleRaw),
-      collected.dtstart,
+      dtstart,
       displayTimeZone,
+      DATE_ONLY_UNTIL_PATTERN.test(collected.rruleRaw),
     );
   }
   if (collected.exdates.length > 0) {
-    event.exdates = collected.exdates.map((value) => toEventValue(value, timeZone));
+    // 時間指定シリーズの日付形式の EXDATE は「その日付に開始するオカレンス」の除外にする
+    event.exdates = collected.exdates.map((value) =>
+      toEventValue(onSeriesStartTime(value, dtstart, displayTimeZone), timeZone),
+    );
   }
   if (collected.rdates.length > 0) {
-    event.rdates = collected.rdates.map((value) => toEventValue(value, timeZone));
+    // 時間指定シリーズの日付形式の RDATE は「その日付の DTSTART と同じ現地時刻」の追加にする
+    event.rdates = collected.rdates.map((value) =>
+      toEventValue(onSeriesStartTime(value, dtstart, displayTimeZone), timeZone),
+    );
   }
   if (collected.recurrenceId !== undefined) {
     event.recurringEventId = uid;
+    // 日付形式の値は、全 VEVENT の処理後にマスターの DTSTART と突き合わせて読み替える
+    // （finishImport）。マスターが ICS 内にない場合はここで設定した日付のまま残る
     event.originalStart = toEventValue(collected.recurrenceId.value, timeZone);
   }
   if (collected.location !== undefined) {
@@ -943,6 +1251,9 @@ function buildEventFromVEvent(
     return {
       kind: 'event',
       event,
+      uid,
+      dtstart,
+      recurrenceId: collected.recurrenceId.value,
       splitRequest: {
         kind: 'update',
         uid,
@@ -952,7 +1263,7 @@ function buildEventFromVEvent(
       },
     };
   }
-  return { kind: 'event', event };
+  return { kind: 'event', event, uid, dtstart, recurrenceId: collected.recurrenceId?.value };
 }
 
 /**
@@ -961,13 +1272,15 @@ function buildEventFromVEvent(
  * 分割元（マスター）の値を新シリーズへ引き継がせる。`timeZone` / `allDay` は
  * `DTSTART` の形式そのものを表すため常にパッチへ含める（オーバーライドが `TZID` や
  * `VALUE=DATE` を持たない場合、明示的な `undefined` でマスターの値を引き継がせない）。
+ * `end` は、長さを持つ `DTEND` または `DURATION` から終了が決まった場合だけ反映する
+ * （{@link resolveEventEnd}）。
  */
 function thisAndFuturePatch(collected: CollectedVEvent, event: CalendarEvent): CalendarEventPatch {
   return {
     start: event.start,
     timeZone: event.timeZone,
     allDay: event.allDay,
-    ...(collected.dtend !== undefined ? { end: event.end } : {}),
+    ...(event.end !== undefined ? { end: event.end } : {}),
     ...(collected.summary !== undefined ? { title: collected.summary } : {}),
     ...(collected.location !== undefined ? { location: event.location } : {}),
     ...(collected.description !== undefined ? { description: event.description } : {}),
@@ -975,21 +1288,6 @@ function thisAndFuturePatch(collected: CollectedVEvent, event: CalendarEvent): C
     ...(collected.exdates.length > 0 ? { exdates: event.exdates } : {}),
     ...(collected.rdates.length > 0 ? { rdates: event.rdates } : {}),
   };
-}
-
-/** 解析済みの日時値を絶対時刻にする（分割点の整列・比較に使う）。 */
-function icsDateValueToInstant(value: IcsDateValue, displayTimeZone: TimeZoneId): Date {
-  switch (value.type) {
-    case 'date':
-      // 終日の分割点は表示タイムゾーンにおけるその日付の 0:00
-      return dateFromKey(value.key, displayTimeZone);
-    case 'zoned':
-      return fromWallClock(wallPartsFromLocal(value.local), value.tzid);
-    case 'utc':
-      return parseDateValue(value.iso, displayTimeZone, false);
-    case 'floating':
-      return fromWallClock(wallPartsFromLocal(value.local), displayTimeZone);
-  }
 }
 
 /**
@@ -1135,6 +1433,108 @@ function applyCancelledOverrides(
   }
 }
 
+/** VEVENT ごとの処理結果を集約する、取り込み中の状態。 */
+interface ImportState {
+  /** 取り込んだイベント（VEVENT の出現順）。 */
+  events: CalendarEvent[];
+  /** 取り込み済みのイベント ID（同じ ID になる VEVENT を読み飛ばすために使う）。 */
+  seenIds: Set<string>;
+  /** `UID` → マスター（`RECURRENCE-ID` のない VEVENT）の `DTSTART`。 */
+  masterStarts: Map<string, IcsDateValue>;
+  /** 日付形式の `RECURRENCE-ID` を持つオーバーライド（{@link finishImport} で読み替える）。 */
+  dateOverrides: { event: CalendarEvent; uid: string; value: IcsDateValue }[];
+  /** `STATUS:CANCELLED` の単一オカレンスのオーバーライド。 */
+  cancelledOverrides: { uid: string; value: IcsDateValue }[];
+  /** `RECURRENCE-ID;RANGE=THISANDFUTURE` による「これ以降」の適用要求。 */
+  splitRequests: ThisAndFutureRequest[];
+}
+
+/** 空の {@link ImportState} を作る。 */
+function createImportState(): ImportState {
+  return {
+    events: [],
+    seenIds: new Set(),
+    masterStarts: new Map(),
+    dateOverrides: [],
+    cancelledOverrides: [],
+    splitRequests: [],
+  };
+}
+
+/**
+ * VEVENT 1 件の処理結果を {@link ImportState} に反映する。
+ *
+ * 同じ `id` になる VEVENT（`RECURRENCE-ID` のない同一 `UID` の重複など）は最初の 1 件を
+ * 優先して読み飛ばし、`id` が重複した配列を返さないようにする。
+ *
+ * @returns 取り込み済みの `id` と重複して読み飛ばした場合はその `id`、それ以外は `undefined`
+ */
+function recordOutcome(state: ImportState, outcome: VEventOutcome): EventId | undefined {
+  if (outcome.kind === 'skipped') {
+    return undefined;
+  }
+  if (outcome.kind === 'cancelledOverride') {
+    if (outcome.thisAndFuture) {
+      state.splitRequests.push({ kind: 'cancel', uid: outcome.uid, value: outcome.value });
+    } else {
+      state.cancelledOverrides.push({ uid: outcome.uid, value: outcome.value });
+    }
+    return undefined;
+  }
+  const { event } = outcome;
+  if (state.seenIds.has(event.id)) {
+    return event.id;
+  }
+  state.seenIds.add(event.id);
+  state.events.push(event);
+  if (outcome.recurrenceId === undefined) {
+    state.masterStarts.set(outcome.uid, outcome.dtstart);
+  } else if (outcome.recurrenceId.type === 'date') {
+    state.dateOverrides.push({ event, uid: outcome.uid, value: outcome.recurrenceId });
+  }
+  if (outcome.splitRequest !== undefined) {
+    state.splitRequests.push(outcome.splitRequest);
+  }
+  return undefined;
+}
+
+/**
+ * 全 VEVENT の処理後に、VEVENT 間の関係（オーバーライドとマスター）に依存する変換を
+ * 適用してイベントの配列を確定する（{@link eventsFromIcs} / {@link eventsFromIcsWithIssues}
+ * で共通の後処理）。
+ *
+ * 日付形式の `RECURRENCE-ID` は、同じ `UID` のマスターが時間指定なら「その日付に開始する
+ * オカレンス」を指す日時値に読み替えてから（{@link onSeriesStartTime}）、通常の
+ * オーバーライド・`STATUS:CANCELLED`・シリーズ分割のそれぞれに適用する。マスターが
+ * 取り込めていない場合は読み替えず、日付のまま扱う。
+ */
+function finishImport(state: ImportState, displayTimeZone: TimeZoneId): CalendarEvent[] {
+  const resolveRecurrenceId = (uid: string, value: IcsDateValue): IcsDateValue => {
+    const masterStart = state.masterStarts.get(uid);
+    return masterStart === undefined
+      ? value
+      : onSeriesStartTime(value, masterStart, displayTimeZone);
+  };
+  for (const { event, uid, value } of state.dateOverrides) {
+    event.originalStart = toEventValue(resolveRecurrenceId(uid, value), event.timeZone);
+  }
+  applyCancelledOverrides(
+    state.events,
+    state.cancelledOverrides.map((cancelled) => ({
+      uid: cancelled.uid,
+      value: resolveRecurrenceId(cancelled.uid, cancelled.value),
+    })),
+  );
+  return applyThisAndFutureRequests(
+    state.events,
+    state.splitRequests.map((request) => ({
+      ...request,
+      value: resolveRecurrenceId(request.uid, request.value),
+    })),
+    displayTimeZone,
+  );
+}
+
 /**
  * VEVENT のプロパティ行から指定した名前の TEXT 値を取り出す（最後に現れたものを採用し、
  * {@link collectVEventProperties} と同じ優先順位にする）。取り込みに失敗した VEVENT を
@@ -1155,6 +1555,11 @@ function findRawTextValue(props: readonly ContentLine[], name: string): string |
  *
  * - `TZID` 付きの日時は `timeZone` とオフセットなし文字列（イベント TZ の現地時刻）になる
  * - `VALUE=DATE` は終日イベント（`allDay: true` と `'YYYY-MM-DD'`）になる
+ * - `DTEND` は `end` になる。`DTEND` がなく `DURATION` があれば、`DTSTART` に加算した値が
+ *   `end` になる。`DTSTART` 以前の時点（終日は `DTSTART` 以前の日付）の `DTEND` は
+ *   `end` を設定しない
+ * - `RRULE` は `rrule` になる。時間指定シリーズの日付形式の `UNTIL` は「その日の終わりまで
+ *   （その日を含む）」として取り込む
  * - `RECURRENCE-ID` を持つ VEVENT はオーバーライド（`recurringEventId` +
  *   `originalStart`）になり、`id` は「`UID` + `'@'` + `RECURRENCE-ID` の値」で生成される
  * - `RECURRENCE-ID;RANGE=THISANDFUTURE` を持つ VEVENT は「これ以降」のシリーズ分割になる。
@@ -1163,10 +1568,14 @@ function findRawTextValue(props: readonly ContentLine[], name: string): string |
  * - `EXDATE` / `RDATE` は `exdates` / `rdates` になる。`STATUS:CANCELLED` の
  *   オーバーライドは同じ `UID` のマスターの `exdates` に変換される
  *   （`RANGE=THISANDFUTURE` 付きは「これ以降の削除」としてシリーズを打ち切る）
- * - `VTIMEZONE` 定義・`EXRULE`・`VALUE=PERIOD` の `RDATE`・`DURATION`・`VALARM`・
- *   未対応プロパティは無視する（`TZID` は IANA タイムゾーン ID として解釈する）
+ * - 時間指定シリーズに対する日付形式（`VALUE=DATE`）の `EXDATE` / `RECURRENCE-ID` は、
+ *   その日付に開始するオカレンスを指す。日付形式の `RDATE` は、その日付の `DTSTART` と
+ *   同じ現地時刻に開始するオカレンスを追加する
+ * - `VTIMEZONE` 定義・`EXRULE`・`VALUE=PERIOD` の `RDATE`・`VALARM`・
+ *   未対応プロパティは無視する（`TZID` は IANA タイムゾーン ID として解釈する。IANA として
+ *   無効な `TZID` は {@link EventsFromIcsOptions.resolveTimeZone} で読み替えられる）
  *
- * @param ics - iCalendar 文字列（改行は CRLF / LF のどちらでもよい）
+ * @param ics - iCalendar 文字列（改行は CRLF / LF のどちらでもよい。先頭の BOM は無視する）
  * @param options - 取り込みのオプション（{@link EventsFromIcsOptions}）
  * @returns 取り込んだイベントの配列（VEVENT の出現順）
  * @throws 構造が不正な場合、`DTSTART` がない場合、日時・RRULE・TZID を
@@ -1191,36 +1600,14 @@ function findRawTextValue(props: readonly ContentLine[], name: string): string |
  */
 export function eventsFromIcs(ics: string, options: EventsFromIcsOptions = {}): CalendarEvent[] {
   const displayTimeZone = options.timeZone ?? getLocalTimeZone();
-  const rawEvents = extractVEventBlocks(ics);
-  const events: CalendarEvent[] = [];
-  const seenIds = new Set<string>();
-  const cancelledOverrides: { uid: string; value: IcsDateValue }[] = [];
-  const splitRequests: ThisAndFutureRequest[] = [];
-
-  for (const [index, props] of rawEvents.entries()) {
-    const outcome = buildEventFromVEvent(props, index, displayTimeZone);
-    if (outcome.kind === 'event') {
-      // 同じ id になる VEVENT（`RECURRENCE-ID` のない同一 UID の重複など）は
-      // 最初の 1 件を優先して読み飛ばし、`id` が重複した配列を返さない
-      if (seenIds.has(outcome.event.id)) {
-        continue;
-      }
-      seenIds.add(outcome.event.id);
-      events.push(outcome.event);
-      if (outcome.splitRequest !== undefined) {
-        splitRequests.push(outcome.splitRequest);
-      }
-    } else if (outcome.kind === 'cancelledOverride') {
-      if (outcome.thisAndFuture) {
-        splitRequests.push({ kind: 'cancel', uid: outcome.uid, value: outcome.value });
-      } else {
-        cancelledOverrides.push({ uid: outcome.uid, value: outcome.value });
-      }
-    }
+  const state = createImportState();
+  for (const [index, props] of extractVEventBlocks(ics).entries()) {
+    recordOutcome(
+      state,
+      buildEventFromVEvent(props, index, displayTimeZone, options.resolveTimeZone),
+    );
   }
-
-  applyCancelledOverrides(events, cancelledOverrides);
-  return applyThisAndFutureRequests(events, splitRequests, displayTimeZone);
+  return finishImport(state, displayTimeZone);
 }
 
 /**
@@ -1241,8 +1628,9 @@ export interface IcsImportIssue {
  * iCalendar 文字列をイベントの配列にする（{@link eventsFromIcs} の部分取り込み版）。
  *
  * {@link eventsFromIcs} と同じ変換規則を使うが、VEVENT 単位の不正（`DTSTART` 欠落、
- * 日時・`TZID`・`RRULE` を解釈できない等）は例外を投げる代わりに、その VEVENT を
- * 読み飛ばして `issues` に記録し、残りの VEVENT は取り込みを続ける。
+ * 日時・`TZID`・`RRULE` を解釈できない等）は
+ * 例外を投げる代わりに、その VEVENT を読み飛ばして `issues` に記録し、残りの VEVENT は
+ * 取り込みを続ける。
  *
  * `BEGIN`/`END` の対応が取れないコンポーネント構造・`':'` のない行など、VEVENT
  * 単位に閉じない ICS 全体の構造の不正は {@link eventsFromIcs} と同様に `Error` を投げる
@@ -1254,7 +1642,7 @@ export interface IcsImportIssue {
  * シリーズ分割も同様で、マスターが `issues` 側に回っている場合は分割せず
  * 単一オカレンスのオーバーライドとして取り込む。
  *
- * @param ics - iCalendar 文字列（改行は CRLF / LF のどちらでもよい）
+ * @param ics - iCalendar 文字列（改行は CRLF / LF のどちらでもよい。先頭の BOM は無視する）
  * @param options - 取り込みのオプション（{@link EventsFromIcsOptions}）
  * @returns 取り込めたイベントの配列（`events`）と、読み飛ばした VEVENT ごとの
  *   {@link IcsImportIssue}（`issues`、VEVENT の出現順）
@@ -1275,39 +1663,24 @@ export function eventsFromIcsWithIssues(
   issues: readonly IcsImportIssue[];
 } {
   const displayTimeZone = options.timeZone ?? getLocalTimeZone();
-  const rawEvents = extractVEventBlocks(ics);
-  const events: CalendarEvent[] = [];
-  const seenIds = new Set<string>();
-  const cancelledOverrides: { uid: string; value: IcsDateValue }[] = [];
-  const splitRequests: ThisAndFutureRequest[] = [];
+  const state = createImportState();
   const issues: IcsImportIssue[] = [];
 
-  for (const [index, props] of rawEvents.entries()) {
+  for (const [index, props] of extractVEventBlocks(ics).entries()) {
     try {
-      const outcome = buildEventFromVEvent(props, index, displayTimeZone);
-      if (outcome.kind === 'event') {
-        // 同じ id になる VEVENT は最初の 1 件を優先し、2 件目以降は issue に記録する
-        // （{@link eventsFromIcs} と同じ規則）
-        if (seenIds.has(outcome.event.id)) {
-          issues.push({
-            index,
-            uid: findRawTextValue(props, 'UID'),
-            summary: findRawTextValue(props, 'SUMMARY'),
-            message: `同じ UID のイベントを既に取り込んでいます（id: '${outcome.event.id}'）`,
-          });
-          continue;
-        }
-        seenIds.add(outcome.event.id);
-        events.push(outcome.event);
-        if (outcome.splitRequest !== undefined) {
-          splitRequests.push(outcome.splitRequest);
-        }
-      } else if (outcome.kind === 'cancelledOverride') {
-        if (outcome.thisAndFuture) {
-          splitRequests.push({ kind: 'cancel', uid: outcome.uid, value: outcome.value });
-        } else {
-          cancelledOverrides.push({ uid: outcome.uid, value: outcome.value });
-        }
+      // 同じ id になる VEVENT は最初の 1 件を優先し、2 件目以降は issue に記録する
+      // （読み飛ばす規則は {@link eventsFromIcs} と同じ）
+      const duplicateId = recordOutcome(
+        state,
+        buildEventFromVEvent(props, index, displayTimeZone, options.resolveTimeZone),
+      );
+      if (duplicateId !== undefined) {
+        issues.push({
+          index,
+          uid: findRawTextValue(props, 'UID'),
+          summary: findRawTextValue(props, 'SUMMARY'),
+          message: `同じ UID のイベントを既に取り込んでいます（id: '${duplicateId}'）`,
+        });
       }
     } catch (error) {
       issues.push({
@@ -1319,6 +1692,5 @@ export function eventsFromIcsWithIssues(
     }
   }
 
-  applyCancelledOverrides(events, cancelledOverrides);
-  return { events: applyThisAndFutureRequests(events, splitRequests, displayTimeZone), issues };
+  return { events: finishImport(state, displayTimeZone), issues };
 }

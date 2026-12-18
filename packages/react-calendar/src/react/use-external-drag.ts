@@ -32,6 +32,12 @@
  *
  * Escape キー・`pointercancel`、およびドロップ先が解決できなかった場合は
  * 既存のドラッグ系フックと同じ流儀でコールバックを発火させずに中断する。
+ *
+ * タイムラインビューの横位置は画面上の見た目どおりに時刻へ対応させる（書字方向が RTL の
+ * ときは行の右端が表示範囲の開始）。ドラッグ中にカレンダーがスクロールした場合は、
+ * ポインタが止まっていても最後のポインタ位置からドロップ先を解決し直す。主ポインタでない
+ * `pointerdown`（マルチタッチの 2 本目以降の指）ではドラッグを始めず、進行中のドラッグは
+ * 自分を始めたポインタのイベントだけを受け取る。
  */
 
 import type { PointerEvent as ReactPointerEvent, RefObject } from 'react';
@@ -44,9 +50,14 @@ import { resourceIdFromLaneKey } from '../core/views/lane-key';
 import {
   attachDragSessionListeners,
   collectOverlapBlockersInRange,
+  createDragPreviewWriter,
   createOverlapBlockerCache,
+  isNonPrimaryPointer,
+  pointerIdOf,
+  slotTimeRangeMinutes,
 } from './drag-common';
 import type { UseCalendarResult } from './types';
+import { isRtl } from './use-grid-navigation';
 
 /** 1 日の分（24:00 = 1440 分）。 */
 const MINUTES_PER_DAY = 1440;
@@ -106,7 +117,7 @@ export interface UseExternalDragParams<TPayload> {
 
 /** 外部要素（ドラッグ元）に付与する props。 */
 export interface ExternalDraggableProps {
-  /** ドラッグを開始する（主ボタン以外は無視する）。 */
+  /** ドラッグを開始する（主ボタン以外と、主ポインタでない指は無視する）。 */
   onPointerDown: (event: ReactPointerEvent<HTMLElement>) => void;
 }
 
@@ -137,6 +148,13 @@ interface ExternalDropResolution {
 // 列/行キー（ResourceColumn.key / TimelineRow.key）のデコードは、エンコーダと
 // 対で管理される core/views/lane-key.ts の resourceIdFromLaneKey を使う
 // （リテラルの直書き再実装は形式変更時に静かに壊れるため禁止）
+
+/**
+ * タイムラインの行要素の書字方向が RTL かを返す関数。算出スタイルの読み取りは
+ * pointermove のたびに行うには重いため、呼び出し側（ドラッグセッション）が 1 回だけ
+ * 読んだ結果を返すものを渡す。
+ */
+type TimelineRowDirectionReader = (row: Element) => boolean;
 
 /** 矩形内での座標の割合（0〜1）を求める。矩形のサイズが 0 以下なら 0（0 除算防止）。 */
 function fractionAlong(start: number, size: number, pointer: number): number {
@@ -254,17 +272,31 @@ function resolveListDrop(
 }
 
 /**
+ * 列内の縦位置を時刻へ変換するドロップ先解決（週/日ビュー・リソースビュー）に共通の文脈。
+ * `rangeStartMinutes` / `rangeEndMinutes` は表示時間帯（`slotMinTime` / `slotMaxTime`）で、
+ * 列の高さ全体をこの範囲に対応づける（内部ドラッグのポインタ操作と同じ対応）。
+ */
+interface GridDropContext {
+  timeZone: TimeZoneId;
+  snap: number;
+  defaultEventMinutes: number;
+  rangeStartMinutes: number;
+  rangeEndMinutes: number;
+}
+
+/**
  * 週/日ビュー（時間グリッド）での解決。
  * 終日行のセル（`allday-cell`）なら終日 1 日分の範囲、時間グリッドの日列
  * （`timegrid-day`）ならポインタの縦位置から算出した時間指定の範囲を返す。
- * どちらにも該当しなければ `null`。
+ * 縦位置は表示時間帯（`slotMinTime`〜`slotMaxTime`）に対応づけ、開始時刻は
+ * その範囲内のスナップ位置にクランプする。どちらにも該当しなければ `null`。
  */
 function resolveTimeGridDrop(
   elements: readonly Element[],
   clientY: number,
-  context: { timeZone: TimeZoneId; snap: number; defaultEventMinutes: number },
+  context: GridDropContext,
 ): ExternalDropResolution | null {
-  const { timeZone, snap, defaultEventMinutes } = context;
+  const { timeZone, snap, defaultEventMinutes, rangeStartMinutes, rangeEndMinutes } = context;
   const alldayCell = closestAmong(elements, '[data-koyomi="allday-cell"]');
   if (alldayCell !== null) {
     const dateKey = alldayCell.getAttribute('data-koyomi-date');
@@ -289,6 +321,8 @@ function resolveTimeGridDrop(
     fractionY: fractionAlong(rect.top, rect.height, clientY),
     timeZone,
     snap,
+    rangeStartMinutes,
+    rangeEndMinutes,
   });
   return {
     range: { start, end: addMinutesInZone(start, defaultEventMinutes, timeZone) },
@@ -300,7 +334,8 @@ function resolveTimeGridDrop(
  * リソースビューでの解決。
  * 終日行のセル（`resource-allday-cell`）なら終日 1 日分の範囲＋リソース ID、
  * 列（`resource-column`）ならポインタの縦位置から算出した時間指定の範囲＋
- * リソース ID を返す。どちらにも該当しなければ `null`。
+ * リソース ID を返す（縦位置と時刻の対応は {@link resolveTimeGridDrop} と同じく
+ * 表示時間帯に従う）。どちらにも該当しなければ `null`。
  *
  * 対象の日は要素の `data-koyomi-date`（列の日付キー。複数日表示で列ごとに異なる）
  * から求め、属性が無い場合は表示範囲の先頭日（`context.day`）にフォールバックする。
@@ -308,9 +343,9 @@ function resolveTimeGridDrop(
 function resolveResourceDrop(
   elements: readonly Element[],
   clientY: number,
-  context: { timeZone: TimeZoneId; snap: number; defaultEventMinutes: number; day: Date },
+  context: GridDropContext & { day: Date },
 ): ExternalDropResolution | null {
-  const { timeZone, snap, defaultEventMinutes, day } = context;
+  const { timeZone, snap, defaultEventMinutes, rangeStartMinutes, rangeEndMinutes, day } = context;
   /** 要素の `data-koyomi-date` から列の日を求める（無ければ先頭日）。 */
   function columnDay(element: Element): Date {
     const dateKey = element.getAttribute('data-koyomi-date');
@@ -337,6 +372,8 @@ function resolveResourceDrop(
     fractionY: fractionAlong(rect.top, rect.height, clientY),
     timeZone,
     snap,
+    rangeStartMinutes,
+    rangeEndMinutes,
   });
   return {
     range: { start, end: addMinutesInZone(start, defaultEventMinutes, timeZone) },
@@ -351,6 +388,9 @@ function resolveResourceDrop(
  * 範囲＋リソース ID を返す。行が見つからない・表示日が 1 日もなければ `null`。
  * タイムラインには月/週日ビューのような別枠の終日領域がないため、常に
  * 時間指定（`allDay: false`）として解決する。
+ *
+ * 横位置は画面上の見た目どおりに対応させる。行の書字方向が RTL のときは時間軸が右から左へ
+ * 進む（表示範囲の開始が行の右端）ため、右端からの距離を使う。
  */
 function resolveTimelineDrop(
   elements: readonly Element[],
@@ -360,9 +400,10 @@ function resolveTimelineDrop(
     snap: number;
     defaultEventMinutes: number;
     days: readonly Date[];
+    isRowRtl: TimelineRowDirectionReader;
   },
 ): ExternalDropResolution | null {
-  const { timeZone, snap, defaultEventMinutes, days } = context;
+  const { timeZone, snap, defaultEventMinutes, days, isRowRtl } = context;
   if (days.length === 0) {
     return null;
   }
@@ -372,7 +413,9 @@ function resolveTimelineDrop(
   }
   const resourceId = resourceIdFromLaneKey(row.getAttribute('data-koyomi-resource'));
   const rect = row.getBoundingClientRect();
-  const fraction = fractionAlong(rect.left, rect.width, clientX);
+  const fraction = isRowRtl(row)
+    ? fractionAlong(0, rect.width, rect.right - clientX)
+    : fractionAlong(rect.left, rect.width, clientX);
   const displayMinutes = fraction * days.length * MINUTES_PER_DAY;
   const start = timeAtTimelineOffset({ days, displayMinutes, timeZone, snap });
   return {
@@ -414,12 +457,15 @@ function elementsWithinContainer(
  * @param container - ヒットテストの対象を限定するカレンダーインスタンスの DOM
  *   ルート（{@link UseExternalDragParams.containerRef} の `current`）。これの
  *   子孫でない要素（他カレンダーの DOM 等）はヒットテストの候補から除外する
+ * @param isTimelineRowRtl - タイムラインの行の書字方向が RTL かを返す関数
+ *   （タイムラインビューでの解決でのみ使う）
  */
 function resolveExternalDrop(
   clientX: number,
   clientY: number,
   calendar: UseCalendarResult,
   container: HTMLElement,
+  isTimelineRowRtl: TimelineRowDirectionReader,
 ): ExternalDropResolution | null {
   const elements = elementsWithinContainer(elementsAtPoint(clientX, clientY), container);
   if (elements.length === 0) {
@@ -432,6 +478,7 @@ function resolveExternalDrop(
     snap: options.snapMinutes,
     defaultEventMinutes: options.defaultEventMinutes,
   };
+  const gridContext: GridDropContext = { ...context, ...slotTimeRangeMinutes(options) };
   switch (viewModel.type) {
     case 'month':
     case 'multiMonth':
@@ -439,13 +486,14 @@ function resolveExternalDrop(
     case 'list':
       return resolveListDrop(elements, timeZone);
     case 'timeGrid':
-      return resolveTimeGridDrop(elements, clientY, context);
+      return resolveTimeGridDrop(elements, clientY, gridContext);
     case 'resource':
-      return resolveResourceDrop(elements, clientY, { ...context, day: viewModel.date });
+      return resolveResourceDrop(elements, clientY, { ...gridContext, day: viewModel.date });
     case 'timeline':
       return resolveTimelineDrop(elements, clientX, {
         ...context,
         days: viewModel.days.map((day) => day.date),
+        isRowRtl: isTimelineRowRtl,
       });
     default:
       return null;
@@ -498,13 +546,18 @@ export function useExternalDrag<TPayload>(
   const paramsRef = useRef(params);
   paramsRef.current = params;
 
-  /** 進行中のドラッグセッションの後始末関数（非ドラッグ中は `null`）。 */
+  /**
+   * 進行中のドラッグセッションの後始末関数（非ドラッグ中は `null`）。document リスナーを
+   * 解除し、そのセッションが設定したプレビューを消す。
+   */
   const cleanupRef = useRef<(() => void) | null>(null);
   /** {@link collectOverlapBlockersInRange} の展開結果キャッシュ（本フック内で使い回す）。 */
   const overlapCacheRef = useRef(createOverlapBlockerCache());
   const [isDragging, setIsDragging] = useState(false);
 
-  // アンマウント時に進行中のセッションがあれば document リスナーを確実に解除する。
+  // アンマウント時に進行中のセッションがあれば document リスナーを確実に解除し、その
+  // セッションのプレビューをストアに残さない（ストアはこのフックより長く生きるため、
+  // 残すとカレンダー上にハイライトが表示されたままになる）。
   useEffect(() => {
     return () => {
       cleanupRef.current?.();
@@ -555,20 +608,36 @@ export function useExternalDrag<TPayload>(
 
   /**
    * ドラッグセッションを開始する。document に pointermove / pointerup /
-   * pointercancel / keydown（Escape）のリスナーを登録し、pointermove ごとに
+   * pointercancel / keydown（Escape）/ scroll のリスナーを登録し、pointermove ごとに
    * ドロップ先を再解決してプレビューを更新、pointerup で確定、Escape または
-   * pointercancel でキャンセルする（{@link resolveExternalDrop} 参照）。
+   * pointercancel でキャンセルする（{@link resolveExternalDrop} 参照）。ドラッグ中の
+   * スクロールでは、最後のポインタ位置からドロップ先を解決し直す。
+   *
+   * @param pointerId - セッションを始めた `pointerdown` の `pointerId`（{@link pointerIdOf}）。
+   *   以降は同じポインタのイベントだけを受け取る
    */
-  function startSession(payload: TPayload): void {
+  function startSession(payload: TPayload, pointerId: number | undefined): void {
     // 前のセッションが残っていれば（通常発生しないが）先に後始末する。
     cleanupRef.current?.();
+    /** このセッション専用のプレビューの書き込み口（設定も解除もこれを経由する）。 */
+    const preview = createDragPreviewWriter(paramsRef.current.calendar.api);
 
     /** ドラッグを中断してプレビューを破棄する（コミットしない）。Escape / pointercancel 共通の経路。 */
     const cancelSession = (): void => {
       detachListeners();
       cleanupRef.current = null;
       setIsDragging(false);
-      paramsRef.current.calendar.api.setDragPreview(null);
+      preview.clear();
+    };
+
+    /**
+     * タイムラインの行の書字方向（RTL か）。セッション中に最初に行を解決した時点で
+     * 1 回だけ読み、以降の pointermove では読み直さない。
+     */
+    let timelineRtl: boolean | null = null;
+    const isTimelineRowRtl = (row: Element): boolean => {
+      timelineRtl ??= isRtl(row);
+      return timelineRtl;
     };
 
     /**
@@ -582,20 +651,29 @@ export function useExternalDrag<TPayload>(
       if (container === null) {
         return null;
       }
-      return resolveExternalDrop(clientX, clientY, paramsRef.current.calendar, container);
+      return resolveExternalDrop(
+        clientX,
+        clientY,
+        paramsRef.current.calendar,
+        container,
+        isTimelineRowRtl,
+      );
     };
 
-    // jsdom は PointerEvent 未実装のことがあるため、MouseEvent 互換の型で受け取る。
-    const handlePointerMove = (nativeEvent: MouseEvent): void => {
-      const resolution = resolveAt(nativeEvent.clientX, nativeEvent.clientY);
+    /** 直近の pointermove の座標。押しただけでポインタを動かしていない間は `null`。 */
+    let lastPointer: { clientX: number; clientY: number } | null = null;
+
+    /** ポインタ位置（画面座標）のドロップ先を解決し、プレビューを更新する。 */
+    const applyPointer = (clientX: number, clientY: number): void => {
+      const resolution = resolveAt(clientX, clientY);
       if (resolution === null) {
         // ドロップ先が解決できない位置（対応ビュー外・カレンダー外など）では
         // プレビューを表示しない。
-        paramsRef.current.calendar.api.setDragPreview(null);
+        preview.clear();
         return;
       }
       const invalid = !isResolutionValid(resolution);
-      paramsRef.current.calendar.api.setDragPreview({
+      preview.set({
         kind: 'create',
         occurrenceKey: null,
         range: resolution.range,
@@ -603,6 +681,23 @@ export function useExternalDrag<TPayload>(
         ...(resolution.resourceId !== undefined ? { resourceId: resolution.resourceId } : {}),
         ...(invalid ? { invalid: true } : {}),
       });
+    };
+
+    // jsdom は PointerEvent 未実装のことがあるため、MouseEvent 互換の型で受け取る。
+    const handlePointerMove = (nativeEvent: MouseEvent): void => {
+      lastPointer = { clientX: nativeEvent.clientX, clientY: nativeEvent.clientY };
+      applyPointer(nativeEvent.clientX, nativeEvent.clientY);
+    };
+
+    /**
+     * ドラッグ中のスクロール（ホイール・トラックパッド・ページのスクロール）。スクロール後は
+     * 同じ画面位置が別のドロップ先を指すため、最後のポインタ位置から解決し直す（解決し
+     * 直さないと、離した位置から求める確定結果と表示中のプレビューが食い違う）。
+     */
+    const handleScroll = (): void => {
+      if (lastPointer !== null) {
+        applyPointer(lastPointer.clientX, lastPointer.clientY);
+      }
     };
 
     const handlePointerUp = (nativeEvent: MouseEvent): void => {
@@ -624,7 +719,7 @@ export function useExternalDrag<TPayload>(
       } catch (error) {
         reportError(error);
       } finally {
-        paramsRef.current.calendar.api.setDragPreview(null);
+        preview.clear();
       }
     };
 
@@ -639,25 +734,32 @@ export function useExternalDrag<TPayload>(
       cancelSession();
     };
 
-    const detachListeners = attachDragSessionListeners({
-      pointermove: handlePointerMove,
-      pointerup: handlePointerUp,
-      pointercancel: handlePointerCancel,
-      keydown: handleKeyDown,
-    });
+    const detachListeners = attachDragSessionListeners(
+      {
+        pointermove: handlePointerMove,
+        pointerup: handlePointerUp,
+        pointercancel: handlePointerCancel,
+        keydown: handleKeyDown,
+        scroll: handleScroll,
+      },
+      pointerId,
+    );
 
-    cleanupRef.current = detachListeners;
+    cleanupRef.current = () => {
+      detachListeners();
+      preview.clear();
+    };
     setIsDragging(true);
   }
 
   function getDraggableProps(payload: TPayload): ExternalDraggableProps {
     return {
       onPointerDown: (event: ReactPointerEvent<HTMLElement>) => {
-        if (event.button !== 0) {
+        if (event.button !== 0 || isNonPrimaryPointer(event.nativeEvent)) {
           return;
         }
         event.preventDefault();
-        startSession(payload);
+        startSession(payload, pointerIdOf(event.nativeEvent));
       },
     };
   }

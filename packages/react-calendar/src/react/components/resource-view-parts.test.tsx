@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import type { EventOccurrence, PositionedOccurrence } from '../../core/types';
 import {
   ariaLabelText,
   sameBusinessHourSlots,
+  sameEventOccurrence,
+  samePositionedOccurrence,
   samePreviewSegment,
   sameResource,
   sameSlots,
@@ -18,6 +21,68 @@ describe('resource-view-parts', () => {
     expect(sameResource(null, { id: 'a', title: 'A' })).toBe(false);
     expect(sameResource({ id: 'a', title: 'A' }, { id: 'a', title: 'A' })).toBe(true);
     expect(sameResource({ id: 'a', title: 'A' }, { id: 'a', title: 'B' })).toBe(false);
+  });
+
+  it('リソースの parentId・extendedProps の違いも等しくないと判定する', () => {
+    const extendedProps = { floor: 3 };
+    expect(
+      sameResource(
+        { id: 'a', title: 'A', parentId: 'p1', extendedProps },
+        { id: 'a', title: 'A', parentId: 'p1', extendedProps },
+      ),
+    ).toBe(true);
+    expect(
+      sameResource(
+        { id: 'a', title: 'A', parentId: 'p1' },
+        { id: 'a', title: 'A', parentId: 'p2' },
+      ),
+    ).toBe(false);
+    expect(
+      sameResource(
+        { id: 'a', title: 'A', extendedProps },
+        { id: 'a', title: 'A', extendedProps: { floor: 5 } },
+      ),
+    ).toBe(false);
+  });
+
+  it('時間指定アイテム・終日アイテムは、イベントのどのフィールドが異なっても等しくないと判定する', () => {
+    const start = new Date('2026-07-15T01:00:00Z');
+    const end = new Date('2026-07-15T02:00:00Z');
+    const base: EventOccurrence = {
+      key: 'e1@2026-07-15T01:00:00.000Z',
+      eventId: 'e1',
+      event: { id: 'e1', title: '会議', start, end, location: '会議室A' },
+      start,
+      end,
+      allDay: false,
+      isRecurring: false,
+      originalStart: start,
+    };
+    const relocated: EventOccurrence = {
+      ...base,
+      event: { ...base.event, location: '会議室B' },
+    };
+    const recurring: EventOccurrence = { ...base, isRecurring: true };
+    const positioned = (occurrence: EventOccurrence): PositionedOccurrence => ({
+      occurrence,
+      startMinutes: 600,
+      endMinutes: 660,
+      left: 0,
+      width: 1,
+      continuesBefore: false,
+      continuesAfter: false,
+    });
+
+    expect(sameEventOccurrence(base, { ...base, event: { ...base.event } })).toBe(true);
+    expect(sameEventOccurrence(base, relocated)).toBe(false);
+    expect(sameEventOccurrence(base, recurring)).toBe(false);
+
+    expect(samePositionedOccurrence(positioned(base), positioned({ ...base }))).toBe(true);
+    expect(samePositionedOccurrence(positioned(base), positioned(relocated))).toBe(false);
+    expect(samePositionedOccurrence(positioned(base), positioned(recurring))).toBe(false);
+    expect(samePositionedOccurrence(positioned(base), { ...positioned(base), left: 0.5 })).toBe(
+      false,
+    );
   });
 
   it('スロット・営業時間・プレビューを内容で比較する', () => {

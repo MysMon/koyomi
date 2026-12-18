@@ -421,6 +421,58 @@ describe('useCalendarShortcuts', () => {
     document.body.removeChild(notEditable);
   });
 
+  it('Shadow DOM 内の input にフォーカス中は無視される（preventDefault もされない）', () => {
+    const calendar = makeCalendar();
+    const setViewSpy = vi.spyOn(calendar.api, 'setView');
+    renderHook(() => useCalendarShortcuts({ calendar }));
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const input = document.createElement('input');
+    host.attachShadow({ mode: 'open' }).appendChild(input);
+    const notPrevented = fireEvent.keyDown(input, { key: 'm', composed: true });
+
+    expect(setViewSpy).not.toHaveBeenCalled();
+    expect(notPrevented).toBe(true);
+
+    document.body.removeChild(host);
+  });
+
+  it('contentEditable 要素の内側にある Shadow DOM 内の要素でも無視される', () => {
+    const calendar = makeCalendar();
+    const setViewSpy = vi.spyOn(calendar.api, 'setView');
+    renderHook(() => useCalendarShortcuts({ calendar }));
+
+    const editable = document.createElement('div');
+    editable.setAttribute('contenteditable', 'true');
+    const host = document.createElement('div');
+    editable.appendChild(host);
+    document.body.appendChild(editable);
+    const inner = document.createElement('span');
+    host.attachShadow({ mode: 'open' }).appendChild(inner);
+    fireEvent.keyDown(inner, { key: 'm', composed: true });
+
+    expect(setViewSpy).not.toHaveBeenCalled();
+
+    document.body.removeChild(editable);
+  });
+
+  it('Shadow DOM 内でも入力欄でない要素（button）ではショートカットが効く', () => {
+    const calendar = makeCalendar({ initialView: 'week' });
+    const setViewSpy = vi.spyOn(calendar.api, 'setView');
+    renderHook(() => useCalendarShortcuts({ calendar }));
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const button = document.createElement('button');
+    host.attachShadow({ mode: 'open' }).appendChild(button);
+    fireEvent.keyDown(button, { key: 'm', composed: true });
+
+    expect(setViewSpy).toHaveBeenCalledWith('month');
+
+    document.body.removeChild(host);
+  });
+
   it('c キーで onCreate が呼ばれる', () => {
     const calendar = makeCalendar();
     const onCreate = vi.fn();

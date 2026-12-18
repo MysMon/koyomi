@@ -211,6 +211,41 @@ describe('enMessages.recurrenceEditor.describeRule', () => {
     },
   );
 
+  it.each([
+    // 東京 7/6 05:00（UTC では 7/5）
+    ['Asia/Tokyo', '2026-07-05T20:00:00Z', 'Jul 6, 2026'],
+    // 東京 7/5 08:00（UTC では 7/4）
+    ['Asia/Tokyo', '2026-07-04T23:00:00Z', 'Jul 5, 2026'],
+    // ニューヨーク 7/5 20:00（UTC では 7/6）
+    ['America/New_York', '2026-07-06T00:00:00Z', 'Jul 5, 2026'],
+    // シドニー 1/1 00:30（UTC では前年の 12/31）
+    ['Australia/Sydney', '2025-12-31T13:30:00Z', 'Jan 1, 2026'],
+  ] satisfies ReadonlyArray<[string, string, string]>)(
+    'context.timeZone を渡すと until をそのタイムゾーンの現地日付で整形する（%s・%s → %s）',
+    (timeZone, untilIso, expectedDate) => {
+      expect(
+        describeRule(
+          { freq: 'daily', interval: 1, end: { type: 'until', until: new Date(untilIso) } },
+          { timeZone },
+        ),
+      ).toBe(`Daily (until ${expectedDate})`);
+    },
+  );
+
+  it('context.timeZone を渡したときの until の日付は ja カタログと同じ日になる', () => {
+    const state = {
+      freq: 'daily',
+      interval: 1,
+      end: { type: 'until', until: new Date('2026-07-05T20:00:00Z') },
+    } as const;
+    const context = { dtstart: new Date('2026-07-01T00:00:00Z'), timeZone: 'Asia/Tokyo' };
+
+    expect(jaMessages.recurrenceEditor.describeRule(state, context)).toBe(
+      '毎日（2026年7月6日まで）',
+    );
+    expect(describeRule(state, context)).toBe('Daily (until Jul 6, 2026)');
+  });
+
   it('end.type=never は末尾に何も付加しない', () => {
     expect(describeRule({ freq: 'daily', interval: 1, end: { type: 'never' } })).toBe('Daily');
   });
@@ -312,6 +347,11 @@ describe('enMessages.recurrenceEditor.unsupportedReason', () => {
       { code: 'monthlyByDayOrdinalOutOfRange' },
       'The week ordinal in BYDAY must be between 1 and 4, or -1 (last), for MONTHLY.',
     ],
+    [
+      { code: 'monthlyByMonthDayOutOfRange' },
+      'BYMONTHDAY must be between 1 and 31, or -1 (last day), for MONTHLY.',
+    ],
+    [{ code: 'countOutOfRange' }, 'Only a COUNT of 1 or more is supported by the editor.'],
     [
       { code: 'invalidRRuleSyntax', detail: 'unexpected token' },
       'Failed to parse RRULE (unexpected token).',

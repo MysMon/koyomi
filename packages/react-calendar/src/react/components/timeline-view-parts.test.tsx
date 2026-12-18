@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { EventOccurrence, TimelineRow } from '../../core/types';
+import type { EventOccurrence, TimelineItem, TimelineRow } from '../../core/types';
 import {
   formatTimelineItemTimeText,
   sameBusinessHourRanges,
@@ -126,5 +126,66 @@ describe('timeline-view-parts', () => {
     expect(sameTimelineRow(row({ depth: 0 }), row({ depth: 1 }))).toBe(false);
     expect(sameTimelineRow(row({ hasChildren: false }), row({ hasChildren: true }))).toBe(false);
     expect(sameTimelineRow(row({ collapsed: false }), row({ collapsed: true }))).toBe(false);
+  });
+
+  it('sameResource はリソースの parentId・extendedProps の違いも等しくないと判定する', () => {
+    const extendedProps = { floor: 3 };
+    expect(
+      sameResource({ id: 'a', title: 'A', extendedProps }, { id: 'a', title: 'A', extendedProps }),
+    ).toBe(true);
+    expect(
+      sameResource(
+        { id: 'a', title: 'A', parentId: 'p1' },
+        { id: 'a', title: 'A', parentId: 'p2' },
+      ),
+    ).toBe(false);
+    expect(
+      sameResource(
+        { id: 'a', title: 'A', extendedProps },
+        { id: 'a', title: 'A', extendedProps: { floor: 5 } },
+      ),
+    ).toBe(false);
+  });
+
+  it('sameTimelineRow は、行内アイテムのイベントのどのフィールドが異なっても等しくないと判定する', () => {
+    const base = occurrence({});
+    const item = (target: EventOccurrence, hidden = false): TimelineItem => ({
+      occurrence: target,
+      startMinutes: 540,
+      endMinutes: 660,
+      lane: 0,
+      hidden,
+      continuesBefore: false,
+      continuesAfter: false,
+    });
+    const relocated = occurrence({ event: { ...base.event, location: '第2ヤード' } });
+
+    expect(
+      sameTimelineRow(row({ items: [item(base)] }), row({ items: [item(occurrence({}))] })),
+    ).toBe(true);
+    expect(sameTimelineRow(row({ items: [item(base)] }), row({ items: [item(relocated)] }))).toBe(
+      false,
+    );
+    expect(
+      sameTimelineRow(
+        row({ items: [item(base)] }),
+        row({ items: [item(occurrence({ isRecurring: true }))] }),
+      ),
+    ).toBe(false);
+    expect(sameTimelineRow(row({ items: [item(base)] }), row({ items: [item(base, true)] }))).toBe(
+      false,
+    );
+  });
+
+  it('sameTimelineRow は overflowCount・hiddenItems の違いも等しくないと判定する', () => {
+    const base = occurrence({});
+    const relocated = occurrence({ event: { ...base.event, location: '第2ヤード' } });
+    expect(
+      sameTimelineRow(row({ hiddenItems: [base] }), row({ hiddenItems: [occurrence({})] })),
+    ).toBe(true);
+    expect(sameTimelineRow(row({ hiddenItems: [base] }), row({ hiddenItems: [relocated] }))).toBe(
+      false,
+    );
+    expect(sameTimelineRow(row({ overflowCount: 0 }), row({ overflowCount: 1 }))).toBe(false);
   });
 });

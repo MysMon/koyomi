@@ -7,14 +7,19 @@
  * America/New_York の 2026 年の DST:
  * - 開始: 2026-03-08 02:00（EST(UTC-5) → EDT(UTC-4)、02:00〜02:59 は存在しない）
  * - 終了: 2026-11-01 02:00（EDT(UTC-4) → EST(UTC-5)、01:00〜01:59 は 2 回現れる）
+ *
+ * Australia/Sydney（実行環境の Asia/Tokyo より東）の 2026 年の DST:
+ * - 終了: 2026-04-05 03:00（AEDT(UTC+11) → AEST(UTC+10)、02:00〜02:59 は 2 回現れる）
+ * - 開始: 2026-10-04 02:00（AEST(UTC+10) → AEDT(UTC+11)、02:00〜02:59 は存在しない）
  */
 import { describe, expect, it } from 'vitest';
 import { expandEvents } from './expansion';
 import { eventsFromIcs, eventsFromIcsWithIssues, eventsToIcs } from './ics';
-import type { CalendarEvent } from './types';
+import type { CalendarEvent, DateRange } from './types';
 
 const TOKYO = 'Asia/Tokyo';
 const NY = 'America/New_York';
+const SYDNEY = 'Australia/Sydney';
 
 /** DTSTAMP を固定して出力を決定的にするための時刻。 */
 const STAMP = new Date('2026-07-01T00:00:00Z');
@@ -32,6 +37,30 @@ function icsText(...lines: string[]): string {
 /** Date の配列を ISO 文字列の配列に変換する（アサーションの可読性のため）。 */
 function toISO(dates: readonly Date[]): string[] {
   return dates.map((d) => d.toISOString());
+}
+
+/** 2026 年 7 月前半の展開範囲（どのタイムゾーンでも 7/1〜7/10 の全日を含む）。 */
+const JULY_RANGE: DateRange = {
+  start: new Date('2026-06-25T00:00:00Z'),
+  end: new Date('2026-07-15T00:00:00Z'),
+};
+
+/** イベントを展開したオカレンス（開始時刻の昇順）を返す。範囲の既定は {@link JULY_RANGE}。 */
+function expandIn(
+  events: readonly CalendarEvent[],
+  displayTimeZone: string,
+  range: DateRange = JULY_RANGE,
+) {
+  return expandEvents({ events, range, displayTimeZone, defaultEventMinutes: 60 });
+}
+
+/** イベントを展開し、オカレンスの開始時刻を ISO 文字列の配列にする。 */
+function occurrenceStarts(
+  events: readonly CalendarEvent[],
+  displayTimeZone: string,
+  range?: DateRange,
+): string[] {
+  return toISO(expandIn(events, displayTimeZone, range).map((o) => o.start));
 }
 
 /** 関数が投げる Error のメッセージを取り出す（投げなければテストを失敗させる）。 */
@@ -505,6 +534,25 @@ describe('eventsFromIcs', () => {
       expect(eventsFromIcs(icsText('BEGIN:VCALENDAR', 'VERSION:2.0', 'END:VCALENDAR'))).toEqual([]);
     });
 
+    it.each([
+      ['空', 'UID:'],
+      ['空白のみ', 'UID:  '],
+    ])('UID の値が%sの VEVENT には出現順の ID を自動生成する', (_label, uidLine) => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART:20260701T010000Z',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          uidLine,
+          'DTSTART:20260702T010000Z',
+          'END:VEVENT',
+        ),
+      );
+      expect(events.map((event) => event.id)).toEqual(['e1', 'ics-event-2']);
+    });
+
     it('UID がない VEVENT には出現順の ID を自動生成する', () => {
       const events = eventsFromIcs(
         icsText('BEGIN:VEVENT', 'DTSTART:20260701T010000Z', 'SUMMARY:A', 'END:VEVENT'),
@@ -553,6 +601,143 @@ describe('eventsFromIcs', () => {
         ),
       );
       expect(events[0]?.title).toBe('とても長いタイトルの続きの部分');
+    });
+
+    it('先頭の BOM（U+FEFF）は無視して取り込む', () => {
+      const events = eventsFromIcs(
+        `\uFEFF${icsText(
+          'BEGIN:VCALENDAR',
+          'VERSION:2.0',
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART:20260701T010000Z',
+          'SUMMARY:A',
+          'END:VEVENT',
+          'END:VCALENDAR',
+        )}`,
+      );
+      expect(events).toEqual([{ id: 'e1', title: 'A', start: '2026-07-01T01:00:00Z' }]);
+    });
+
+    it.each([
+      ['半角スペース', ' ', ' '],
+      ['タブ', '\t', '\t'],
+      ['BEGIN と END で異なる空白', '  ', '\t'],
+    ])('BEGIN / END 行の末尾の空白（%s）は無視して取り込む', (_label, beginSuffix, endSuffix) => {
+      const events = eventsFromIcs(
+        icsText(
+          `BEGIN:VCALENDAR${beginSuffix}`,
+          `BEGIN:VEVENT${beginSuffix}`,
+          'UID:e1',
+          'DTSTART:20260701T010000Z',
+          'SUMMARY:A',
+          `END:VEVENT${endSuffix}`,
+          `END:VCALENDAR${endSuffix}`,
+        ),
+      );
+      expect(events).toEqual([{ id: 'e1', title: 'A', start: '2026-07-01T01:00:00Z' }]);
+    });
+
+    it.each([
+      ['半角スペース', ' '],
+      ['タブ', '\t'],
+    ])('UID・日時・繰り返しの値の末尾の空白（%s）は無視して取り込む', (_label, suffix) => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          `UID:e1${suffix}`,
+          `DTSTART;TZID=Asia/Tokyo:20260701T100000${suffix}`,
+          `DTEND;TZID=Asia/Tokyo:20260701T110000${suffix}`,
+          `RRULE:FREQ=DAILY;COUNT=5${suffix}`,
+          `EXDATE;TZID=Asia/Tokyo:20260702T100000,20260703T100000${suffix}`,
+          `RDATE;TZID=Asia/Tokyo:20260710T100000${suffix}`,
+          'SUMMARY:A',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:e1',
+          `RECURRENCE-ID;TZID=Asia/Tokyo:20260704T100000${suffix}`,
+          'DTSTART;TZID=Asia/Tokyo:20260704T150000',
+          'SUMMARY:B',
+          'END:VEVENT',
+        ),
+      );
+      expect(events).toEqual([
+        {
+          id: 'e1',
+          title: 'A',
+          start: '2026-07-01T10:00:00',
+          end: '2026-07-01T11:00:00',
+          timeZone: TOKYO,
+          rrule: 'FREQ=DAILY;COUNT=5',
+          exdates: ['2026-07-02T10:00:00', '2026-07-03T10:00:00'],
+          rdates: ['2026-07-10T10:00:00'],
+        },
+        {
+          id: 'e1@20260704T100000',
+          title: 'B',
+          start: '2026-07-04T15:00:00',
+          timeZone: TOKYO,
+          recurringEventId: 'e1',
+          originalStart: '2026-07-04T10:00:00',
+        },
+      ]);
+    });
+
+    it('カンマ区切りの EXDATE / RDATE の各値の前後の空白は無視する', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=Asia/Tokyo:20260701T100000',
+          'RRULE:FREQ=DAILY;COUNT=5',
+          'EXDATE;TZID=Asia/Tokyo:20260702T100000, 20260703T100000',
+          'RDATE;TZID=Asia/Tokyo:20260710T100000 , 20260711T100000',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+      );
+      expect(events[0]?.exdates).toEqual(['2026-07-02T10:00:00', '2026-07-03T10:00:00']);
+      expect(events[0]?.rdates).toEqual(['2026-07-10T10:00:00', '2026-07-11T10:00:00']);
+    });
+
+    it('STATUS の値の末尾の空白は無視し、CANCELLED のオーバーライドをマスターの exdates にする', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=Asia/Tokyo:20260701T100000',
+          'RRULE:FREQ=DAILY;COUNT=3',
+          'SUMMARY:A',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'RECURRENCE-ID;TZID=Asia/Tokyo:20260702T100000',
+          'DTSTART;TZID=Asia/Tokyo:20260702T100000',
+          'STATUS:CANCELLED ',
+          'END:VEVENT',
+        ),
+      );
+      expect(events).toHaveLength(1);
+      expect(events[0]?.exdates).toEqual(['2026-07-02T10:00:00']);
+    });
+
+    it('SUMMARY / LOCATION / DESCRIPTION の値の前後の空白は保持する', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART:20260701T010000Z',
+          'SUMMARY: A ',
+          'LOCATION: 会議室 ',
+          'DESCRIPTION: メモ ',
+          'END:VEVENT',
+        ),
+      );
+      expect(events[0]).toMatchObject({
+        title: ' A ',
+        location: ' 会議室 ',
+        description: ' メモ ',
+      });
     });
   });
 
@@ -634,6 +819,355 @@ describe('eventsFromIcs', () => {
       expect(end).toBeInstanceOf(Date);
       // NY 7/5 22:00 EDT = 2026-07-06T02:00:00Z
       expect(end instanceof Date ? end.toISOString() : end).toBe('2026-07-06T02:00:00.000Z');
+    });
+
+    it.each([
+      ['DTSTART と同じ日付', '20260701'],
+      ['DTSTART より前の日付', '20260630'],
+    ])(
+      '終日イベントの DTEND が%sなら、end を設定せず 1 日の終日イベントとして取り込む',
+      (_label, dtend) => {
+        const events = eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            'DTSTART;VALUE=DATE:20260701',
+            `DTEND;VALUE=DATE:${dtend}`,
+            'SUMMARY:A',
+            'END:VEVENT',
+          ),
+        );
+        expect(events).toEqual([{ id: 'e1', title: 'A', start: '2026-07-01', allDay: true }]);
+        // 表示 TZ（NY、EDT: UTC-4）の 7/1 0:00 〜 7/2 0:00 の 1 日として表示される
+        const occurrences = expandIn(events, NY);
+        expect(occurrences.map((o) => [o.start.toISOString(), o.end.toISOString()])).toEqual([
+          ['2026-07-01T04:00:00.000Z', '2026-07-02T04:00:00.000Z'],
+        ]);
+      },
+    );
+
+    it.each([
+      ['UTC 形式', 'DTSTART:20260701T100000Z', 'DTEND:20260701T100000Z'],
+      [
+        '同じ TZID',
+        'DTSTART;TZID=America/New_York:20260701T210000',
+        'DTEND;TZID=America/New_York:20260701T210000',
+      ],
+      [
+        // 東京 7/6 10:00 = 2026-07-06T01:00Z = NY 7/5 21:00（EDT: UTC-4）
+        '異なる TZID で同じ時点',
+        'DTSTART;TZID=Asia/Tokyo:20260706T100000',
+        'DTEND;TZID=America/New_York:20260705T210000',
+      ],
+      ['フローティング', 'DTSTART:20260701T100000', 'DTEND:20260701T100000'],
+    ])(
+      '時間指定イベントの DTEND が DTSTART と同じ時刻（%s）なら、end を設定せず既定の長さで表示される',
+      (_label, dtstart, dtend) => {
+        const events = eventsFromIcs(
+          icsText('BEGIN:VEVENT', 'UID:e1', dtstart, dtend, 'SUMMARY:A', 'END:VEVENT'),
+          { timeZone: SYDNEY },
+        );
+        expect(events).toHaveLength(1);
+        expect(events[0]?.end).toBeUndefined();
+        const occurrences = expandIn(events, SYDNEY);
+        expect(occurrences).toHaveLength(1);
+        // 長さは展開時の defaultEventMinutes（60 分）
+        expect(occurrences.map((o) => o.end.getTime() - o.start.getTime())).toEqual([60 * 60_000]);
+      },
+    );
+
+    it.each([
+      ['UTC 形式', 'DTSTART:20260701T100000Z', 'DTEND:20260701T095959Z'],
+      [
+        '同じ TZID',
+        'DTSTART;TZID=America/New_York:20260701T210000',
+        'DTEND;TZID=America/New_York:20260701T200000',
+      ],
+      [
+        // 東京 7/6 10:00 = 2026-07-06T01:00Z、NY 7/5 20:00（EDT: UTC-4）= 2026-07-06T00:00Z
+        '異なる TZID',
+        'DTSTART;TZID=Asia/Tokyo:20260706T100000',
+        'DTEND;TZID=America/New_York:20260705T200000',
+      ],
+      ['フローティング', 'DTSTART:20260701T100000', 'DTEND:20260630T100000'],
+    ])(
+      '時間指定イベントの DTEND が DTSTART より前（%s）なら、end を設定せず既定の長さで表示される',
+      (_label, dtstart, dtend) => {
+        const events = eventsFromIcs(
+          icsText('BEGIN:VEVENT', 'UID:e1', dtstart, dtend, 'SUMMARY:A', 'END:VEVENT'),
+          { timeZone: SYDNEY },
+        );
+        expect(events).toHaveLength(1);
+        expect(events[0]?.end).toBeUndefined();
+        const occurrences = expandIn(events, SYDNEY);
+        expect(occurrences).toHaveLength(1);
+        // 長さは展開時の defaultEventMinutes（60 分）
+        expect(occurrences.map((o) => o.end.getTime() - o.start.getTime())).toEqual([60 * 60_000]);
+      },
+    );
+  });
+
+  describe('DURATION', () => {
+    it.each([
+      ['PT30M', '2026-07-01T01:30:00Z'],
+      ['PT1H30M15S', '2026-07-01T02:30:15Z'],
+      ['PT90S', '2026-07-01T01:01:30Z'],
+      ['PT36H', '2026-07-02T13:00:00Z'],
+      ['+PT15M', '2026-07-01T01:15:00Z'],
+      ['P2D', '2026-07-03T01:00:00Z'],
+      ['P1W', '2026-07-08T01:00:00Z'],
+      ['P1DT2H', '2026-07-02T03:00:00Z'],
+      ['pt30m', '2026-07-01T01:30:00Z'],
+    ])(
+      'DTEND がなく DURATION:%s があれば、開始に加算した時刻を end にする',
+      (duration, expectedEnd) => {
+        const events = eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            'DTSTART:20260701T010000Z',
+            `DURATION:${duration}`,
+            'SUMMARY:A',
+            'END:VEVENT',
+          ),
+        );
+        expect(events).toEqual([
+          { id: 'e1', title: 'A', start: '2026-07-01T01:00:00Z', end: expectedEnd },
+        ]);
+      },
+    );
+
+    it('TZID 付きの DTSTART では、end もイベント TZ の現地時刻（オフセットなし文字列）になる', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=America/New_York:20260706T100000',
+          'DURATION:PT1H30M',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+      );
+      expect(events).toEqual([
+        {
+          id: 'e1',
+          title: 'A',
+          start: '2026-07-06T10:00:00',
+          end: '2026-07-06T11:30:00',
+          timeZone: NY,
+        },
+      ]);
+    });
+
+    it.each([
+      // NY の DST 開始日（3/8、23 時間の日）を跨ぐ
+      ['暦日の 1 日（NY・春）', NY, '20260307T090000', 'P1D', '2026-03-08T09:00:00', 23],
+      ['実時間の 24 時間（NY・春）', NY, '20260307T090000', 'PT24H', '2026-03-08T10:00:00', 24],
+      ['暦日の後に実時間（NY・春）', NY, '20260307T090000', 'P1DT1H', '2026-03-08T10:00:00', 24],
+      // NY の DST 終了日（11/1、25 時間の日）を跨ぐ
+      ['暦日の 1 日（NY・秋）', NY, '20261031T090000', 'P1D', '2026-11-01T09:00:00', 25],
+      ['実時間の 24 時間（NY・秋）', NY, '20261031T090000', 'PT24H', '2026-11-01T08:00:00', 24],
+      // シドニーの DST 終了日（4/5、25 時間の日）・開始日（10/4、23 時間の日）を跨ぐ
+      ['暦日の 1 日（シドニー・秋）', SYDNEY, '20260404T090000', 'P1D', '2026-04-05T09:00:00', 25],
+      ['暦日の 1 日（シドニー・春）', SYDNEY, '20261003T090000', 'P1D', '2026-10-04T09:00:00', 23],
+      [
+        '暦日の 1 週間（シドニー・春）',
+        SYDNEY,
+        '20261003T090000',
+        'P1W',
+        '2026-10-10T09:00:00',
+        167,
+      ],
+    ])(
+      '日・週はイベント TZ の暦日として、時・分・秒は実時間として加算する: %s',
+      (_label, tzid, dtstart, duration, expectedEnd, expectedHours) => {
+        const events = eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            `DTSTART;TZID=${tzid}:${dtstart}`,
+            `DURATION:${duration}`,
+            'SUMMARY:A',
+            'END:VEVENT',
+          ),
+        );
+        expect(events[0]?.end).toBe(expectedEnd);
+        const occurrences = expandIn(events, TOKYO, {
+          start: new Date('2026-01-01T00:00:00Z'),
+          end: new Date('2027-01-01T00:00:00Z'),
+        });
+        expect(occurrences.map((o) => (o.end.getTime() - o.start.getTime()) / 3_600_000)).toEqual([
+          expectedHours,
+        ]);
+      },
+    );
+
+    it('終了が DST の巻き戻りで 2 回現れる現地時刻の 2 回目になる場合、end は絶対時刻の Date になる', () => {
+      const icsWith = (duration: string) =>
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=America/New_York:20261101T003000', // 00:30 EDT = 04:30Z
+          `DURATION:${duration}`,
+          'SUMMARY:A',
+          'END:VEVENT',
+        );
+      // 30 分後は 1 回目の 01:00（EDT）= 05:00Z。現地時刻の文字列で一意に表せる
+      expect(eventsFromIcs(icsWith('PT30M'))[0]?.end).toBe('2026-11-01T01:00:00');
+      // 1 時間 30 分後は 2 回目の 01:00（EST）= 06:00Z。現地時刻の文字列は 1 回目を指すため Date で保持する
+      const end = eventsFromIcs(icsWith('PT1H30M'))[0]?.end;
+      expect(end).toBeInstanceOf(Date);
+      expect(end instanceof Date ? end.toISOString() : end).toBe('2026-11-01T06:00:00.000Z');
+    });
+
+    it.each([
+      ['PT45M', '2026-03-08T02:15:00'],
+      ['P1DT1H', '2026-03-09T02:30:00'],
+    ])(
+      'フローティングの DTSTART では、表示タイムゾーンに依存せず現地時刻のまま DURATION:%s を加算する',
+      (duration, expectedEnd) => {
+        // NY の 2026-03-08 02:00〜02:59 は存在しない現地時刻だが、フローティングの値は
+        // タイムゾーンを持たないため、数字どおりに加算した現地時刻を end にする
+        const ics = icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART:20260308T013000',
+          `DURATION:${duration}`,
+          'SUMMARY:A',
+          'END:VEVENT',
+        );
+        for (const timeZone of [NY, TOKYO, SYDNEY]) {
+          expect(eventsFromIcs(ics, { timeZone })).toEqual([
+            { id: 'e1', title: 'A', start: '2026-03-08T01:30:00', end: expectedEnd },
+          ]);
+        }
+      },
+    );
+
+    it.each([
+      ['20260801', 'P1D', '2026-08-02'],
+      ['20260801', 'P3D', '2026-08-04'],
+      ['20260801', 'P1W', '2026-08-08'],
+      ['20260830', 'P3D', '2026-09-02'],
+    ])(
+      '終日イベント（DTSTART;VALUE=DATE:%s）の DURATION:%s は排他的な終了日になる',
+      (dtstart, duration, expectedEnd) => {
+        const events = eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            `DTSTART;VALUE=DATE:${dtstart}`,
+            `DURATION:${duration}`,
+            'SUMMARY:A',
+            'END:VEVENT',
+          ),
+        );
+        expect(events[0]?.allDay).toBe(true);
+        expect(events[0]?.end).toBe(expectedEnd);
+      },
+    );
+
+    it.each(['PT12H', 'P1DT12H'])(
+      '終日イベントの DURATION:%s（時・分・秒を含む）は DURATION がないものとして扱う',
+      (duration) => {
+        const events = eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            'DTSTART;VALUE=DATE:20260801',
+            `DURATION:${duration}`,
+            'SUMMARY:A',
+            'END:VEVENT',
+          ),
+        );
+        expect(events).toEqual([{ id: 'e1', title: 'A', start: '2026-08-01', allDay: true }]);
+      },
+    );
+
+    it.each([
+      // 長さ 0
+      'PT0S',
+      'P0D',
+      'P0W',
+      // 負の長さ
+      '-PT30M',
+      '-P1D',
+      // 解釈できない値
+      'P',
+      'PT',
+      'P1DT',
+      'P1H',
+      'PT1D',
+      'PT1M30H',
+      'P1W2D',
+      'P1.5D',
+      '30M',
+      'abc',
+      '',
+      // 結果が表現できる範囲を超える
+      'P999999999999D',
+    ])(
+      "DURATION:'%s'（0 以下・解釈できない値）は DURATION がないものとして扱い、issue にもしない",
+      (duration) => {
+        const ics = (dtstart: string) =>
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            dtstart,
+            `DURATION:${duration}`,
+            'SUMMARY:A',
+            'END:VEVENT',
+          );
+        expect(eventsFromIcs(ics('DTSTART:20260701T010000Z'))).toEqual([
+          { id: 'e1', title: 'A', start: '2026-07-01T01:00:00Z' },
+        ]);
+        expect(eventsFromIcs(ics('DTSTART;VALUE=DATE:20260801'))).toEqual([
+          { id: 'e1', title: 'A', start: '2026-08-01', allDay: true },
+        ]);
+        expect(eventsFromIcsWithIssues(ics('DTSTART:20260701T010000Z')).issues).toEqual([]);
+      },
+    );
+
+    it('DTEND と DURATION の両方がある場合は、記載順に関わらず DTEND を end にする', () => {
+      const withLines = (...lines: string[]) =>
+        eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            'DTSTART:20260701T010000Z',
+            ...lines,
+            'SUMMARY:A',
+            'END:VEVENT',
+          ),
+        );
+      expect(withLines('DTEND:20260701T030000Z', 'DURATION:PT30M')[0]?.end).toBe(
+        '2026-07-01T03:00:00Z',
+      );
+      expect(withLines('DURATION:PT30M', 'DTEND:20260701T030000Z')[0]?.end).toBe(
+        '2026-07-01T03:00:00Z',
+      );
+    });
+
+    it('繰り返しのマスターの DURATION は各オカレンスの長さになる', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=America/New_York:20260701T210000',
+          'DURATION:PT1H30M',
+          'RRULE:FREQ=DAILY;COUNT=3',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+      );
+      expect(expandIn(events, NY).map((o) => [o.start.toISOString(), o.end.toISOString()])).toEqual(
+        [
+          // NY 21:00〜22:30（EDT: UTC-4）
+          ['2026-07-02T01:00:00.000Z', '2026-07-02T02:30:00.000Z'],
+          ['2026-07-03T01:00:00.000Z', '2026-07-03T02:30:00.000Z'],
+          ['2026-07-04T01:00:00.000Z', '2026-07-04T02:30:00.000Z'],
+        ],
+      );
     });
   });
 
@@ -727,6 +1261,453 @@ describe('eventsFromIcs', () => {
       );
       expect(events[0]?.rrule).toContain('UNTIL=20260810');
       expect(events[0]?.rrule).not.toContain('UNTIL=20260810T');
+    });
+
+    it('時間指定シリーズの日付形式の UNTIL は、イベント TZ でその日の終わりまで（その日を含む）として取り込む', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=America/New_York:20260701T210000',
+          'RRULE:FREQ=DAILY;UNTIL=20260705',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+        { timeZone: NY },
+      );
+      // UNTIL の数字はイベント TZ の現地時刻（NY 7/5 23:59:59）
+      expect(events[0]?.rrule).toBe('FREQ=DAILY;UNTIL=20260705T235959Z');
+      // NY 7/1〜7/5 の各 21:00（EDT: UTC-4）。7/5 21:00 = 2026-07-06T01:00Z まで含む
+      expect(occurrenceStarts(events, NY)).toEqual([
+        '2026-07-02T01:00:00.000Z',
+        '2026-07-03T01:00:00.000Z',
+        '2026-07-04T01:00:00.000Z',
+        '2026-07-05T01:00:00.000Z',
+        '2026-07-06T01:00:00.000Z',
+      ]);
+    });
+
+    it.each([
+      // [イベント TZ, 開始の現地時刻, 7/5 のオカレンスの絶対時刻]
+      [TOKYO, '080000', '2026-07-04T23:00:00.000Z'], // 東京 7/5 08:00（UTC+9）
+      [TOKYO, '100000', '2026-07-05T01:00:00.000Z'], // 東京 7/5 10:00
+      [SYDNEY, '080000', '2026-07-04T22:00:00.000Z'], // シドニー 7/5 08:00（AEST: UTC+10）
+      [SYDNEY, '230000', '2026-07-05T13:00:00.000Z'], // シドニー 7/5 23:00
+      [NY, '003000', '2026-07-05T04:30:00.000Z'], // NY 7/5 00:30（EDT: UTC-4）
+    ])(
+      '日付形式の UNTIL の打ち切り位置は、UTC オフセットや開始時刻に依存しない（%s の %s 開始）',
+      (tzid, time, lastStart) => {
+        const events = eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            `DTSTART;TZID=${tzid}:20260701T${time}`,
+            'RRULE:FREQ=DAILY;UNTIL=20260705',
+            'SUMMARY:A',
+            'END:VEVENT',
+          ),
+        );
+        // どの構成でも 7/1〜7/5 の 5 回で、最後は現地 7/5 のオカレンス
+        const starts = occurrenceStarts(events, TOKYO);
+        expect(starts).toHaveLength(5);
+        expect(starts.at(-1)).toBe(lastStart);
+      },
+    );
+
+    it.each([
+      // NY の DST 終了日（11/1、25 時間の日）。11/1 23:30 は EST（UTC-5）
+      [
+        '20261030T233000',
+        '20261101',
+        ['2026-10-31T03:30:00.000Z', '2026-11-01T03:30:00.000Z', '2026-11-02T04:30:00.000Z'],
+      ],
+      // NY の DST 開始日（3/8、23 時間の日）。3/8 23:30 は EDT（UTC-4）
+      [
+        '20260306T233000',
+        '20260308',
+        ['2026-03-07T04:30:00.000Z', '2026-03-08T04:30:00.000Z', '2026-03-09T03:30:00.000Z'],
+      ],
+    ])(
+      '日付形式の UNTIL が DST の切替日でも、その日の最後のオカレンスまで含む（DTSTART %s、UNTIL %s）',
+      (dtstart, until, expectedStarts) => {
+        const events = eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            `DTSTART;TZID=America/New_York:${dtstart}`,
+            `RRULE:FREQ=DAILY;UNTIL=${until}`,
+            'SUMMARY:A',
+            'END:VEVENT',
+          ),
+        );
+        expect(
+          occurrenceStarts(events, TOKYO, {
+            start: new Date('2026-01-01T00:00:00Z'),
+            end: new Date('2027-01-01T00:00:00Z'),
+          }),
+        ).toEqual(expectedStarts);
+      },
+    );
+
+    it('フローティングのシリーズの日付形式の UNTIL は、表示タイムゾーンでその日の終わりまでとして取り込む', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART:20260701T100000',
+          'RRULE:FREQ=DAILY;UNTIL=20260705',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+        { timeZone: NY },
+      );
+      expect(events[0]?.rrule).toBe('FREQ=DAILY;UNTIL=20260705T235959Z');
+      // NY 7/1〜7/5 の各 10:00（EDT: UTC-4）
+      expect(occurrenceStarts(events, NY)).toEqual([
+        '2026-07-01T14:00:00.000Z',
+        '2026-07-02T14:00:00.000Z',
+        '2026-07-03T14:00:00.000Z',
+        '2026-07-04T14:00:00.000Z',
+        '2026-07-05T14:00:00.000Z',
+      ]);
+    });
+
+    it('UTC 形式のシリーズの日付形式の UNTIL は、表示タイムゾーンでその日の終わりまでとして取り込む', () => {
+      const ics = icsText(
+        'BEGIN:VEVENT',
+        'UID:e1',
+        'DTSTART:20260702T010000Z',
+        'RRULE:FREQ=DAILY;UNTIL=20260705',
+        'SUMMARY:A',
+        'END:VEVENT',
+      );
+      // 表示 TZ が NY なら開始は NY 7/1 21:00。NY 7/5 21:00 = 2026-07-06T01:00Z まで含む
+      const inNewYork = eventsFromIcs(ics, { timeZone: NY });
+      expect(inNewYork[0]?.rrule).toBe('FREQ=DAILY;UNTIL=20260705T235959Z');
+      expect(occurrenceStarts(inNewYork, NY)).toEqual([
+        '2026-07-02T01:00:00.000Z',
+        '2026-07-03T01:00:00.000Z',
+        '2026-07-04T01:00:00.000Z',
+        '2026-07-05T01:00:00.000Z',
+        '2026-07-06T01:00:00.000Z',
+      ]);
+      // 表示 TZ がシドニーなら開始はシドニー 7/2 11:00。シドニー 7/5 11:00 = 2026-07-05T01:00Z まで含む
+      const inSydney = eventsFromIcs(ics, { timeZone: SYDNEY });
+      expect(occurrenceStarts(inSydney, SYDNEY)).toEqual([
+        '2026-07-02T01:00:00.000Z',
+        '2026-07-03T01:00:00.000Z',
+        '2026-07-04T01:00:00.000Z',
+        '2026-07-05T01:00:00.000Z',
+      ]);
+    });
+
+    it('時間指定シリーズ（TZID 付き）の日付形式の EXDATE は、その日付に開始するオカレンスを除外する', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=America/New_York:20260701T210000',
+          'RRULE:FREQ=DAILY;COUNT=4',
+          'EXDATE;VALUE=DATE:20260702',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+      );
+      expect(events[0]?.exdates).toEqual(['2026-07-02T21:00:00']);
+      // NY 7/1・7/3・7/4 の 21:00（EDT: UTC-4）。7/2 21:00 = 2026-07-03T01:00Z は除外される
+      expect(occurrenceStarts(events, TOKYO)).toEqual([
+        '2026-07-02T01:00:00.000Z',
+        '2026-07-04T01:00:00.000Z',
+        '2026-07-05T01:00:00.000Z',
+      ]);
+    });
+
+    it('フローティングのシリーズの日付形式の EXDATE は、DTSTART と同じ現地時刻の値として取り込む', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART:20260701T100000',
+          'RRULE:FREQ=DAILY;COUNT=4',
+          'EXDATE;VALUE=DATE:20260702,20260704',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+        { timeZone: SYDNEY },
+      );
+      expect(events[0]?.exdates).toEqual(['2026-07-02T10:00:00', '2026-07-04T10:00:00']);
+      // シドニー 7/1・7/3 の 10:00（AEST: UTC+10）
+      expect(occurrenceStarts(events, SYDNEY)).toEqual([
+        '2026-07-01T00:00:00.000Z',
+        '2026-07-03T00:00:00.000Z',
+      ]);
+    });
+
+    it('UTC 形式のシリーズの日付形式の EXDATE は、表示タイムゾーンでその日付に開始するオカレンスを除外する', () => {
+      const ics = icsText(
+        'BEGIN:VEVENT',
+        'UID:e1',
+        'DTSTART:20260702T010000Z',
+        'RRULE:FREQ=DAILY;COUNT=4',
+        'EXDATE;VALUE=DATE:20260702',
+        'SUMMARY:A',
+        'END:VEVENT',
+      );
+      // 表示 TZ が NY なら各オカレンスは NY 21:00。NY 7/2 21:00 = 2026-07-03T01:00Z を除外する
+      const inNewYork = eventsFromIcs(ics, { timeZone: NY });
+      expect(inNewYork[0]?.exdates).toEqual(['2026-07-03T01:00:00Z']);
+      expect(occurrenceStarts(inNewYork, NY)).toEqual([
+        '2026-07-02T01:00:00.000Z',
+        '2026-07-04T01:00:00.000Z',
+        '2026-07-05T01:00:00.000Z',
+      ]);
+      // 表示 TZ がシドニーなら各オカレンスはシドニー 11:00。シドニー 7/2 11:00 = 2026-07-02T01:00Z を除外する
+      const inSydney = eventsFromIcs(ics, { timeZone: SYDNEY });
+      expect(inSydney[0]?.exdates).toEqual(['2026-07-02T01:00:00Z']);
+      expect(occurrenceStarts(inSydney, SYDNEY)).toEqual([
+        '2026-07-03T01:00:00.000Z',
+        '2026-07-04T01:00:00.000Z',
+        '2026-07-05T01:00:00.000Z',
+      ]);
+    });
+
+    it.each([
+      // NY の DST 開始日: 3/8 02:30 は存在せず、オカレンスは 03:30 EDT（07:30Z）に繰り上がる
+      ['20260307T023000', '20260308', ['2026-03-07T07:30:00.000Z', '2026-03-09T06:30:00.000Z']],
+      // NY の DST 終了日: 11/1 01:30 は 2 回現れ、オカレンスは 1 回目（EDT、05:30Z）
+      ['20261031T013000', '20261101', ['2026-10-31T05:30:00.000Z', '2026-11-02T06:30:00.000Z']],
+    ])(
+      '日付形式の EXDATE が DST の切替日でも、その日のオカレンスを除外する（DTSTART %s、EXDATE %s）',
+      (dtstart, exdate, expectedStarts) => {
+        const events = eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            `DTSTART;TZID=America/New_York:${dtstart}`,
+            'RRULE:FREQ=DAILY;COUNT=3',
+            `EXDATE;VALUE=DATE:${exdate}`,
+            'SUMMARY:A',
+            'END:VEVENT',
+          ),
+        );
+        expect(
+          occurrenceStarts(events, TOKYO, {
+            start: new Date('2026-01-01T00:00:00Z'),
+            end: new Date('2027-01-01T00:00:00Z'),
+          }),
+        ).toEqual(expectedStarts);
+      },
+    );
+
+    it('時間指定シリーズ（TZID 付き）の日付形式の RDATE は、その日付の DTSTART と同じ現地時刻のオカレンスを追加する', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=America/New_York:20260701T210000',
+          'RRULE:FREQ=DAILY;COUNT=2',
+          'RDATE;VALUE=DATE:20260710',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+      );
+      expect(events[0]?.rdates).toEqual(['2026-07-10T21:00:00']);
+      // NY 7/1・7/2・7/10 の 21:00（EDT: UTC-4）
+      expect(occurrenceStarts(events, TOKYO)).toEqual([
+        '2026-07-02T01:00:00.000Z',
+        '2026-07-03T01:00:00.000Z',
+        '2026-07-11T01:00:00.000Z',
+      ]);
+    });
+
+    it('フローティングのシリーズの日付形式の RDATE は、DTSTART と同じ現地時刻の値として取り込む', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART:20260701T100000',
+          'RDATE;VALUE=DATE:20260705,20260708',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+        { timeZone: SYDNEY },
+      );
+      expect(events[0]?.rdates).toEqual(['2026-07-05T10:00:00', '2026-07-08T10:00:00']);
+      // シドニー 7/1・7/5・7/8 の 10:00（AEST: UTC+10）
+      expect(occurrenceStarts(events, SYDNEY)).toEqual([
+        '2026-07-01T00:00:00.000Z',
+        '2026-07-05T00:00:00.000Z',
+        '2026-07-08T00:00:00.000Z',
+      ]);
+    });
+
+    it('UTC 形式のシリーズの日付形式の RDATE は、表示タイムゾーンでその日付の同じ現地時刻のオカレンスを追加する', () => {
+      const ics = icsText(
+        'BEGIN:VEVENT',
+        'UID:e1',
+        'DTSTART:20260702T010000Z',
+        'RDATE;VALUE=DATE:20260710',
+        'SUMMARY:A',
+        'END:VEVENT',
+      );
+      // 表示 TZ が NY なら DTSTART は NY 7/1 21:00。NY 7/10 21:00 = 2026-07-11T01:00Z を追加する
+      const inNewYork = eventsFromIcs(ics, { timeZone: NY });
+      expect(inNewYork[0]?.rdates).toEqual(['2026-07-11T01:00:00Z']);
+      expect(occurrenceStarts(inNewYork, NY)).toEqual([
+        '2026-07-02T01:00:00.000Z',
+        '2026-07-11T01:00:00.000Z',
+      ]);
+    });
+
+    it('終日シリーズの日付形式の RDATE は日付のまま取り込む', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;VALUE=DATE:20260801',
+          'RDATE;VALUE=DATE:20260805',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+      );
+      expect(events[0]?.rdates).toEqual(['2026-08-05']);
+    });
+
+    it('終日シリーズの日付形式の EXDATE は日付のまま取り込む', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;VALUE=DATE:20260801',
+          'RRULE:FREQ=DAILY;COUNT=3',
+          'EXDATE;VALUE=DATE:20260802',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+      );
+      expect(events[0]?.exdates).toEqual(['2026-08-02']);
+    });
+
+    describe('時間指定シリーズに対する日付形式の RECURRENCE-ID', () => {
+      const masterLines = [
+        'BEGIN:VEVENT',
+        'UID:m1',
+        'DTSTART;TZID=America/New_York:20260701T210000',
+        'RRULE:FREQ=DAILY;COUNT=4',
+        'SUMMARY:毎晩',
+        'END:VEVENT',
+      ];
+      const overrideLines = [
+        'BEGIN:VEVENT',
+        'UID:m1',
+        'RECURRENCE-ID;VALUE=DATE:20260702',
+        'DTSTART;TZID=America/New_York:20260702T220000',
+        'SUMMARY:1 時間遅らせた回',
+        'END:VEVENT',
+      ];
+
+      it.each([
+        ['マスターが先', [...masterLines, ...overrideLines]],
+        ['オーバーライドが先', [...overrideLines, ...masterLines]],
+      ])('その日付に開始するオカレンスのオーバーライドになる（%s）', (_label, lines) => {
+        const events = eventsFromIcs(icsText(...lines));
+        const override = events.find((event) => event.recurringEventId !== undefined);
+        expect(override).toEqual({
+          id: 'm1@20260702',
+          title: '1 時間遅らせた回',
+          start: '2026-07-02T22:00:00',
+          timeZone: NY,
+          recurringEventId: 'm1',
+          // マスターの DTSTART と同じ現地時刻（NY 21:00）のオカレンスを指す
+          originalStart: '2026-07-02T21:00:00',
+        });
+        // NY 7/2 21:00（2026-07-03T01:00Z）のオカレンスが 22:00（02:00Z）のオーバーライドに置き換わる
+        expect(expandIn(events, TOKYO).map((o) => [o.start.toISOString(), o.event.title])).toEqual([
+          ['2026-07-02T01:00:00.000Z', '毎晩'],
+          ['2026-07-03T02:00:00.000Z', '1 時間遅らせた回'],
+          ['2026-07-04T01:00:00.000Z', '毎晩'],
+          ['2026-07-05T01:00:00.000Z', '毎晩'],
+        ]);
+      });
+
+      it('オーバーライドの TZID がマスターと異なる場合、originalStart は絶対時刻の Date になる', () => {
+        const events = eventsFromIcs(
+          icsText(
+            ...masterLines,
+            'BEGIN:VEVENT',
+            'UID:m1',
+            'RECURRENCE-ID;VALUE=DATE:20260702',
+            'DTSTART;TZID=Asia/Tokyo:20260703T110000', // = 2026-07-03T02:00Z
+            'SUMMARY:1 時間遅らせた回',
+            'END:VEVENT',
+          ),
+        );
+        const originalStart = events[1]?.originalStart;
+        expect(originalStart).toBeInstanceOf(Date);
+        // NY 7/2 21:00（EDT: UTC-4）
+        expect(originalStart instanceof Date ? originalStart.toISOString() : originalStart).toBe(
+          '2026-07-03T01:00:00.000Z',
+        );
+        expect(occurrenceStarts(events, TOKYO)).toEqual([
+          '2026-07-02T01:00:00.000Z',
+          '2026-07-03T02:00:00.000Z',
+          '2026-07-04T01:00:00.000Z',
+          '2026-07-05T01:00:00.000Z',
+        ]);
+      });
+
+      it('STATUS:CANCELLED のオーバーライドは、その日付に開始するオカレンスを除外する', () => {
+        const events = eventsFromIcs(
+          icsText(
+            ...masterLines,
+            'BEGIN:VEVENT',
+            'UID:m1',
+            'RECURRENCE-ID;VALUE=DATE:20260702',
+            'DTSTART;TZID=America/New_York:20260702T210000',
+            'STATUS:CANCELLED',
+            'END:VEVENT',
+          ),
+        );
+        expect(events).toHaveLength(1);
+        expect(events[0]?.exdates).toEqual(['2026-07-02T21:00:00']);
+        expect(occurrenceStarts(events, TOKYO)).toEqual([
+          '2026-07-02T01:00:00.000Z',
+          '2026-07-04T01:00:00.000Z',
+          '2026-07-05T01:00:00.000Z',
+        ]);
+      });
+
+      it('UTC 形式のマスターでは、表示タイムゾーンでその日付に開始するオカレンスを指す', () => {
+        const events = eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:m1',
+            'DTSTART:20260702T010000Z', // シドニー 7/2 11:00（AEST: UTC+10）
+            'RRULE:FREQ=DAILY;COUNT=3',
+            'SUMMARY:毎日',
+            'END:VEVENT',
+            'BEGIN:VEVENT',
+            'UID:m1',
+            'RECURRENCE-ID;VALUE=DATE:20260703',
+            'DTSTART:20260703T030000Z',
+            'SUMMARY:遅らせた回',
+            'END:VEVENT',
+          ),
+          { timeZone: SYDNEY },
+        );
+        // シドニー 7/3 11:00 = 2026-07-03T01:00Z
+        expect(events[1]?.originalStart).toBe('2026-07-03T01:00:00Z');
+        expect(occurrenceStarts(events, SYDNEY)).toEqual([
+          '2026-07-02T01:00:00.000Z',
+          '2026-07-03T03:00:00.000Z',
+          '2026-07-04T01:00:00.000Z',
+        ]);
+      });
+
+      it('マスターが同じ ICS 内にない場合は、日付のまま originalStart に取り込む', () => {
+        const events = eventsFromIcs(icsText(...overrideLines));
+        expect(events[0]?.originalStart).toBe('2026-07-02');
+      });
     });
 
     it('STATUS:CANCELLED のオーバーライドはマスターの exdates になる', () => {
@@ -1022,7 +2003,7 @@ describe('eventsFromIcs', () => {
       ]);
     });
 
-    it('RDATE のみのシリーズは分割点以降の RDATE を新系列へ引き継いで分割する', () => {
+    it('RDATE のみのシリーズは、分割点以降の RDATE を分割点と同じだけ動かして新系列へ引き継ぐ', () => {
       const events = eventsFromIcs(
         icsText(
           'BEGIN:VEVENT',
@@ -1044,14 +2025,15 @@ describe('eventsFromIcs', () => {
       expect(events).toHaveLength(2);
       // 旧系列は分割点より前の値だけを持つ（この例では start のみが残る）
       expect(events[0]?.rdates).toBeUndefined();
-      // 新系列: 分割点自身は start が表し、以降の RDATE を引き継ぐ
+      // 新系列: 分割点自身は start が表し、以降の RDATE は分割点の移動（10:00 → 13:00）と
+      // 同じだけ動く
       expect(events[1]).toEqual({
         id: 'm2@20260708T100000',
         title: '不定期会（午後）',
         start: '2026-07-08T13:00:00',
         end: '2026-07-08T14:00:00',
         timeZone: TOKYO,
-        rdates: ['2026-07-15T10:00:00'],
+        rdates: ['2026-07-15T13:00:00'],
       });
       const occurrences = expandEvents({
         events,
@@ -1067,7 +2049,7 @@ describe('eventsFromIcs', () => {
       ).toEqual([
         { title: '不定期会', start: '2026-07-01T01:00:00.000Z' },
         { title: '不定期会（午後）', start: '2026-07-08T04:00:00.000Z' }, // 東京 13:00
-        { title: '不定期会（午後）', start: '2026-07-15T01:00:00.000Z' },
+        { title: '不定期会（午後）', start: '2026-07-15T04:00:00.000Z' }, // 東京 13:00
       ]);
     });
 
@@ -1235,6 +2217,260 @@ describe('eventsFromIcs', () => {
         '2026-08-05T00:00:00.000Z',
       ]);
     });
+
+    it('時間指定シリーズに対する日付形式の RECURRENCE-ID は、その日付に開始するオカレンスを分割点にする', () => {
+      // 表示 TZ（東京）とイベント TZ（NY）が異なる構成。分割点の日付はイベント TZ で解釈する
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:m1',
+          'DTSTART;TZID=America/New_York:20260701T210000',
+          'RRULE:FREQ=DAILY;COUNT=8',
+          'EXDATE;TZID=America/New_York:20260707T210000',
+          'SUMMARY:毎晩',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:m1',
+          'RECURRENCE-ID;VALUE=DATE;RANGE=THISANDFUTURE:20260705',
+          'DTSTART;TZID=America/New_York:20260705T210000',
+          'SUMMARY:毎晩（改称）',
+          'END:VEVENT',
+        ),
+        { timeZone: TOKYO },
+      );
+      expect(events.map((event) => event.id)).toEqual(['m1', 'm1@20260705']);
+      // 旧系列は NY 7/1〜7/4、新系列は NY 7/5〜7/8（7/7 は EXDATE で除外）の各 21:00（EDT: UTC-4）
+      expect(expandIn(events, TOKYO).map((o) => [o.start.toISOString(), o.event.title])).toEqual([
+        ['2026-07-02T01:00:00.000Z', '毎晩'],
+        ['2026-07-03T01:00:00.000Z', '毎晩'],
+        ['2026-07-04T01:00:00.000Z', '毎晩'],
+        ['2026-07-05T01:00:00.000Z', '毎晩'],
+        ['2026-07-06T01:00:00.000Z', '毎晩（改称）'],
+        ['2026-07-07T01:00:00.000Z', '毎晩（改称）'],
+        ['2026-07-09T01:00:00.000Z', '毎晩（改称）'],
+      ]);
+    });
+
+    it('時間指定シリーズに対する日付形式の RECURRENCE-ID と STATUS:CANCELLED の組み合わせは、その日付のオカレンス以降を削除する', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:m1',
+          'DTSTART;TZID=America/New_York:20260701T210000',
+          'RRULE:FREQ=DAILY;COUNT=8',
+          'SUMMARY:毎晩',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:m1',
+          'RECURRENCE-ID;VALUE=DATE;RANGE=THISANDFUTURE:20260705',
+          'DTSTART;TZID=America/New_York:20260705T210000',
+          'STATUS:CANCELLED',
+          'END:VEVENT',
+        ),
+        { timeZone: TOKYO },
+      );
+      expect(events).toHaveLength(1);
+      // NY 7/1〜7/4 の各 21:00 だけが残る
+      expect(occurrenceStarts(events, TOKYO)).toEqual([
+        '2026-07-02T01:00:00.000Z',
+        '2026-07-03T01:00:00.000Z',
+        '2026-07-04T01:00:00.000Z',
+        '2026-07-05T01:00:00.000Z',
+      ]);
+    });
+
+    it('オーバーライド VEVENT の DURATION は新系列の各オカレンスの長さになる', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:m1',
+          'DTSTART;TZID=Asia/Tokyo:20260701T090000',
+          'DTEND;TZID=Asia/Tokyo:20260701T093000',
+          'RRULE:FREQ=DAILY;COUNT=4',
+          'SUMMARY:朝会',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:m1',
+          'RECURRENCE-ID;TZID=Asia/Tokyo;RANGE=THISANDFUTURE:20260703T090000',
+          'DTSTART;TZID=Asia/Tokyo:20260703T090000',
+          'DURATION:PT2H',
+          'SUMMARY:朝会（拡大版）',
+          'END:VEVENT',
+        ),
+      );
+      // 旧系列は 30 分、新系列は DURATION の 120 分
+      expect(
+        expandIn(events, TOKYO).map((o) => [
+          o.start.toISOString(),
+          (o.end.getTime() - o.start.getTime()) / 60_000,
+        ]),
+      ).toEqual([
+        ['2026-07-01T00:00:00.000Z', 30],
+        ['2026-07-02T00:00:00.000Z', 30],
+        ['2026-07-03T00:00:00.000Z', 120],
+        ['2026-07-04T00:00:00.000Z', 120],
+      ]);
+    });
+
+    it('オーバーライド VEVENT の DTEND が DTSTART と同じ時刻なら、DTEND がないものとして新系列はマスターの長さを引き継ぐ', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:m1',
+          'DTSTART;TZID=Asia/Tokyo:20260701T090000',
+          'DTEND;TZID=Asia/Tokyo:20260701T093000',
+          'RRULE:FREQ=DAILY;COUNT=4',
+          'SUMMARY:朝会',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:m1',
+          'RECURRENCE-ID;TZID=Asia/Tokyo;RANGE=THISANDFUTURE:20260703T090000',
+          'DTSTART;TZID=Asia/Tokyo:20260703T090000',
+          'DTEND;TZID=Asia/Tokyo:20260703T090000',
+          'SUMMARY:朝会（改称）',
+          'END:VEVENT',
+        ),
+      );
+      expect(
+        expandIn(events, TOKYO).map((o) => [
+          o.start.toISOString(),
+          o.event.title,
+          (o.end.getTime() - o.start.getTime()) / 60_000,
+        ]),
+      ).toEqual([
+        ['2026-07-01T00:00:00.000Z', '朝会', 30],
+        ['2026-07-02T00:00:00.000Z', '朝会', 30],
+        ['2026-07-03T00:00:00.000Z', '朝会（改称）', 30],
+        ['2026-07-04T00:00:00.000Z', '朝会（改称）', 30],
+      ]);
+    });
+  });
+
+  describe('IANA として無効な TZID の読み替え（resolveTimeZone）', () => {
+    /** Outlook が出力する Windows のタイムゾーン名から IANA タイムゾーン ID への対応。 */
+    const WINDOWS_ZONES: Readonly<Record<string, string>> = {
+      'Tokyo Standard Time': TOKYO,
+      'Eastern Standard Time': NY,
+    };
+    const resolveTimeZone = (tzid: string): string | undefined => WINDOWS_ZONES[tzid];
+
+    it('関数が返した IANA タイムゾーン ID を timeZone にして取り込む', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=Eastern Standard Time:20260701T100000',
+          'DTEND;TZID=Eastern Standard Time:20260701T110000',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+        { timeZone: TOKYO, resolveTimeZone },
+      );
+      expect(events[0]?.timeZone).toBe(NY);
+      expect(events[0]?.start).toBe('2026-07-01T10:00:00');
+      expect(events[0]?.end).toBe('2026-07-01T11:00:00');
+      // NY 10:00（EDT: UTC-4）= 14:00Z
+      expect(occurrenceStarts(events, TOKYO)).toEqual(['2026-07-01T14:00:00.000Z']);
+    });
+
+    it('引用符で囲まれた TZID は、引用符を除いた値で読み替える', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID="Tokyo Standard Time":20260701T100000',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+        { resolveTimeZone },
+      );
+      expect(events[0]?.timeZone).toBe(TOKYO);
+      expect(events[0]?.start).toBe('2026-07-01T10:00:00');
+    });
+
+    it('EXDATE / RDATE / RECURRENCE-ID の TZID も読み替える', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:daily',
+          'DTSTART;TZID=Tokyo Standard Time:20260701T100000',
+          'RRULE:FREQ=DAILY;COUNT=4',
+          'EXDATE;TZID=Tokyo Standard Time:20260702T100000',
+          'RDATE;TZID=Tokyo Standard Time:20260708T150000',
+          'SUMMARY:毎日',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:daily',
+          'RECURRENCE-ID;TZID=Tokyo Standard Time:20260703T100000',
+          'DTSTART;TZID=Tokyo Standard Time:20260703T130000',
+          'SUMMARY:変更後',
+          'END:VEVENT',
+        ),
+        { timeZone: TOKYO, resolveTimeZone },
+      );
+      // 7/1 10:00・7/3 は 13:00 へ変更・7/4 10:00・RDATE の 7/8 15:00（7/2 は EXDATE で除外）
+      expect(occurrenceStarts(events, TOKYO)).toEqual([
+        '2026-07-01T01:00:00.000Z',
+        '2026-07-03T04:00:00.000Z',
+        '2026-07-04T01:00:00.000Z',
+        '2026-07-08T06:00:00.000Z',
+      ]);
+    });
+
+    it('IANA として有効な TZID では関数を呼ばない', () => {
+      const calls: string[] = [];
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:e1',
+          'DTSTART;TZID=Asia/Tokyo:20260701T100000',
+          'SUMMARY:A',
+          'END:VEVENT',
+        ),
+        {
+          resolveTimeZone: (tzid) => {
+            calls.push(tzid);
+            return NY;
+          },
+        },
+      );
+      expect(calls).toEqual([]);
+      expect(events[0]?.timeZone).toBe(TOKYO);
+    });
+
+    it('関数が undefined を返した TZID には Error を投げる', () => {
+      expect(() =>
+        eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            'DTSTART;TZID=Customized Time Zone:20260701T100000',
+            'SUMMARY:A',
+            'END:VEVENT',
+          ),
+          { resolveTimeZone },
+        ),
+      ).toThrow(
+        "DTSTART の TZID が有効な IANA タイムゾーン ID ではありません: 'Customized Time Zone'",
+      );
+    });
+
+    it('関数が IANA として無効な ID を返した TZID には Error を投げる', () => {
+      expect(() =>
+        eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            'DTSTART;TZID=Tokyo Standard Time:20260701T100000',
+            'SUMMARY:A',
+            'END:VEVENT',
+          ),
+          { resolveTimeZone: () => 'Invalid/Zone' },
+        ),
+      ).toThrow(
+        "DTSTART の TZID 'Tokyo Standard Time' の読み替え先が有効な IANA タイムゾーン ID ではありません: 'Invalid/Zone'",
+      );
+    });
   });
 
   describe('非対応構文の扱い', () => {
@@ -1282,37 +2518,38 @@ describe('eventsFromIcs', () => {
       expect(events[0]?.title).toBe('本体');
     });
 
-    it('EXRULE・DURATION・X- プロパティは無視する', () => {
+    it('EXRULE・X- プロパティは無視する', () => {
       const events = eventsFromIcs(
         icsText(
           'BEGIN:VEVENT',
           'UID:e1',
           'DTSTART:20260701T010000Z',
           'EXRULE:FREQ=WEEKLY',
-          'DURATION:PT30M',
           'X-CUSTOM-PROP:value',
           'SUMMARY:A',
           'END:VEVENT',
         ),
       );
-      expect(events).toHaveLength(1);
-      expect(events[0]?.end).toBeUndefined();
-      expect(events[0]?.exdates).toBeUndefined();
+      expect(events).toEqual([{ id: 'e1', title: 'A', start: '2026-07-01T01:00:00Z' }]);
     });
 
-    it('VALUE=PERIOD の RDATE は無視する', () => {
-      const events = eventsFromIcs(
-        icsText(
-          'BEGIN:VEVENT',
-          'UID:e1',
-          'DTSTART:20260701T010000Z',
-          'RDATE;VALUE=PERIOD:20260702T010000Z/20260702T020000Z',
-          'SUMMARY:A',
-          'END:VEVENT',
-        ),
-      );
-      expect(events[0]?.rdates).toBeUndefined();
-    });
+    it.each(['PERIOD', 'period', 'Period'])(
+      'VALUE=%s の RDATE は無視する（パラメータ値の大文字小文字を区別しない）',
+      (valueType) => {
+        const events = eventsFromIcs(
+          icsText(
+            'BEGIN:VEVENT',
+            'UID:e1',
+            'DTSTART:20260701T010000Z',
+            `RDATE;VALUE=${valueType}:20260702T010000Z/20260702T020000Z`,
+            'SUMMARY:A',
+            'END:VEVENT',
+          ),
+        );
+        expect(events).toHaveLength(1);
+        expect(events[0]?.rdates).toBeUndefined();
+      },
+    );
   });
 
   describe('エラー', () => {
@@ -1380,6 +2617,28 @@ describe('eventsFromIcs', () => {
           ),
         ),
       ).toThrow(/RRULE/);
+    });
+
+    it('STATUS:CANCELLED のオーバーライドは、DTEND が DTSTART より前でもマスターの exdates になる', () => {
+      const events = eventsFromIcs(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:m1',
+          'DTSTART;TZID=Asia/Tokyo:20260706T100000',
+          'RRULE:FREQ=WEEKLY;BYDAY=MO',
+          'SUMMARY:週次',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:m1',
+          'RECURRENCE-ID;TZID=Asia/Tokyo:20260713T100000',
+          'DTSTART;TZID=Asia/Tokyo:20260713T100000',
+          'DTEND;TZID=Asia/Tokyo:20260713T090000',
+          'STATUS:CANCELLED',
+          'END:VEVENT',
+        ),
+      );
+      expect(events).toHaveLength(1);
+      expect(events[0]?.exdates).toEqual(['2026-07-13T10:00:00']);
     });
   });
 
@@ -1617,6 +2876,36 @@ describe('eventsFromIcsWithIssues', () => {
       const { events, issues } = eventsFromIcsWithIssues(ics);
       expect(issues).toEqual([]);
       expect(events).toEqual(eventsFromIcs(ics));
+    });
+  });
+
+  describe('IANA として無効な TZID の読み替え（resolveTimeZone）', () => {
+    it('読み替えられた VEVENT は取り込み、読み替えられない VEVENT だけを issue にする', () => {
+      const { events, issues } = eventsFromIcsWithIssues(
+        icsText(
+          'BEGIN:VEVENT',
+          'UID:known',
+          'DTSTART;TZID=Tokyo Standard Time:20260701T100000',
+          'SUMMARY:読み替えられる',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:unknown',
+          'DTSTART;TZID=Customized Time Zone:20260702T100000',
+          'SUMMARY:読み替えられない',
+          'END:VEVENT',
+        ),
+        { resolveTimeZone: (tzid) => (tzid === 'Tokyo Standard Time' ? TOKYO : undefined) },
+      );
+      expect(events.map((event) => [event.id, event.timeZone])).toEqual([['known', TOKYO]]);
+      expect(issues).toEqual([
+        {
+          index: 1,
+          uid: 'unknown',
+          summary: '読み替えられない',
+          message:
+            "DTSTART の TZID が有効な IANA タイムゾーン ID ではありません: 'Customized Time Zone'",
+        },
+      ]);
     });
   });
 
@@ -1983,6 +3272,48 @@ describe('往復変換（round-trip）', () => {
     expect(summarize(round)).toEqual(summarize(first));
     // 再エクスポート → 再インポートでも安定する（不動点）
     expect(eventsFromIcs(eventsToIcs(round, { dtstamp: STAMP, timeZone: TOKYO }))).toEqual(round);
+  });
+
+  it('時間指定シリーズの日付形式の UNTIL は UTC 表記で書き出され、再インポートしても変わらない', () => {
+    const first = eventsFromIcs(
+      icsText(
+        'BEGIN:VEVENT',
+        'UID:e1',
+        'DTSTART;TZID=America/New_York:20260701T210000',
+        'DTEND;TZID=America/New_York:20260701T220000',
+        'RRULE:FREQ=DAILY;UNTIL=20260705',
+        'SUMMARY:A',
+        'END:VEVENT',
+      ),
+    );
+    const exported = eventsToIcs(first, { dtstamp: STAMP, timeZone: TOKYO });
+    // NY 7/5 23:59:59（EDT: UTC-4）= 2026-07-06T03:59:59Z
+    expect(exported).toContain('RRULE:FREQ=DAILY;UNTIL=20260706T035959Z\r\n');
+    expect(eventsFromIcs(exported)).toEqual(first);
+  });
+
+  it('DURATION で取り込んだ長さは DTEND として書き出され、再インポートしても変わらない', () => {
+    const first = eventsFromIcs(
+      icsText(
+        'BEGIN:VEVENT',
+        'UID:timed',
+        'DTSTART;TZID=America/New_York:20260307T090000',
+        'DURATION:P1DT1H',
+        'SUMMARY:時間指定',
+        'END:VEVENT',
+        'BEGIN:VEVENT',
+        'UID:allday',
+        'DTSTART;VALUE=DATE:20260801',
+        'DURATION:P3D',
+        'SUMMARY:終日',
+        'END:VEVENT',
+      ),
+    );
+    const exported = eventsToIcs(first, { dtstamp: STAMP, timeZone: TOKYO });
+    expect(exported).toContain('DTEND;TZID=America/New_York:20260308T100000\r\n');
+    expect(exported).toContain('DTEND;VALUE=DATE:20260804\r\n');
+    expect(exported).not.toContain('DURATION');
+    expect(eventsFromIcs(exported)).toEqual(first);
   });
 
   it('UNTIL の UTC 変換が往復で安定する（Google 形式の UNTIL の取り込み → 再出力）', () => {

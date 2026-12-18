@@ -469,7 +469,9 @@ function RecurrenceEndFields(props: RecurrenceEndFieldsProps): ReactElement {
                 if (value === '') {
                   return;
                 }
-                onChange({ type: 'until', until: dateFromKey(value, timeZone) });
+                // 選んだ日のオカレンスまで含めるため、その日の終わりを終了にする
+                const nextDay = addDaysInZone(dateFromKey(value, timeZone), 1, timeZone);
+                onChange({ type: 'until', until: new Date(nextDay.getTime() - 1) });
               }}
             />
           )}

@@ -131,6 +131,72 @@ describe('isRangeWithinBusinessHours', () => {
     expect(isRangeWithinBusinessHours(candidate, [weekdayRule], TOKYO)).toBe(false);
   });
 
+  describe('同じ曜日に複数のルールがある場合（和集合で判定する）', () => {
+    // 平日 9:00〜18:00 に加えて、木曜だけ 18:00〜21:00 まで延長（2026-07-16 は木曜）
+    const extendedThursday: BusinessHoursRule[] = [
+      weekdayRule,
+      { daysOfWeek: [4], startTime: '18:00', endTime: '21:00' },
+    ];
+
+    it('端が接する 2 つのルールにまたがる範囲は true', () => {
+      const candidate = range('2026-07-16T17:00:00+09:00', '2026-07-16T19:00:00+09:00');
+      expect(isRangeWithinBusinessHours(candidate, extendedThursday, TOKYO)).toBe(true);
+    });
+
+    it('和集合の両端ちょうど（9:00〜21:00）も true', () => {
+      const candidate = range('2026-07-16T09:00:00+09:00', '2026-07-16T21:00:00+09:00');
+      expect(isRangeWithinBusinessHours(candidate, extendedThursday, TOKYO)).toBe(true);
+    });
+
+    it('和集合の終了を 1 分でも超えると false', () => {
+      const candidate = range('2026-07-16T17:00:00+09:00', '2026-07-16T21:01:00+09:00');
+      expect(isRangeWithinBusinessHours(candidate, extendedThursday, TOKYO)).toBe(false);
+    });
+
+    it('延長のない曜日（水曜）では 18:00 を超える範囲は false のまま', () => {
+      const candidate = range('2026-07-15T17:00:00+09:00', '2026-07-15T19:00:00+09:00');
+      expect(isRangeWithinBusinessHours(candidate, extendedThursday, TOKYO)).toBe(false);
+    });
+
+    it('重なり合う 2 つのルール（9:00〜17:00 と 13:00〜21:00）にまたがる範囲は true', () => {
+      const overlapping: BusinessHoursRule[] = [
+        { daysOfWeek: [1, 2, 3, 4, 5], startTime: '09:00', endTime: '17:00' },
+        { daysOfWeek: [4], startTime: '13:00', endTime: '21:00' },
+      ];
+      const candidate = range('2026-07-16T10:00:00+09:00', '2026-07-16T20:00:00+09:00');
+      expect(isRangeWithinBusinessHours(candidate, overlapping, TOKYO)).toBe(true);
+    });
+
+    it('ルールの記述順に依存しない（後ろのルールが先に始まる場合も同じ結果）', () => {
+      const reversed: BusinessHoursRule[] = [
+        { daysOfWeek: [4], startTime: '18:00', endTime: '21:00' },
+        { daysOfWeek: [4], startTime: '12:00', endTime: '18:00' },
+        { daysOfWeek: [4], startTime: '09:00', endTime: '12:00' },
+      ];
+      const candidate = range('2026-07-16T09:30:00+09:00', '2026-07-16T20:30:00+09:00');
+      expect(isRangeWithinBusinessHours(candidate, reversed, TOKYO)).toBe(true);
+    });
+
+    it('ルールの間に隙間（昼休み 12:00〜13:00）があると、隙間をまたぐ範囲は false', () => {
+      const withLunchBreak: BusinessHoursRule[] = [
+        { daysOfWeek: [4], startTime: '09:00', endTime: '12:00' },
+        { daysOfWeek: [4], startTime: '13:00', endTime: '18:00' },
+      ];
+      const across = range('2026-07-16T11:00:00+09:00', '2026-07-16T14:00:00+09:00');
+      const morning = range('2026-07-16T09:00:00+09:00', '2026-07-16T12:00:00+09:00');
+      expect(isRangeWithinBusinessHours(across, withLunchBreak, TOKYO)).toBe(false);
+      expect(isRangeWithinBusinessHours(morning, withLunchBreak, TOKYO)).toBe(true);
+    });
+
+    it('別のタイムゾーン（America/New_York）でも現地時刻の和集合で判定する', () => {
+      // 2026-07-16 17:00〜19:00（ニューヨーク、EDT = UTC-4）
+      const candidate = range('2026-07-16T21:00:00Z', '2026-07-16T23:00:00Z');
+      expect(isRangeWithinBusinessHours(candidate, extendedThursday, 'America/New_York')).toBe(
+        true,
+      );
+    });
+  });
+
   it('複数日にまたがり、各日とも営業時間の全日カバーが必要なため一部だけ外れると false', () => {
     // 2026-07-15 09:00 〜 2026-07-16 12:00（2 日にまたがる）。
     // 1 日目は 09:00〜24:00 を占有するが、ルールは 18:00 までのため一部が外れる

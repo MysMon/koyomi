@@ -26,13 +26,14 @@ import {
   startOfYearInZone,
   visibleRangeFor,
 } from './date-utils';
-import { dateKeyInZone, minutesOfDayInZone } from './timezone';
+import { dateKeyInZone, fromWallClock, getWallClock, minutesOfDayInZone } from './timezone';
 import type { DateRange } from './types';
 
 const TOKYO = 'Asia/Tokyo';
 const NY = 'America/New_York';
 const UTC = 'UTC';
 const SANTIAGO = 'America/Santiago';
+const SYDNEY = 'Australia/Sydney';
 // America/Lima は 1990-01-01 の現地 0:00 に DST が開始し、0:00〜0:59 が存在せず
 // 1:00 に繰り上げられる（1989-12-31 23:59 -05:00 の直後が 1990-01-01 01:00 -04:00）。
 const LIMA = 'America/Lima';
@@ -178,6 +179,41 @@ describe('addMonthsInZone', () => {
   it('年を跨ぐ加算ができる', () => {
     const date = new Date('2026-11-15T01:00:00Z'); // 11/15 10:00 JST
     expect(addMonthsInZone(date, 2, TOKYO).toISOString()).toBe('2027-01-15T01:00:00.000Z');
+  });
+
+  it('負数で年を跨ぐ減算ができる', () => {
+    const date = new Date('2026-01-15T01:00:00Z'); // 1/15 10:00 JST
+    expect(addMonthsInZone(date, -2, TOKYO).toISOString()).toBe('2025-11-15T01:00:00.000Z');
+  });
+
+  it('0 を加算すると同じ絶対時刻を返す', () => {
+    const date = new Date('2026-07-15T01:02:03.456Z');
+    expect(addMonthsInZone(date, 0, TOKYO).getTime()).toBe(date.getTime());
+  });
+
+  it('加算結果が曖昧な時刻になる場合は早い方のオフセットで解決される', () => {
+    const date = new Date('2026-10-01T05:30:00Z'); // 10/1 1:30 EDT
+    // 11/1 1:30 は 2 回現れる → 早い方（EDT, UTC-4）= 05:30Z
+    expect(addMonthsInZone(date, 1, NY).toISOString()).toBe('2026-11-01T05:30:00.000Z');
+  });
+
+  it('実行環境（Asia/Tokyo）より東のゾーンでも、曖昧な時刻は早い方のオフセットで解決される', () => {
+    const date = new Date('2026-03-04T15:30:00Z'); // Sydney 3/5 02:30 AEDT
+    // 4/5 02:30 は 2 回現れる → 早い方（AEDT, UTC+11）= 4/4 15:30Z
+    expect(addMonthsInZone(date, 1, SYDNEY).toISOString()).toBe('2026-04-04T15:30:00.000Z');
+  });
+
+  it('加算結果が存在しない時刻になる場合は繰り上げて解決される', () => {
+    const date = new Date('2026-02-08T07:30:00Z'); // 2/8 2:30 EST
+    // 3/8 2:30 は存在しない → 3:30 EDT
+    expect(addMonthsInZone(date, 1, NY).toISOString()).toBe('2026-03-08T07:30:00.000Z');
+  });
+
+  it('西暦 0〜99 年を 1900 年代へ変換しない', () => {
+    const date = fromWallClock({ year: 50, month: 12, day: 31, hours: 9 }, UTC);
+    const wall = getWallClock(addMonthsInZone(date, 2, UTC), UTC);
+    // 51 年 2 月は 28 日まで → 月末にクランプ
+    expect([wall.year, wall.month, wall.day, wall.hours]).toEqual([51, 2, 28, 9]);
   });
 });
 

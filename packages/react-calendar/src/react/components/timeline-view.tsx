@@ -106,7 +106,7 @@ export function TimelineView(props: TimelineViewProps): ReactElement | null {
   });
   // `drag` は毎レンダー新しいオブジェクトになるため、行の memo 化が効くよう、
   // 参照が変わらないラッパー経由で渡す（詳細は関数コメント参照）。
-  const stableDrag = useStableTimelineDrag(drag);
+  const stableDrag = useStableTimelineDrag(drag, callbacks);
   // api の参照は再レンダリングを跨いで安定するため、onToggleCollapse も安定する
   // （行の memo 化が効くようにする。stableDrag と同じ狙い）。
   const onToggleCollapse = useCallback(
@@ -440,12 +440,9 @@ function TimelineRowGroupImpl(props: TimelineRowGroupProps): ReactElement {
  */
 const TimelineRowGroup = memo(TimelineRowGroupImpl, (prev, next) => {
   return (
+    // 行の内容（リソース・各アイテム・あふれ件数・非表示オカレンス）はすべて
+    // sameTimelineRow（timeline-view-parts.tsx）が比較する
     sameTimelineRow(prev.row, next.row) &&
-    // sameTimelineRow（timeline-view-parts.tsx）は各アイテムの hidden・行の
-    // overflowCount/hiddenItems を見ない。あふれ表示だけが変わるケース（表示アイテムの
-    // 他フィールドは不変）を取りこぼさないよう、ここで追加分を明示的に比較する
-    prev.row.overflowCount === next.row.overflowCount &&
-    sameItemHiddenFlags(prev.row.items, next.row.items) &&
     prev.timeZone === next.timeZone &&
     prev.locale === next.locale &&
     prev.totalMinutes === next.totalMinutes &&
@@ -464,20 +461,3 @@ const TimelineRowGroup = memo(TimelineRowGroupImpl, (prev, next) => {
     prev.overflowLabel === next.overflowLabel
   );
 });
-
-/**
- * `TimelineItem[]` の `hidden` フラグ列だけが一致するかどうかを比較する。
- *
- * `sameTimelineRow`（`timeline-view-parts.tsx`）は `hidden` を見ないため、
- * 件数・並び順が同じ前提（`sameTimelineRow` 側で `sameTimelineItems` により
- * 保証済み）で、あふれ表示の再レンダー漏れを防ぐための補助比較。
- */
-function sameItemHiddenFlags(a: readonly TimelineItem[], b: readonly TimelineItem[]): boolean {
-  if (a === b) {
-    return true;
-  }
-  if (a.length !== b.length) {
-    return false;
-  }
-  return a.every((item, index) => item.hidden === b[index]?.hidden);
-}

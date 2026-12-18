@@ -22,6 +22,93 @@
 - 「この予定のみ削除」を同じオカレンスに繰り返すと `exdates` に同じ値が積み上がる問題を修正（重複しては追加しない）
 - ICS 取り込みで `RECURRENCE-ID` のない同一 `UID` の VEVENT が複数あると `id` が重複した配列を返す問題を修正。最初の 1 件を取り込み、`eventsFromIcsWithIssues` では読み飛ばした VEVENT を `issues` に記録する
 - `isoWeekNumberInZone` / 繰り返し展開の内部変換が西暦 0〜99 年を 1900 年代として誤変換する問題を修正（`fromWallClock` と同じ setter 経由の組み立てに統一）
+- **[重要]** `FREQ=HOURLY` / `MINUTELY` / `SECONDLY` に `INTERVAL` と `BYHOUR` / `BYMINUTE` / `BYSECOND` を組み合わせた RRULE で、開始時刻から `INTERVAL` 刻みに進んでも指定の時・分・秒に一致しない場合（例: 10:00 開始の `FREQ=HOURLY;INTERVAL=2;BYHOUR=9`）に、`expandRecurrence` / `previousOccurrenceStart` / `countOccurrencesBefore` と、それらを使うオカレンス展開・スコープ編集が処理を終えずに固まる問題を修正。オカレンスを 1 件も生成しないルールとして扱う
+- **[重要]** Shadow DOM 内の入力欄（`input` / `textarea` / `select` / `contentEditable`）にフォーカスがある間も、`useCalendarShortcuts` / `useCalendarHistory` / `useCalendarClipboard` のキーボードショートカットが反応して入力を奪う問題を修正（Web Components 内のフォームで文字入力・コピー・貼り付け・取り消しができなくなっていた）。キー入力が実際に起きた要素を `composedPath()` で判定する
+- **[重要]** バンドラ（Vite・webpack 等）で本番ビルドしたブラウザ向けバンドルでも開発ビルドと判定され、開発時専用の警告（予定色のコントラスト判定など）が本番でも実行される問題を修正。`process.env.NODE_ENV` をバンドラが静的に置換できる形で参照する。あわせて、コントラスト判定をレンダーごとではなくイベント・リソースの変更時に、色ごとに 1 回だけ行うようにした（ドラッグ中の全イベント走査を解消）
+- ミリ秒を持つ開始時刻の繰り返しで、1970 年より前に始まるシリーズのオカレンスが 1 秒早くずれて初回が欠ける問題、`FREQ=HOURLY` / `MINUTELY` / `SECONDLY` の 2 回目以降のオカレンスからミリ秒が失われる問題を修正。開始時刻の秒未満はすべてのオカレンスで維持される
+- 秋の DST 切替で 2 回現れる現地時刻の 2 回目に始まる繰り返しが、初回のオカレンスを開始時刻より前（1 回目の同じ現地時刻）に生成する問題を修正。初回は開始時刻そのものになり、開始時刻より前のオカレンスは生成されない
+- `COUNT` が 0 以上の整数でない RRULE（`COUNT=-1`・`COUNT=1.5` 等）が検証を通過し、終了しないシリーズとして展開される問題を修正。他の不正な RRULE と同じく `Error` を投げる（`COUNT=0` はオカレンスを 1 件も生成しないルールとして受理する）
+- `parseRecurrenceRule` が、`validateRecurrenceRuleState` を通らない状態を `editable` として返す問題を修正。`FREQ=MONTHLY` で 1〜31・-1 以外の `BYMONTHDAY`（理由コード `monthlyByMonthDayOutOfRange`）と 1 未満の `COUNT`（`countOutOfRange`）は `unsupported` になり、重複した `BYDAY` は 1 つにまとめられる
+- `addDaysInZone` / `addMonthsInZone` の加算結果が曖昧な時刻・存在しない時刻になる場合の解決が、実行環境のローカルタイムゾーンに依存する問題を修正。`fromWallClock` と同じ規則（曖昧な時刻は早い方、存在しない時刻は繰り上げ）で解決する
+- 同じ曜日に複数の `businessHours` ルールがある場合、複数のルールにまたがる範囲（9:00〜18:00 と 18:00〜21:00 に対する 17:00〜19:00 等）が営業時間外と判定される問題を修正。同じ曜日のルールは和集合で判定する
+- 内容が変わらない `updateEvent`、同じ内容の `setDragPreview`、基準日が既に現在時刻のときの `today()` が、購読者への通知・`onEventsChange` の呼び出し・ビューモデルの作り直しを起こす問題を修正
+- 英語カタログ（`enMessages`）の繰り返しルールの説明文が、`UNTIL` の日付を UTC の日付で表示する問題を修正。日本語カタログと同じくイベントのタイムゾーンの現地日付で表示する
+- ICS 取り込みで、時間指定の VEVENT の日付形式の `UNTIL`（`UNTIL=20260710`）がその日のオカレンスを落とす問題を修正。イベント TZ の「その日の終わりまで」として取り込む
+- ICS 取り込みで、時間指定シリーズに対する日付形式（`VALUE=DATE`）の `EXDATE` / `RECURRENCE-ID` がどのオカレンスにも一致しない問題を修正。その日付に開始するオカレンスを指すものとして取り込む
+- ICS 取り込みで、時間指定シリーズに対する日付形式（`VALUE=DATE`）の `RDATE` が、その日付の 0:00 に開始するオカレンスとして取り込まれていた問題を修正。その日付の `DTSTART` と同じ現地時刻に開始するオカレンスとして取り込む
+- ICS 取り込みで、`DTSTART` と同じ、または `DTSTART` より前の時点の `DTEND` を持つ時間指定の VEVENT が、どのビューにも表示されない予定になる問題を修正。`DTSTART` 以前の時点の `DTEND` は `end` を設定せず、既定の長さで取り込む
+- ICS 取り込みで、先頭に BOM のあるテキストと小文字の `value=period` を持つ `RDATE` が `Error` になる問題、`BEGIN` / `END` 行の末尾に空白のある VEVENT が黙って読み飛ばされる問題を修正
+- ICS 取り込みで、値の末尾に空白のある日時（`DTSTART:20260701T100000 ` など）・カンマの後に空白のある `EXDATE` / `RDATE` が `Error` になる問題、末尾に空白のある `UID` / `STATUS` / `RECURRENCE-ID` が同じ `UID` のマスターや `CANCELLED` と一致しない問題を修正。`UID`・日時・`RRULE`・`STATUS` の値は前後の空白を無視して解釈する。値が空の `UID` は `UID` がないものとして ID を自動生成する
+- 予定・リソースのフィールド（`extendedProps`・`editable`・`resourceIds`・リソースの `title` など）だけを変更したとき、`memo` 化されたイベントボタン・列・行が再レンダーされず、`renderEvent` などのレンダラーや操作ハンドラに変更前の内容が渡り続ける問題を修正
+- `TimeGridView` / `ResourceView` / `VirtualResourceView` の `initialScrollTime` と行・列の実測が、グリッドが後から表示された場合（ビュー切り替え・`viewModel` の遅延など）に適用されない問題を修正
+- 月ビュー・複数月ビュー・終日行で、ドラッグ中（移動・リサイズ）の予定のセグメントに `data-koyomi-dragging` が付かない問題を修正
+- `useVirtualizer`（`VirtualListView` / `VirtualResourceView` / `VirtualTimelineView`）で、アイテムの実測が反映されるたびにスクロール位置が実測前の位置へ巻き戻される問題を修正（連続したホイールスクロールが進まない、`scrollToIndex` の直後に位置がずれる）。実測反映時の補正は、その時点の実際のスクロール位置を基準に、先頭可視アイテムのずれ分だけを加える
+- `VirtualListView` で、フォーカス中のイベント行が描画範囲外へスクロールされるとブラウザのフォーカスが失われる問題を修正
+- `VirtualResourceView` / `VirtualTimelineView` で、フォーカス中の予定が削除や表示期間の移動で消えた後に同じ予定が再び表示されると、その間にビュー外の要素（ツールバーのボタン・入力欄など）へ移したフォーカスを奪う問題を修正。フォーカスを戻すのは、描画範囲外の行・列の保持への切り替えで要素が作り直されてフォーカスが失われた場合だけ（`VirtualListView` も同じ）
+- **[重要]** ドラッグでの移動・リサイズの確定後や Escape でのキャンセル後に、次の予定クリックや Enter / Space が 1 回無視される問題を修正（ボタンを離した位置に予定要素がないと、click の抑制が次の操作まで持ち越されていた）。抑制されるのは、その操作自身が発火させた click だけになる
+- **[重要]** `useExternalDrag` の週/日・リソースビューへのドロップ位置が `slotMinTime` / `slotMaxTime` を無視し、列の高さを 0:00〜24:00 とみなした時刻（多くは表示時間帯の外）に予定を作る問題を修正。内部のドラッグと同じく表示時間帯に対応した時刻になる
+- 予定を動かしてから元の位置へ戻して離すと、変更のない移動・リサイズが確定され、`onBeforeEventChange`・`resolveRecurringScope`・`onEventChange` が呼ばれる問題を修正（週/日・リソース・月ビューと終日帯）。変更なしとして扱い、これらを呼ばない
+- ドラッグ中にビューがアンマウントされる（ビュー切り替え等）と、ドラッグプレビュー（`state.dragPreview`）がストアに残り続ける問題を修正
+- 非同期の `onBeforeEventChange` / `onBeforeSelectRange` / `resolveRecurringScope` の解決待ちの間に次のドラッグを始めると、先の操作の完了時に新しいドラッグのプレビューが消える問題を修正
+- リソースビューの終日行での列間移動で、複数日にまたがる時間指定の予定のプレビューが `eventConstraint` を判定せず、「有効」と表示されたドロップが確定時に拒否される問題を修正
+- マウント後に差し替えた `onEventDoubleClick` / `onEventContextMenu` / `onEventHover` / `onEventHoverEnd` が、予定データが変わるまで反映されない問題を修正（差し替え前の関数が呼ばれ続ける・後から指定したコールバックが呼ばれない）。常に最新のコールバックを呼び、組み込みビューは指定の有無の変化に合わせてリスナーを付け外しする
+- メッセージの上書き（`CalendarProvider` の `messages`、`createMessageCatalog` / `resolveMessageCatalog` の `overrides`）で、値が `undefined` のリーフが既定の文言を消し、関数の文言（`month.overflow` など）では描画時に `TypeError` になる問題を修正。`undefined` のリーフは指定していないものとして扱う
+- リストビューを 1 日表示（`listDays: 1`）にしたとき、`Toolbar` の見出しとビュー変更の通知が「7月15日〜7月15日」のように同じ日を 2 回並べる問題を修正。1 日表示のリソース・タイムラインビューと同じく日ビューの形式（「2026年7月15日(水)」）にする
+- `useRecurrenceRuleEditor` に、レンダーのたびに組み立てた同じ時刻の `Date` を `start` として渡すと、「マウント後の変更は反映されません」の開発時警告が出る問題を修正。`start` は時刻で比べる
+- リソースの `parentId` が循環しているとき、循環には含まれない配下のリソースが配列内で先に出現すると、そのリソースがルートに切り離されて親の `hasChildren` が `false` になる問題を修正。強制的にルートにするのは循環に含まれるリソースだけにする
+- **[重要]** `useCalendarAnnouncer` の `wrapCallbacks()` を `CalendarProvider` に渡していると、週/日・リソース・タイムラインビューでキーボード（`Enter` / `Space`）から予定を作成しても新しい予定へフォーカスが移らず、作成される予定のタイトルが `CalendarProvider` の `messages.common.untitledEvent` にならない問題を修正（詳細は「変更」の `wrapCallbacks` の項目）
+- 終日予定を DST の切替日（1 日が 23・25 時間の日）へ移動したとき、`useCalendarAnnouncer` が「移動しました」ではなく「サイズ変更しました」と通知する問題を修正。`classifyEventChangeVerb` は終日同士の変更を日数で比べる
+- **[重要]** マルチタッチで 2 本目以降の指が触れると、新しいドラッグが始まって進行中のドラッグを置き換えたり、ドラッグしていない指の動き・離す操作で進行中のドラッグが更新・確定・中断されたりする問題を修正。ドラッグは最初に触れた指（主ポインタ）だけで行い、進行中のドラッグは自分を始めたポインタのイベントだけに反応する。2 本目以降の指と判定するのは `pointerType` が `'touch'` で `isPrimary` が `false` のイベントで、マウス・ペンや `pointerType` を指定せずに合成したイベント（テストコードの `fireEvent.pointerDown` 等）は `isPrimary` の指定がなくても主ポインタとして扱う
+- `dir="rtl"` の配下で、タイムラインビューのポインタ操作（作成・移動・リサイズ・`useExternalDrag` のドロップ）が、画面上の位置と左右が逆の時刻に対応する問題を修正。フォーカス中の予定の `←` / `→` も、全ビューで画面上の向きに従う（`↑` / `↓` は書字方向に依存しない）
+- ドラッグ中にオートスクロールやホイール・トラックパッドで表示がスクロールしたとき、ポインタを動かすまでプレビューが元の日時のまま残り、離したときの確定結果と食い違う問題を修正
+- 月ビュー・終日行の帯をポインタで押してもフォーカスが移らず、続けて矢印キーなどで操作できない問題を修正（スクロール位置は動かさない）
+- **[重要]** フォーカス中の予定を矢印キー・`A` キーで動かすと（移動、別の日・週・リソース・行への付け替え、終日 ⇔ 時間指定の変換）、フォーカスがビュー外（`<body>`）へ落ち、続けてキーボードで操作できなくなる問題を修正（全ビュー）。動かした後の予定の要素へフォーカスを戻す。ポインタのドラッグで動かした場合も、押した予定がフォーカスを持っていれば同じように戻す（[アクセシビリティ: 予定を動かした後のフォーカス](./docs/accessibility.md#予定を動かした後のフォーカス)）
+- `useCalendarClipboard` で、イベント個別の `timeZone` を持つ終日イベントを貼り付けるときの制約判定の範囲・`onBeforeSelectRange` に渡す範囲・`PasteRejectedInfo.start` が、作成されるオカレンスの範囲（表示タイムゾーンのその日の 0:00 から）ではなく、イベントのタイムゾーンの 0:00 からになっていた問題を修正。`eventOverlap: false` のとき、重ならない別の日の予定に阻まれたり、重なる予定があるのに貼り付けられたりしていた
+- `useCalendarClipboard` の `copy` に、元のイベントが既に削除されているオカレンスを渡すと例外になる問題を修正。何もしない（`useCalendarDuplicate` の `duplicate` と同じ扱い）
+- `useCalendarClipboard` の `Ctrl/Cmd+V` での貼り付けで、`onBeforeSelectRange` の `Promise` が失敗すると、どこにも報告されない未処理の失敗になる問題を修正。`callbacks.onError`（未指定なら `console.error`）に渡す
+- **[重要]** 「すべての予定」（`scope: 'all'`）で最初以外のオカレンスの日時を変えると（ドラッグでの移動・リサイズ、`updateEvent`）、マスターの `start` / `end` が対象オカレンスの日時そのもので置き換わり、シリーズの開始がそのオカレンスまで飛んで、それより前のオカレンスが消える問題を修正。対象オカレンスが動いた分だけシリーズ全体が動く（「変更」の **[破壊的]** を参照）
+- **[重要]** シリーズ全体を動かしたとき（`'all'`、最初のオカレンスを対象にした `'thisAndFollowing'`、RDATE のみのシリーズの分割）に、`exdates`・`rdates`・オーバーライドの `originalStart`・RRULE の `UNTIL` が元の日時のまま残り、削除済みのオカレンスの復活・オーバーライドと元のオカレンスの二重表示・シリーズの終了位置のずれが起きる問題を修正。同じ現地時刻差（終日は同じ日数）だけ動かし、元の値と同じ表記（`Date` / オフセットなしの日時文字列 / 日付のみの文字列）を保つ
+- 曜日・日・時刻を固定する RRULE（`FREQ=WEEKLY;BYDAY=MO`、`FREQ=MONTHLY;BYMONTHDAY=15`、`BYHOUR=9` など）を持つシリーズを別の曜日・日・時刻へ動かしても、RRULE が元の曜日・日・時刻を指したままになる問題を修正。パッチが `rrule` を含まない場合、[書き換えられる形](./docs/recurrence.md#シリーズを動かすパッチ) の RRULE は移動先に合わせて書き換える
+- 時間指定 ⇔ 終日の切り替えを `'all'` / `'thisAndFollowing'` で適用したとき、`exdates`・`rdates`・`originalStart`・`UNTIL` が切り替え前の形のまま残り、除外・置換が効かなくなる問題を修正
+- オーバーライドの `originalStart` を読むタイムゾーンと終日の区分が、展開と更新・削除とで食い違うことがある問題を修正（終日マスターのオーバーライドが `Date` の `originalStart` を持つ場合、オーバーライドだけが `timeZone` を持つ場合など）。どちらも、マスターの終日の区分と「オーバーライドの `timeZone` → マスターの `timeZone` → 表示タイムゾーン」の順で決まるタイムゾーンで読む
+- `'thisAndFollowing'` の分割で `COUNT` の残りがない場合（回数を使い切った後の臨時回（RDATE）で分割した場合など）に、`COUNT=0` の RRULE を持つイベントが作られる問題を修正。新しいイベントは `rrule` を持たない
+- `'this'` で作られるオーバーライドが、マスターの `overlap`・`constraint` などのフィールドを引き継がない問題を修正。シリーズを表すフィールド（`id`・`start`・`end`・`rrule`・`exdates`・`rdates`・`recurringEventId`・`originalStart`）以外をすべて継承する
+- `start` が RRULE に一致せず、最初のオカレンスが `start` より後にあるシリーズで、その最初のオカレンスを `'thisAndFollowing'` の対象にするとシリーズが分割され、オカレンスのない旧シリーズが残る問題を修正。対象より前にオカレンスがなければ、シリーズ全体への更新・削除として扱う
+- 繰り返しのスコープを指定した更新で `start` だけを渡し、新しい開始が元の終了以降になる場合に、終了が開始以前のイベント（どのビューにも表示されない）が作られる問題を修正。元の長さを保つ
+- `createEvent` / `updateEvent` に日時として解釈できない `start`・`end`・`exdates`・`rdates`・`originalStart` を渡すとそのまま保存され、以後のビューモデル生成と `getOccurrences` がすべて例外になる問題を修正。保存せずに、イベント ID とフィールド名を含む `Error` を投げる
+- ICS 取り込みの `RECURRENCE-ID;RANGE=THISANDFUTURE` で、`DTSTART` が分割点と異なる（日時をずらす）分割のとき、マスターから引き継ぐ `EXDATE`・`RDATE`・`UNTIL` と RRULE の曜日が元の日時のまま残る問題を修正。分割点以降のすべてのオカレンスが同じだけ動いたシリーズになる
+- `truncateRRule` が、打ち切り位置より前にルール由来のオカレンスが 1 つもない RRULE の `UNTIL` を、元の `UNTIL` より後の日時で置き換えることがある問題を修正。`UNTIL` で既に終わっているルールと臨時回（RDATE）を持つシリーズを、臨時回を対象に `'thisAndFollowing'` で更新・削除すると、ルールの期間が延びて元のシリーズにないオカレンスが現れていた。打ち切り後の `UNTIL` が元の `UNTIL` より後になることはない
+- 月・年単位の RRULE（「毎月 n 日」「毎月第 n ○曜日」「毎年 m 月 n 日」と、`BY*` で日を固定しない `FREQ=MONTHLY` / `YEARLY`）を持つシリーズを `'all'` / `'thisAndFollowing'` で別の日へ動かすと、同じ日数だけ動かした `start`・`exdates`・`rdates`・`originalStart`・`UNTIL` が、月の日数の違いで動かした後のオカレンスの日からずれる問題を修正（最初のオカレンスが失われる、除外が別の回に当たらなくなる、対象オカレンスが移動先の日付からずれる）。対象オカレンスが動いた暦の月数と月内の位置（日、または第 n ○曜日）で動かす（[月・年単位の繰り返しを動かす](./docs/recurrence.md#月年単位の繰り返しを動かす)）
+- シリーズを動かすパッチによる RRULE の書き換え（`BYDAY`・`BYHOUR` / `BYMINUTE` / `BYSECOND`・`UNTIL`）が、対象オカレンス自身の時刻を基準にしていた問題を修正。RRULE のオカレンスと異なる時刻の臨時回（`rdates`）を対象にした場合や、`start` が `BYHOUR` と一致しないシリーズで、曜日・時刻・除外が別の回に対応していた。RRULE のオカレンスの時刻を基準にする
+- RRULE に一致しない臨時回（`rdates`）を対象にした `'thisAndFollowing'` の更新で、新シリーズの RRULE が臨時回の曜日・時刻から数え直され、元のシリーズの周期・曜日・時刻とずれる問題を修正。新シリーズは対象の臨時回（`rdates`）と、それより後の元のシリーズのオカレンス（後続の `rdates`・`exdates`・オーバーライドを含む）を引き継ぐ
+- `'thisAndFollowing'` の更新・削除で、対象より前のオカレンスがすべて `exdates` で除外済みの場合に、オカレンスのない旧シリーズが残る問題を修正。対象を最初のオカレンスとして扱う（更新はシリーズ全体の更新、削除はシリーズの削除になる）
+- シリーズを動かした結果 `start` が夏時間の切り替えで存在しない現地時刻に当たる場合に、`exdates`・`originalStart`・`UNTIL` が繰り上がる前の時刻のまま残り、除外・置換が効かなくなる問題を修正。繰り上がった後の実際の現地時刻に合わせて動かす
+- `recurringEventId` だけを持ち `originalStart` を持たないイベントに、シリーズを動かす `'all'` / `'thisAndFollowing'` の更新が `originalStart` を書き込み、独立していたイベントがシリーズのオカレンスを置き換えるようになる問題を修正
+- 時間指定のイベント・オカレンスに `{ allDay: true }` だけを指定すると（`start` / `end` を含まないパッチ）、時刻付きの `start` / `end` のまま終日扱いになり、どのビューにも表示されなくなる問題を修正。終日の範囲は、時間指定の範囲がかかっていた日すべてになる（スコープなしの更新と 3 つのスコープで共通）
+- `end` を持たないシリーズ（長さが既定値のもの）に、繰り返しのスコープを指定して `start` だけを渡したときの長さが、スコープによって異なる問題を修正。`'this'` は元の終了を保つため長さが変わり（前の日へ動かすと 1 日以上の長さになる）、`'thisAndFollowing'` / `'all'` は既定の長さのまま動いていた。3 つのスコープとも、既定の長さのまま開始だけが動く
+
+### 機能
+
+- ICS 取り込み（`eventsFromIcs` / `eventsFromIcsWithIssues`）が `DURATION` に対応。`DTEND` のない VEVENT は `DTSTART` に `DURATION` を加算した値が `end` になる
+- ICS 取り込みのオプションに `resolveTimeZone` を追加。IANA タイムゾーン ID として無効な `TZID`（Outlook が出力する Windows のタイムゾーン名等）を、アプリ側の対応表で IANA タイムゾーン ID に読み替えて取り込める
+- `updateOptions` の `allDayMaxEvents` / `timelineMaxLanes` に `null` を渡すと「無制限」へ戻せる
+- `CalendarView` から各ビュー固有の props を渡せるように追加: `renderTimeGridOverflowLabel` / `timeGridOverflowButtonProps` / `renderResourceOverflowLabel` / `resourceOverflowButtonProps` / `listEstimateItemHeight` / `listSectionItemWindowThreshold` / `onListVisibleRangeChange` / `resourceColumnWidth` / `resourceOverscan` / `onResourceVisibleRangeChange` / `timelineEstimateRowHeight` / `timelineOverscan` / `timelineOverscanDays` / `onTimelineVisibleRangeChange`
+- `parseRecurrenceRule` の非対応理由コード（`RecurrenceUnsupportedReason`）に `monthlyByMonthDayOutOfRange` / `countOutOfRange` を追加。`jaMessages` / `enMessages` に対応する文言を追加
+
+### 変更
+
+- 繰り返しの展開（`expandRecurrence`、`getOccurrences`、各ビューモデル）にかかる時間が、シリーズの開始からの経過年数に依存しなくなった。10 年前に始まった毎日の予定の 1 日分の展開は約 9.4 ms から約 0.03 ms になる（`COUNT` を持つルールと、`FREQ=MINUTELY` + `BYHOUR`、`FREQ=SECONDLY` + `BYHOUR` / `BYMINUTE` のルールは従来どおり開始から数える）
+- `previousOccurrenceStart` / `truncateRRule` と、それを使う `'thisAndFollowing'` の更新・削除にかかる時間が、シリーズの開始からの経過年数に依存しなくなった。10 年前に始まった毎日の予定を「これ以降」で動かす・削除する処理は約 34 ms から約 0.3 ms、5 年前に始まった毎時の予定では約 410 ms から約 0.6 ms になる（`COUNT` を持つルールは、回数の数え直しに従来どおり開始からの回数に比例した時間がかかる）
+- `getOccurrences(range)` は、イベント一覧・表示タイムゾーン・`defaultEventMinutes`・`range` が変わらない間は展開し直さず、同じ配列（`readonly`）を返す
+- タイムゾーンのオフセット計算をゾーンごとにキャッシュし、現地時刻への変換（`getWallClock` / `fromWallClock` と、それを使う展開・ビューモデル生成）を高速化。イベント 10,000 件（うち繰り返し 1,000 件）での最初のビューモデル生成は、週ビューで約 206 ms から約 54 ms、月ビューで約 362 ms から約 124 ms、年ビューで約 1,420 ms から約 400 ms になる（Node.js 22 での計測）
+- イベントが変わらない再計算（`refresh()`、リソースの折りたたみ、表示だけに関わるオプション変更）でオカレンスを展開し直さなくなった。同じ 10,000 件で `refresh()` 後のビューモデル生成は、週ビューで約 207 ms から約 3 ms になる
+- **[破壊的]** `updateEvent(id, patch, { scope: 'all', occurrenceStart })`（`updateEventIn` / `moveOccurrenceIn` の `'all'` も同じ）は、`patch` の `start` / `end` / `allDay` をマスターの値ではなく**対象オカレンスの新しい範囲**として扱い、対象オカレンスが動いた分だけシリーズ全体を動かす（`title` などの日時以外のフィールドは従来どおりマスターにそのまま適用される）。影響: 最初以外のオカレンスを対象に指定して、マスターに設定したい `start` / `end` をそのまま渡していたコード（対象が最初のオカレンスの場合の結果は変わらない）。移行: マスターのフィールドをそのまま置き換えるには、`target` を省略して `updateEvent(id, patch)` を呼ぶ
+- **[破壊的]** `useCalendarAnnouncer` の `wrapCallbacks` は `onSelectRange` を定義・上書きしなくなった。`onSelectRange` を渡さなければ戻り値にも含まれず、既定の即時作成はビュー（ドラッグ系フック）が行い、その確定を `onEventCreate` のラップで通知する。これまでは `wrapCallbacks` が常に `onSelectRange` を定義して即時作成を自分で行っていたため、ビューは「アプリが作成を引き受けた」とみなし、作成後のフォーカス移動を行わなかった。影響: 戻り値の `onSelectRange` を自分で呼んで予定を作成していたコード（自作ビューなど）は、`onSelectRange` が未指定のときに `api.createEvent` を呼び、`onEventCreate` に `{ event, changes, selection }` を渡すようにする。`messages.common.untitledEvent` を `useCalendarAnnouncer` の `messages` にだけ渡していた場合は、`CalendarProvider` の `messages` に渡す
+
+### パッケージング・CI
+
+- 依存から `date-fns` を削除（タイムゾーン計算は `@date-fns/tz` のみを使用）
+- dist にバンドルする `rrule` から、このライブラリが使わない自然言語変換（`RRule` の `toText` / `fromText`）と `RRuleSet` / `rrulestr` を取り除いた。利用側のバンドルに載るライブラリ寄与分が gzip で約 5 KB 小さくなる。`pnpm bundle:check` は、取り除いた部分がバンドルに含まれないことと、ソースがその API を使っていないことも検証する
 
 ## [0.2.0] - 2026-07-30
 

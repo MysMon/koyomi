@@ -14,6 +14,7 @@ import type {
   CalendarEvent,
   CalendarResource,
   CalendarViewType,
+  EventOccurrence,
   PositionedOccurrence,
   ResourceColumn,
   TimeZoneId,
@@ -1323,7 +1324,7 @@ describe('ResourceView - 初期スクロール位置（initialScrollTime）・�
     expect(getScroller(container).scrollTop).toBe(0);
   });
 
-  it('initialScrollTime 指定時にマウント時 1 回だけ scrollTop が設定される', () => {
+  it('initialScrollTime 指定時、グリッドが表示された時点で 1 回だけ scrollTop が設定される', () => {
     const { container } = render(
       <Harness resources={[ROOM_A]} viewProps={{ initialScrollTime: '09:00' }} />,
     );
@@ -1374,6 +1375,58 @@ describe('ResourceView - 初期スクロール位置（initialScrollTime）・�
       <Harness resources={[ROOM_A]} viewProps={{ initialScrollTime: '09:00' }} />,
     );
     expect(getScroller(remounted).scrollTop).toBe((540 / 1440) * 2000);
+  });
+
+  it('リソースが後から読み込まれた場合、グリッドが表示された時点で initialScrollTime が適用される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness sink={sink} viewProps={{ initialScrollTime: '09:00' }} />,
+    );
+    // リソースが 0 件の間は空状態のみで、グリッド（スクロール対象）は描画されない
+    expect(container.querySelector('[data-koyomi="resource-empty"]')).not.toBeNull();
+    expect(getScroller(container).scrollTop).toBe(0);
+
+    act(() => {
+      sink.current?.api.setResources([ROOM_A]);
+    });
+    expect(container.querySelector('[data-koyomi="resource-empty"]')).toBeNull();
+    expect(getScroller(container).scrollTop).toBe((540 / 1440) * 2000);
+  });
+
+  it('別のビューの間もマウントされ続けている場合、リソースビューへ切り替えた時点で initialScrollTime が適用される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness
+        initialView="month"
+        resources={[ROOM_A]}
+        sink={sink}
+        viewProps={{ initialScrollTime: '09:00' }}
+      />,
+    );
+    expect(container.querySelector('[data-koyomi="resource"]')).toBeNull();
+
+    act(() => {
+      sink.current?.api.setView('resource');
+    });
+    expect(getScroller(container).scrollTop).toBe((540 / 1440) * 2000);
+  });
+
+  it('グリッドが表示されたままの更新（日付移動・リソースの入れ替え）では initialScrollTime を適用し直さない', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness resources={[ROOM_A]} sink={sink} viewProps={{ initialScrollTime: '09:00' }} />,
+    );
+    const scroller = getScroller(container);
+    scroller.scrollTop = 999; // 利用者がスクロールした位置
+
+    act(() => {
+      sink.current?.api.next();
+    });
+    act(() => {
+      sink.current?.api.setResources([{ id: 'other', title: '別の部屋' }]);
+    });
+    expect(getScroller(container)).toBe(scroller);
+    expect(scroller.scrollTop).toBe(999);
   });
 });
 
@@ -1476,5 +1529,153 @@ describe('ResourceView - 終日行のあふれ（allDayMaxEvents）', () => {
     expect(
       overflowButton?.querySelector('[data-testid="custom-allday-overflow"]')?.textContent,
     ).toBe('2026-07-15:他1件');
+  });
+});
+
+/** `renderEvent` で場所（`event.location`）だけを描画するレンダラー（参照を固定する）。 */
+function renderTimedLocation(item: PositionedOccurrence): ReactElement {
+  return <span data-testid="loc">{item.occurrence.event.location}</span>;
+}
+
+/** `renderAllDayItem` で場所（`event.location`）だけを描画するレンダラー（参照を固定する）。 */
+function renderAllDayLocation(occurrence: EventOccurrence): ReactElement {
+  return <span data-testid="allday-loc">{occurrence.event.location}</span>;
+}
+
+/** `renderColumnHeader` でリソースの `extendedProps.floor` と列内の時間指定イベント件数を描画する。 */
+function renderHeaderWithDetails(column: ResourceColumn): ReactElement {
+  const { floor } = column.resource?.extendedProps ?? {};
+  return (
+    <span data-testid="header-details">
+      {String(floor)}階:{column.items.length}件
+    </span>
+  );
+}
+
+describe('ResourceView - イベント・リソース更新の反映', () => {
+  const rooms: readonly CalendarResource[] = [
+    { id: 'r1', title: '会議室1' },
+    { id: 'r2', title: '会議室2' },
+    { id: 'r3', title: '会議室3' },
+    { id: 'r4', title: '会議室4' },
+  ];
+  const events: readonly CalendarEvent[] = [
+    {
+      id: 'e1',
+      title: '会議',
+      start: '2026-07-15T10:00',
+      end: '2026-07-15T11:00',
+      location: '会議室A',
+      resourceId: 'r1',
+    },
+  ];
+
+  it('表示位置に関係しないフィールド（location）だけを更新しても renderEvent の内容が更新される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness
+        resources={rooms}
+        events={events}
+        sink={sink}
+        viewProps={{ renderEvent: renderTimedLocation }}
+      />,
+    );
+    expect(container.querySelector('[data-testid="loc"]')?.textContent).toBe('会議室A');
+    act(() => {
+      sink.current?.api.updateEvent('e1', { location: '会議室B' });
+    });
+    expect(container.querySelector('[data-testid="loc"]')?.textContent).toBe('会議室B');
+  });
+
+  it('終日アイテムも、location だけの更新で renderAllDayItem の内容が更新される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const allDayEvents: readonly CalendarEvent[] = [
+      {
+        id: 'a1',
+        title: '出張',
+        start: '2026-07-15',
+        allDay: true,
+        location: '大阪',
+        resourceId: 'r1',
+      },
+    ];
+    const { container } = render(
+      <Harness
+        resources={rooms}
+        events={allDayEvents}
+        sink={sink}
+        viewProps={{ renderAllDayItem: renderAllDayLocation }}
+      />,
+    );
+    expect(container.querySelector('[data-testid="allday-loc"]')?.textContent).toBe('大阪');
+    act(() => {
+      sink.current?.api.updateEvent('a1', { location: '福岡' });
+    });
+    expect(container.querySelector('[data-testid="allday-loc"]')?.textContent).toBe('福岡');
+  });
+
+  it('extendedProps だけを更新した後のクリックでは、onEventClick に更新後のイベントが渡る', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const onEventClick = vi.fn<(occurrence: EventOccurrence) => void>();
+    const { container } = render(
+      <Harness resources={rooms} events={events} sink={sink} callbacks={{ onEventClick }} />,
+    );
+    act(() => {
+      sink.current?.api.updateEvent('e1', { extendedProps: { status: 'done' } });
+    });
+    const eventEl = container.querySelector('[data-koyomi="timegrid-event"]');
+    expect(eventEl).not.toBeNull();
+    if (eventEl !== null) {
+      fireEvent.click(eventEl);
+    }
+    expect(onEventClick).toHaveBeenCalledTimes(1);
+    expect(onEventClick.mock.calls[0]?.[0].event.extendedProps).toEqual({ status: 'done' });
+  });
+
+  it('resourceIds を更新した後のキーボード列移動は、更新後の resourceIds を基準に担当リソースを置き換える', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const multiResourceEvents: readonly CalendarEvent[] = [
+      {
+        id: 'e1',
+        title: '会議',
+        start: '2026-07-15T10:00',
+        end: '2026-07-15T11:00',
+        resourceIds: ['r1', 'r3'],
+      },
+    ];
+    const { container } = render(
+      <Harness resources={rooms} events={multiResourceEvents} sink={sink} />,
+    );
+    act(() => {
+      sink.current?.api.updateEvent('e1', { resourceIds: ['r1', 'r4'] });
+    });
+    const eventEl = container.querySelector(
+      '[data-koyomi="resource-column"][data-koyomi-resource="r:r1"] [data-koyomi-occurrence]',
+    );
+    expect(eventEl).not.toBeNull();
+    act(() => {
+      if (eventEl !== null) {
+        fireEvent.keyDown(eventEl, { key: 'ArrowRight' });
+      }
+    });
+    const updated = sink.current?.state.events.find((event) => event.id === 'e1');
+    expect(updated?.resourceIds).toEqual(['r2', 'r4']);
+  });
+
+  it('リソースの extendedProps だけを更新しても renderColumnHeader の内容が更新される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness
+        resources={[{ id: 'r1', title: '会議室1', extendedProps: { floor: 3 } }]}
+        events={events}
+        sink={sink}
+        viewProps={{ renderColumnHeader: renderHeaderWithDetails }}
+      />,
+    );
+    expect(container.querySelector('[data-testid="header-details"]')?.textContent).toBe('3階:1件');
+    act(() => {
+      sink.current?.api.setResources([{ id: 'r1', title: '会議室1', extendedProps: { floor: 5 } }]);
+    });
+    expect(container.querySelector('[data-testid="header-details"]')?.textContent).toBe('5階:1件');
   });
 });

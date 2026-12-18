@@ -21,6 +21,7 @@ import {
   type VirtualItem,
   type WindowResult,
 } from '../core/virtualization';
+import { isRtl } from './use-grid-navigation';
 
 /**
  * {@link useVirtualizer} のオプション。
@@ -123,27 +124,27 @@ function offsetSizeOf(element: HTMLElement, axis: 'vertical' | 'horizontal'): nu
 }
 
 /**
- * 要素の書字方向が RTL かどうかを判定する。
+ * スクロール要素から軸方向のスクロール位置（論理オフセット）を読み取る。
  *
  * CSSOM View の標準挙動では、RTL の水平スクロールは開始位置が `scrollLeft = 0` で、
  * 奥（より多くの内容がある方向）へ進むほど**負**の値になる。ウィンドウイング計算は
- * 「開始からの論理オフセット（常に 0 以上）」を前提にするため、読み書きの両方で
- * 符号を変換する（{@link readScrollMetrics} / {@link writeScrollOffset}）。
+ * 「開始からの論理オフセット（常に 0 以上）」を前提にするため、書字方向が RTL
+ * （{@link isRtl}）のときは読み書きの両方で符号を変換する（{@link writeScrollOffset}）。
  */
-function isRtl(element: HTMLElement): boolean {
-  return getComputedStyle(element).direction === 'rtl';
+function readScrollOffset(element: HTMLElement, axis: 'vertical' | 'horizontal'): number {
+  if (axis === 'horizontal') {
+    const raw = element.scrollLeft;
+    return isRtl(element) ? -raw : raw;
+  }
+  return element.scrollTop;
 }
 
 /** スクロール要素から軸方向の { スクロール位置（論理オフセット）, ビューポート寸法 } を読み取る。 */
 function readScrollMetrics(element: HTMLElement, axis: 'vertical' | 'horizontal'): ScrollMetrics {
-  if (axis === 'horizontal') {
-    const raw = element.scrollLeft;
-    return {
-      scrollOffset: isRtl(element) ? -raw : raw,
-      viewportSize: element.clientWidth,
-    };
-  }
-  return { scrollOffset: element.scrollTop, viewportSize: element.clientHeight };
+  return {
+    scrollOffset: readScrollOffset(element, axis),
+    viewportSize: axis === 'horizontal' ? element.clientWidth : element.clientHeight,
+  };
 }
 
 /** スクロール要素の軸方向のスクロール位置を、論理オフセットから書き換える。 */
@@ -210,18 +211,6 @@ export function useVirtualizer(options: UseVirtualizerOptions): Virtualizer {
   const measuredRef = useRef<Map<string, number>>(new Map());
   const [measureVersion, setMeasureVersion] = useState(0);
 
-  // 実測の rAF バッチ用フラグ（同一フレーム内の複数変化を 1 回の再描画にまとめる）。
-  const flushFrameRef = useRef<number | null>(null);
-  const scheduleMeasureFlush = useCallback(() => {
-    if (flushFrameRef.current !== null) {
-      return;
-    }
-    flushFrameRef.current = requestAnimationFrame(() => {
-      flushFrameRef.current = null;
-      setMeasureVersion((version) => version + 1);
-    });
-  }, []);
-
   // アイテム実測用の単一 ResizeObserver と、要素 ⇔ キーの相互マップ。
   const itemObserverRef = useRef<ResizeObserver | null>(null);
   const elementByKeyRef = useRef<Map<string, HTMLElement>>(new Map());
@@ -234,6 +223,66 @@ export function useVirtualizer(options: UseVirtualizerOptions): Virtualizer {
   // axis はレンダーごとに変わり得る前提はないが、他の * Ref と同じ流儀で stale closure を避ける。
   const axisRef = useRef(axis);
   axisRef.current = axis;
+
+  // スクロールアンカリング（実測の反映時にスクロール位置を補正する。下の layout effect）用の状態。
+  // - preMeasureSizesRef: 描画へ未反映の実測が入る直前の実測マップ（＝実寸が変わる前のレイアウト）。
+  //   未反映の実測が無い間は null。
+  // - observedElementRef / observedOffsetRef: 把握済みのスクロール位置と、それを読んだスクロール要素
+  //   （scroll イベント・自身の書き込み・下記の取り込みで更新）。実測が無効の間は把握しない（null）。
+  // - absorbedShiftRef: 未反映の実測がある間に scroll イベントを伴わずに動いたスクロール位置の累計。
+  //   ブラウザのスクロールアンカリングが実寸の変化に合わせて先に行った調整とみなす。
+  const preMeasureSizesRef = useRef<Map<string, number> | null>(null);
+  const observedElementRef = useRef<HTMLElement | null>(null);
+  const observedOffsetRef = useRef(0);
+  const absorbedShiftRef = useRef(0);
+
+  // いまのスクロール位置を把握済みにし、前回の把握から動いた分を返す。前回と別の要素（または
+  // 未把握）なら比べる位置が無いため 0 を返し、前の要素で取り込んだ分も捨てる。
+  const observeOffset = useCallback((element: HTMLElement): number => {
+    const offset = readScrollOffset(element, axisRef.current);
+    const sameElement = observedElementRef.current === element;
+    const moved = sameElement ? offset - observedOffsetRef.current : 0;
+    if (!sameElement) {
+      absorbedShiftRef.current = 0;
+    }
+    observedElementRef.current = element;
+    observedOffsetRef.current = offset;
+    return moved;
+  }, []);
+
+  // 把握済みの位置から scroll イベントを伴わずに動いた分を取り込む。ブラウザの調整は実寸が
+  // 変わったレイアウトの確定時に入り、その scroll イベントは次のフレームまで届かないため、
+  // 実測の記録時・ResizeObserver の通知時・実測の反映時に読めば利用者のスクロールと区別できる。
+  const absorbUnobservedShift = useCallback((): void => {
+    const element = getScrollElementRef.current();
+    if (element !== null) {
+      absorbedShiftRef.current += observeOffset(element);
+    }
+  }, [observeOffset]);
+
+  // 実測値を記録する（値が変わったときだけ true）。1 回の反映につき最初の変化の直前に、
+  // 実寸が変わる前のレイアウトとして実測マップを複製しておく。
+  const recordMeasurement = useCallback((key: string, size: number): boolean => {
+    if (!(size > 0) || measuredRef.current.get(key) === size) {
+      return false;
+    }
+    preMeasureSizesRef.current ??= new Map(measuredRef.current);
+    measuredRef.current.set(key, size);
+    return true;
+  }, []);
+
+  // 実測の rAF バッチ用フラグ（同一フレーム内の複数変化を 1 回の再描画にまとめる）。
+  const flushFrameRef = useRef<number | null>(null);
+  const scheduleMeasureFlush = useCallback(() => {
+    absorbUnobservedShift();
+    if (flushFrameRef.current !== null) {
+      return;
+    }
+    flushFrameRef.current = requestAnimationFrame(() => {
+      flushFrameRef.current = null;
+      setMeasureVersion((version) => version + 1);
+    });
+  }, [absorbUnobservedShift]);
 
   const ensureItemObserver = useCallback((): ResizeObserver | null => {
     if (!measureEnabledRef.current || typeof ResizeObserver === 'undefined') {
@@ -251,19 +300,21 @@ export function useVirtualizer(options: UseVirtualizerOptions): Virtualizer {
           if (key === undefined) {
             continue;
           }
-          const size = sizeFromEntry(entry, axisRef.current);
-          if (size > 0 && measuredRef.current.get(key) !== size) {
-            measuredRef.current.set(key, size);
+          if (recordMeasurement(key, sizeFromEntry(entry, axisRef.current))) {
             changed = true;
           }
         }
         if (changed) {
           scheduleMeasureFlush();
+        } else if (preMeasureSizesRef.current !== null) {
+          // 寸法が変わらない通知でも、未反映の実測がある間はブラウザの調整を取り込む
+          // （調整の scroll イベントが実測の反映より先に届いても取りこぼさないため）。
+          absorbUnobservedShift();
         }
       });
     }
     return itemObserverRef.current;
-  }, [scheduleMeasureFlush]);
+  }, [recordMeasurement, scheduleMeasureFlush, absorbUnobservedShift]);
 
   // 1 つの要素を実測登録／即時測定する（`measureElement` の実体）。
   const observeElement = useCallback(
@@ -286,13 +337,11 @@ export function useVirtualizer(options: UseVirtualizerOptions): Virtualizer {
       }
       observer.observe(element);
       // ResizeObserver の初回コールバックを待たずに一度だけ即時測定する。
-      const size = offsetSizeOf(element, axisRef.current);
-      if (size > 0 && measuredRef.current.get(key) !== size) {
-        measuredRef.current.set(key, size);
+      if (recordMeasurement(key, offsetSizeOf(element, axisRef.current))) {
         scheduleMeasureFlush();
       }
     },
-    [ensureItemObserver, scheduleMeasureFlush],
+    [ensureItemObserver, recordMeasurement, scheduleMeasureFlush],
   );
 
   // キーごとの ref コールバックをキャッシュし、参照を安定させる（毎レンダーの
@@ -317,11 +366,15 @@ export function useVirtualizer(options: UseVirtualizerOptions): Virtualizer {
   // 実測の有効・無効に追従する。
   // - 有効化時: 既にマウント済み（enabled=false の間に ref 登録済み）の要素をまとめて
   //   observe し直し、即時測定する。
-  // - 無効化時: オブザーバを破棄して測定更新を完全に止める（推定固定に戻す）。
+  // - 無効化時: オブザーバを破棄して測定更新を完全に止める（推定固定に戻す）。無効の間は
+  //   スクロール位置を把握しないため、アンカリング用の状態も破棄する。
   useEffect(() => {
     if (!measureEnabled) {
       itemObserverRef.current?.disconnect();
       itemObserverRef.current = null;
+      preMeasureSizesRef.current = null;
+      observedElementRef.current = null;
+      absorbedShiftRef.current = 0;
       return;
     }
     const observer = ensureItemObserver();
@@ -331,16 +384,14 @@ export function useVirtualizer(options: UseVirtualizerOptions): Virtualizer {
     let changed = false;
     for (const [key, element] of elementByKeyRef.current) {
       observer.observe(element);
-      const size = offsetSizeOf(element, axisRef.current);
-      if (size > 0 && measuredRef.current.get(key) !== size) {
-        measuredRef.current.set(key, size);
+      if (recordMeasurement(key, offsetSizeOf(element, axisRef.current))) {
         changed = true;
       }
     }
     if (changed) {
       scheduleMeasureFlush();
     }
-  }, [measureEnabled, ensureItemObserver, scheduleMeasureFlush]);
+  }, [measureEnabled, ensureItemObserver, recordMeasurement, scheduleMeasureFlush]);
 
   // count / getItemKey が変わったとき（表示範囲の移動など）、現在のキー集合に含まれない
   // 過去のエントリを各キャッシュ（実測値・ref コールバック・要素マップ）から削除する。
@@ -393,8 +444,15 @@ export function useVirtualizer(options: UseVirtualizerOptions): Virtualizer {
     const sync = (): void => {
       setMetrics(readScrollMetrics(element, axis));
     };
+    // scroll イベントで届いた位置は（スロットルせず）その場で把握済みにする。実測を使う場合のみ必要。
+    const observe = (): void => {
+      if (measureEnabledRef.current) {
+        observeOffset(element);
+      }
+    };
     let frame: number | null = null;
     const onScroll = (): void => {
+      observe();
       if (frame !== null) {
         return;
       }
@@ -404,6 +462,7 @@ export function useVirtualizer(options: UseVirtualizerOptions): Virtualizer {
       });
     };
     element.addEventListener('scroll', onScroll, { passive: true });
+    observe();
     sync();
     return () => {
       element.removeEventListener('scroll', onScroll);
@@ -411,7 +470,7 @@ export function useVirtualizer(options: UseVirtualizerOptions): Virtualizer {
         cancelAnimationFrame(frame);
       }
     };
-  }, [enabled, scrollElement, axis]);
+  }, [enabled, scrollElement, axis, observeOffset]);
 
   // ビューポート寸法の追跡（ResizeObserver）。
   useEffect(() => {
@@ -469,48 +528,70 @@ export function useVirtualizer(options: UseVirtualizerOptions): Virtualizer {
     measureVersion,
   ]);
 
-  // スクロールアンカリング用に、先頭可視アイテムのキーとめり込み量を保持する。
-  const anchorRef = useRef<{ key: string; overshoot: number } | null>(null);
-  useEffect(() => {
-    if (!enabled || result.startIndex < 0) {
-      anchorRef.current = null;
-      return;
-    }
-    const anchor = result.items.find((item) => item.index === result.startIndex);
-    if (anchor !== undefined) {
-      anchorRef.current = { key: anchor.key, overshoot: metrics.scrollOffset - anchor.start };
-    }
-  }, [enabled, result, metrics.scrollOffset]);
+  // スクロール位置を書き換え、書き換え後の位置を把握済みにする（自身の書き込みをブラウザの調整と
+  // 取り違えないため。端でのクランプを反映するよう、書き込んだ値ではなく読み直した値を記録する）。
+  // 書き込む位置は最新の実測から求めたものなので、未反映の実測に対する補正はここで不要になる。
+  const scrollToOffset = useCallback(
+    (element: HTMLElement, value: number): void => {
+      writeScrollOffset(element, axisRef.current, value);
+      preMeasureSizesRef.current = null;
+      absorbedShiftRef.current = 0;
+      if (measureEnabledRef.current) {
+        observeOffset(element);
+      }
+    },
+    [observeOffset],
+  );
 
-  // 実測反映（measureVersion 変化）時のみ、アイテム高のズレ分だけアンカーが動かないよう
+  // 実測反映（measureVersion 変化）時のみ、実寸の変化でビューポート先頭のアイテムが動かないよう
   // スクロール位置を補正する（count/getItemKey/estimateSize は補正計算に読むが、スクロール毎の
   // 再実行を避けるため依存は measureVersion/enabled に絞る）。
+  //
+  // 基準は描画時点の同期済みスクロール位置ではなく、補正する時点の実際のスクロール位置に置く。
+  // 実測から反映までの間に利用者がスクロールしていても、その位置を巻き戻さずにズレ分だけを加える。
   // biome-ignore lint/correctness/useExhaustiveDependencies: 上記コメントの意図的な依存絞り込み（実測反映時だけ補正を実行する）
   useLayoutEffect(() => {
-    if (!enabled || measureVersion === 0) {
+    const preMeasureSizes = preMeasureSizesRef.current;
+    if (!enabled || preMeasureSizes === null) {
       return;
     }
-    const anchor = anchorRef.current;
+    preMeasureSizesRef.current = null;
+    absorbUnobservedShift();
+    const absorbed = absorbedShiftRef.current;
+    absorbedShiftRef.current = 0;
     const element = getScrollElementRef.current();
-    if (anchor === null || element === null) {
+    if (element === null) {
+      return;
+    }
+    // 直前の取り込みで読んだ、補正する時点の実際のスクロール位置。
+    const offset = observedOffsetRef.current;
+    // アンカー: 実寸が変わる前のレイアウトで、いまのビューポート先頭にあたるアイテム。
+    // ブラウザが実寸の変化に合わせて動かした分（absorbed）は、変化前の位置へ戻して探す。
+    const layout = { count, getKey: getItemKey, estimateSize };
+    const anchor = computeWindow({
+      ...layout,
+      measured: preMeasureSizes,
+      scrollOffset: offset - absorbed,
+      viewportSize: 0,
+      overscan: 0,
+    }).items[0];
+    if (anchor === undefined) {
       return;
     }
     const newStart = startForKey(
-      {
-        count,
-        getKey: getItemKey,
-        estimateSize,
-        measured: measure ? measuredRef.current : EMPTY_MEASURED,
-      },
+      { ...layout, measured: measure ? measuredRef.current : EMPTY_MEASURED },
       anchor.key,
     );
     if (newStart === null) {
       return;
     }
-    const target = newStart + anchor.overshoot;
-    const currentOffset = readScrollMetrics(element, axisRef.current).scrollOffset;
-    if (Math.abs(currentOffset - target) >= 1) {
-      writeScrollOffset(element, axisRef.current, target);
+    // アンカーのズレのうち、ブラウザが調整済みの分は重ねて動かさない。調整済みとして差し引くのは
+    // 0〜ズレ分の範囲に限る（ズレと無関係なスクロール位置の変化を打ち消さないため）。
+    const shift = newStart - anchor.start;
+    const adjusted = Math.min(Math.max(absorbed, Math.min(0, shift)), Math.max(0, shift));
+    const correction = shift - adjusted;
+    if (Math.abs(correction) >= 1) {
+      scrollToOffset(element, offset + correction);
     }
     // measureVersion のみを依存にし、実測反映時だけ補正する（スクロール毎には走らせない）。
   }, [measureVersion, enabled]);
@@ -538,22 +619,22 @@ export function useVirtualizer(options: UseVirtualizerOptions): Virtualizer {
       );
       const itemSize = measured.get(getItemKey(index)) ?? estimateSize(index);
       if (align === 'start') {
-        writeScrollOffset(element, axis, targetStart);
+        scrollToOffset(element, targetStart);
         return;
       }
       if (align === 'center') {
-        writeScrollOffset(element, axis, targetStart - Math.max(0, (viewport - itemSize) / 2));
+        scrollToOffset(element, targetStart - Math.max(0, (viewport - itemSize) / 2));
         return;
       }
       // auto: 可視域の外にあるときだけ、最小限スクロールして収める。
-      const current = readScrollMetrics(element, axis).scrollOffset;
+      const current = readScrollOffset(element, axis);
       if (targetStart < current) {
-        writeScrollOffset(element, axis, targetStart);
+        scrollToOffset(element, targetStart);
       } else if (targetStart + itemSize > current + viewport) {
-        writeScrollOffset(element, axis, targetStart + itemSize - viewport);
+        scrollToOffset(element, targetStart + itemSize - viewport);
       }
     },
-    [count, getItemKey, estimateSize, measure, axis, viewportPadding],
+    [count, getItemKey, estimateSize, measure, axis, viewportPadding, scrollToOffset],
   );
 
   return {

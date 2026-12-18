@@ -59,6 +59,7 @@ import {
 } from '../../core/virtualization';
 import { useCalendarContext } from '../context';
 import { isDevBuild } from '../is-dev-build';
+import { isFocusLost } from '../is-focus-lost';
 import type { CommonMessages, TimelineMessages } from '../locales/types';
 import type { EventContentContext, EventContentRenderer, SlotRenderContext } from '../types';
 import type { TimelinePreviewSegment } from '../use-timeline-drag';
@@ -451,13 +452,9 @@ function TimelineRowGroupImpl(props: TimelineRowGroupProps): ReactElement {
  */
 const TimelineRowGroup = memo(TimelineRowGroupImpl, (prev, next) => {
   return (
+    // 行の内容（リソース・各アイテム・あふれ件数・非表示オカレンス）はすべて
+    // sameTimelineRow（timeline-view-parts.tsx）が比較する（`timeline-view.tsx` と同じ）
     sameTimelineRow(prev.row, next.row) &&
-    // sameTimelineRow（timeline-view-parts.tsx）は各アイテムの hidden・行の
-    // overflowCount/hiddenItems を見ない。あふれ表示だけが変わるケース（表示アイテムの
-    // 他フィールドは不変）を取りこぼさないよう、ここで追加分を明示的に比較する
-    // （`timeline-view.tsx` と同じ）
-    prev.row.overflowCount === next.row.overflowCount &&
-    sameItemHiddenFlags(prev.row.items, next.row.items) &&
     prev.timeZone === next.timeZone &&
     prev.locale === next.locale &&
     prev.totalMinutes === next.totalMinutes &&
@@ -483,21 +480,6 @@ const TimelineRowGroup = memo(TimelineRowGroupImpl, (prev, next) => {
     prev.overflowLabel === next.overflowLabel
   );
 });
-
-/**
- * `TimelineItem[]` の `hidden` フラグ列だけが一致するかどうかを比較する
- * （`timeline-view.tsx` の同名ヘルパーと同じ狙い。`timeline-view-parts.tsx` の
- * `sameTimelineRow`/`sameTimelineItem` が `hidden` を見ないための補助比較）。
- */
-function sameItemHiddenFlags(a: readonly TimelineItem[], b: readonly TimelineItem[]): boolean {
-  if (a === b) {
-    return true;
-  }
-  if (a.length !== b.length) {
-    return false;
-  }
-  return a.every((item, index) => item.hidden === b[index]?.hidden);
-}
 
 /**
  * 仮想化タイムラインビュー（`VirtualTimelineView`）。
@@ -538,7 +520,7 @@ export function VirtualTimelineView(props: VirtualTimelineViewProps): ReactEleme
     callbacks,
     defaultEventTitle: commonMessages.untitledEvent,
   });
-  const stableDrag = useStableTimelineDrag(drag);
+  const stableDrag = useStableTimelineDrag(drag, callbacks);
   // api の参照は再レンダリングを跨いで安定するため、onToggleCollapse も安定する
   // （`TimelineView` と同じ狙い）。
   const onToggleCollapse = useCallback(
@@ -550,6 +532,12 @@ export function VirtualTimelineView(props: VirtualTimelineViewProps): ReactEleme
 
   const rows: readonly TimelineRow[] = viewModel.type === 'timeline' ? viewModel.rows : [];
   const days = viewModel.type === 'timeline' ? viewModel.days : [];
+  // グリッド（スクロールコンテナ・ヘッダー行・時間軸・行見出し列）が描画されているか。
+  // タイムラインビュー以外の間は何も描画せず、空状態（isEmpty）の間は timeline-empty
+  // だけを描画するため、どちらの間も実測対象の ref は null になる。下の各実測は、
+  // マウント時に限らず、グリッドが後から表示されたとき（リソースの読み込み・ビューの
+  // 切り替え）にもやり直す。
+  const gridRendered = viewModel.type === 'timeline' && !viewModel.isEmpty;
 
   const scrollRef = useRef<HTMLDivElement>(null);
   // SSR・初回クライアント render は非仮想化（全件）。マウント後に仮想化へ切り替える
@@ -564,7 +552,7 @@ export function VirtualTimelineView(props: VirtualTimelineViewProps): ReactEleme
   const headerRef = useRef<HTMLDivElement>(null);
   const [headerHeight, setHeaderHeight] = useState(0);
   useLayoutEffect(() => {
-    const element = headerRef.current;
+    const element = gridRendered ? headerRef.current : null;
     if (element === null) {
       return;
     }
@@ -577,7 +565,7 @@ export function VirtualTimelineView(props: VirtualTimelineViewProps): ReactEleme
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [gridRendered]);
 
   // 時間軸（timeline-axis）のトラック実測幅。1 日分の幅（トラック幅 ÷ 表示日数）の
   // 算出に使う。トラック幅は利用者 CSS（既定テーマは 1 日 720px の min-width）が決めるため、
@@ -585,7 +573,7 @@ export function VirtualTimelineView(props: VirtualTimelineViewProps): ReactEleme
   const axisRef = useRef<HTMLDivElement>(null);
   const [axisWidth, setAxisWidth] = useState(0);
   useLayoutEffect(() => {
-    const element = axisRef.current;
+    const element = gridRendered ? axisRef.current : null;
     if (element === null) {
       return;
     }
@@ -598,7 +586,7 @@ export function VirtualTimelineView(props: VirtualTimelineViewProps): ReactEleme
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [gridRendered]);
 
   // 行見出し列（左端固定列）の実測幅。スクロールコンテナ内で時間軸トラックより
   // 「前」に同居する sticky 列なので、横の可視ビューポートからその分を差し引く
@@ -606,7 +594,7 @@ export function VirtualTimelineView(props: VirtualTimelineViewProps): ReactEleme
   const cornerRef = useRef<HTMLDivElement>(null);
   const [cornerWidth, setCornerWidth] = useState(0);
   useLayoutEffect(() => {
-    const element = cornerRef.current;
+    const element = gridRendered ? cornerRef.current : null;
     if (element === null) {
       return;
     }
@@ -619,7 +607,7 @@ export function VirtualTimelineView(props: VirtualTimelineViewProps): ReactEleme
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [gridRendered]);
 
   // フォーカス中の行のキー。窓外へスクロールしても DOM を保持し続け、
   // フォーカス喪失を防ぐため pinnedKeys に渡す（VirtualListView と同じ方式）。
@@ -834,7 +822,19 @@ export function VirtualTimelineView(props: VirtualTimelineViewProps): ReactEleme
     const target = Array.from(root.querySelectorAll<HTMLElement>('[data-koyomi-occurrence]')).find(
       (element) => element.getAttribute('data-koyomi-occurrence') === occurrenceKey,
     );
-    target?.focus({ preventScroll: true });
+    if (target === undefined) {
+      // 帯そのものが無くなった（予定の削除・移動、表示期間の移動）。要素が取り除かれるときは
+      // blur が発火しないため、ここで記録を捨てる。残しておくと、同じ予定が後から再び描画された
+      // ときに、その間に利用者がビュー外へ移したフォーカスを奪ってしまう
+      focusedOccurrenceRef.current = null;
+      setFocusedItemKey(null);
+      setFocusedKey(null);
+      return;
+    }
+    // 復元するのは、DOM の置き換えでフォーカスが失われた（body へ戻った）場合だけ
+    if (isFocusLost()) {
+      target.focus({ preventScroll: true });
+    }
   });
 
   if (viewModel.type !== 'timeline') {

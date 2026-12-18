@@ -931,6 +931,324 @@ describe('VirtualListView - セクション内ウィンドウ描画', () => {
   });
 });
 
+/** タイトルが `title` の予定のイベント行（`list-event`）を返す（無ければ例外）。 */
+function getEventRow(container: HTMLElement, title: string): HTMLElement {
+  const row = Array.from(
+    container.querySelectorAll<HTMLElement>('[data-koyomi="list-event"]'),
+  ).find((element) => element.textContent?.includes(title) === true);
+  if (row === undefined) {
+    throw new Error(`「${title}」の list-event が見つかりません`);
+  }
+  return row;
+}
+
+describe('VirtualListView - pinned への切り替えとブラウザのフォーカス', () => {
+  it('フォーカス中のイベント行は、日セクションが窓外へ出て pinned に切り替わってもフォーカスを保つ', async () => {
+    const { container } = render(
+      <TestVirtualList events={makeDailyEvents(40)} listDays={60} estimateDayHeight={50} />,
+    );
+    await setViewport(container, 100, 0);
+    const firstRow = getEventRow(container, '予定0');
+    act(() => {
+      firstRow.focus();
+    });
+    expect(document.activeElement).toBe(firstRow);
+
+    await setViewport(container, 100, 1500);
+
+    const pinned = container.querySelector('[data-koyomi="list-day"][data-koyomi-pinned="true"]');
+    expect(pinned?.getAttribute('data-koyomi-date')).toBe('2026-07-16');
+    // pinned セクションのイベント行が、ブラウザのフォーカス（document.activeElement）を持つ
+    expect(document.activeElement).toBe(getEventRow(container, '予定0'));
+    expect(pinned?.contains(document.activeElement)).toBe(true);
+  });
+
+  it('pinned の日セクションが窓内へ戻って通常の日セクションに切り替わるときもフォーカスを保つ', async () => {
+    const { container } = render(
+      <TestVirtualList events={makeDailyEvents(40)} listDays={60} estimateDayHeight={50} />,
+    );
+    await setViewport(container, 100, 0);
+    act(() => {
+      getEventRow(container, '予定0').focus();
+    });
+    await setViewport(container, 100, 1500);
+    expect(container.querySelector('[data-koyomi-pinned="true"]')).not.toBeNull();
+
+    await setViewport(container, 100, 0);
+
+    expect(container.querySelector('[data-koyomi-pinned="true"]')).toBeNull();
+    expect(document.activeElement).toBe(getEventRow(container, '予定0'));
+  });
+
+  it('同じ日に複数の予定があるとき、フォーカスしていた予定の行へフォーカスを戻す', async () => {
+    const events: CalendarEvent[] = [
+      { id: 'a', title: '朝会', start: '2026-07-16T09:00:00', end: '2026-07-16T09:30:00' },
+      { id: 'b', title: '昼会', start: '2026-07-16T12:00:00', end: '2026-07-16T12:30:00' },
+      { id: 'c', title: '夕会', start: '2026-07-16T17:00:00', end: '2026-07-16T17:30:00' },
+      ...makeDailyEvents(40).slice(1), // 7/17 以降に 1 件ずつ
+    ];
+    const { container } = render(
+      <TestVirtualList events={events} listDays={60} estimateDayHeight={50} />,
+    );
+    await setViewport(container, 100, 0);
+    act(() => {
+      getEventRow(container, '昼会').focus();
+    });
+
+    await setViewport(container, 100, 1500);
+
+    expect(document.activeElement).toBe(getEventRow(container, '昼会'));
+  });
+
+  it('フォーカス後にその日の予定が減って行の位置が変わっても、フォーカスしていた予定の行へフォーカスを戻す', async () => {
+    const dayEvents: CalendarEvent[] = [
+      { id: 'a', title: '朝会', start: '2026-07-16T09:00:00', end: '2026-07-16T09:30:00' },
+      { id: 'b', title: '昼会', start: '2026-07-16T12:00:00', end: '2026-07-16T12:30:00' },
+      { id: 'c', title: '夕会', start: '2026-07-16T17:00:00', end: '2026-07-16T17:30:00' },
+    ];
+    const otherDays = makeDailyEvents(40).slice(1); // 7/17 以降に 1 件ずつ
+    let calendar: UseCalendarResult | undefined;
+    const { container } = render(
+      <TestVirtualList
+        events={[...dayEvents, ...otherDays]}
+        listDays={60}
+        estimateDayHeight={50}
+        onCalendarReady={(api) => {
+          calendar = api;
+        }}
+      />,
+    );
+    await setViewport(container, 100, 0);
+    act(() => {
+      getEventRow(container, '昼会').focus();
+    });
+
+    // 先頭の「朝会」が消え、フォーカス中の「昼会」は 2 行目から 1 行目へ繰り上がる
+    await act(async () => {
+      calendar?.api.setEvents([...dayEvents.slice(1), ...otherDays]);
+    });
+    expect(document.activeElement).toBe(getEventRow(container, '昼会'));
+
+    await setViewport(container, 100, 1500);
+
+    // 行の位置（2 行目）ではなく予定そのもの（昼会）を追う
+    expect(document.activeElement).toBe(getEventRow(container, '昼会'));
+  });
+
+  it('セクション内ウィンドウ描画中のイベント行が描画範囲外へ出て pinned に切り替わってもフォーカスを保つ', async () => {
+    const { container } = render(
+      <TestVirtualList
+        events={makeSingleDayEvents(60)}
+        listDays={10}
+        estimateDayHeight={50}
+        viewProps={{ estimateItemHeight: 20 }}
+      />,
+    );
+    await setViewport(container, 100, 0);
+    act(() => {
+      getEventRow(container, '多数0').focus();
+    });
+
+    // 多数0 は描画範囲（index 30 付近）の外へ出て、スペーサー内の pinned 行になる
+    await setViewport(container, 100, 600);
+
+    const pinnedRow = container.querySelector(
+      '[data-koyomi="list-event"][data-koyomi-pinned="true"]',
+    );
+    expect(pinnedRow?.textContent).toContain('多数0');
+    expect(document.activeElement).toBe(pinnedRow);
+  });
+
+  it('セクション内ウィンドウ描画中の日セクションごと pinned に切り替わってもフォーカスを保つ', async () => {
+    // 7/16 に 60+1 件（閾値超過）、以降の日に 1 件ずつ（日セクションのスクロールを作る）
+    const events = [...makeSingleDayEvents(60), ...makeDailyEvents(40)];
+    const { container } = render(
+      <TestVirtualList
+        events={events}
+        listDays={60}
+        estimateDayHeight={50}
+        viewProps={{ estimateItemHeight: 20 }}
+      />,
+    );
+    await setViewport(container, 100, 0);
+    act(() => {
+      getEventRow(container, '多数0').focus();
+    });
+
+    await setViewport(container, 100, 1500);
+
+    const pinnedSection = container.querySelector(
+      '[data-koyomi="list-day"][data-koyomi-pinned="true"]',
+    );
+    expect(pinnedSection?.getAttribute('data-koyomi-date')).toBe('2026-07-16');
+    expect(document.activeElement).toBe(getEventRow(container, '多数0'));
+    expect(pinnedSection?.contains(document.activeElement)).toBe(true);
+  });
+
+  it('フォーカスがリスト外の要素へ移った後は、スクロールしてもフォーカスを奪わない', async () => {
+    const outside = document.createElement('button');
+    document.body.appendChild(outside);
+    try {
+      const { container } = render(
+        <TestVirtualList events={makeDailyEvents(40)} listDays={60} estimateDayHeight={50} />,
+      );
+      await setViewport(container, 100, 0);
+      act(() => {
+        getEventRow(container, '予定0').focus();
+      });
+      act(() => {
+        outside.focus();
+      });
+
+      await setViewport(container, 100, 1500);
+
+      // リスト外へ抜けた時点で pinned は解除され、以後フォーカスはリスト外の要素に残る
+      expect(container.querySelector('[data-koyomi-pinned="true"]')).toBeNull();
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it('フォーカス中の予定が削除されたときは、別の行へフォーカスを移さない', async () => {
+    const dayEvents: CalendarEvent[] = [
+      { id: 'a', title: '朝会', start: '2026-07-16T09:00:00', end: '2026-07-16T09:30:00' },
+      { id: 'b', title: '昼会', start: '2026-07-16T12:00:00', end: '2026-07-16T12:30:00' },
+    ];
+    const otherDays = makeDailyEvents(40).slice(1); // 7/17 以降に 1 件ずつ
+    let calendar: UseCalendarResult | undefined;
+    const { container } = render(
+      <TestVirtualList
+        events={[...dayEvents, ...otherDays]}
+        listDays={60}
+        estimateDayHeight={50}
+        onCalendarReady={(api) => {
+          calendar = api;
+        }}
+      />,
+    );
+    await setViewport(container, 100, 0);
+    act(() => {
+      getEventRow(container, '朝会').focus();
+    });
+
+    await act(async () => {
+      calendar?.api.setEvents([...dayEvents.slice(1), ...otherDays]);
+    });
+
+    // フォーカスしていた「朝会」の行は無くなり、繰り上がった「昼会」の行は代わりにならない
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('フォーカス中の予定が削除された後、リスト外の要素へ移したフォーカスは、同じ予定が戻っても奪わない', async () => {
+    const outside = document.createElement('input');
+    document.body.appendChild(outside);
+    try {
+      const events = makeDailyEvents(5);
+      let calendar: UseCalendarResult | undefined;
+      const { container } = render(
+        <TestVirtualList
+          events={events}
+          listDays={60}
+          estimateDayHeight={50}
+          onCalendarReady={(api) => {
+            calendar = api;
+          }}
+        />,
+      );
+      await setViewport(container, 400, 0);
+      act(() => {
+        getEventRow(container, '予定0').focus();
+      });
+      // 行が DOM から消えるときは blur が発火しない
+      await act(async () => {
+        calendar?.api.setEvents(events.slice(1));
+      });
+      expect(document.activeElement).toBe(document.body);
+      act(() => {
+        outside.focus();
+      });
+
+      // 取り消しや再同期で同じ予定が戻る
+      await act(async () => {
+        calendar?.api.setEvents(events);
+      });
+
+      expect(getEventRow(container, '予定0')).toBeInTheDocument();
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it('フォーカス中の行が表示期間の移動で消えた後、リスト外の要素へ移したフォーカスは、元の期間へ戻っても奪わない', async () => {
+    const outside = document.createElement('button');
+    document.body.appendChild(outside);
+    try {
+      let calendar: UseCalendarResult | undefined;
+      const { container } = render(
+        <TestVirtualList
+          events={makeDailyEvents(5)}
+          listDays={7}
+          estimateDayHeight={50}
+          onCalendarReady={(api) => {
+            calendar = api;
+          }}
+        />,
+      );
+      await setViewport(container, 400, 0);
+      act(() => {
+        getEventRow(container, '予定0').focus();
+      });
+      await act(async () => {
+        calendar?.api.next();
+      });
+      expect(document.activeElement).toBe(document.body);
+      act(() => {
+        outside.focus();
+      });
+
+      await act(async () => {
+        calendar?.api.prev();
+      });
+
+      expect(getEventRow(container, '予定0')).toBeInTheDocument();
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it('フォーカス中の予定が削除された後は、同じ予定が戻ってもフォーカスを移さない（body のまま）', async () => {
+    const events = makeDailyEvents(5);
+    let calendar: UseCalendarResult | undefined;
+    const { container } = render(
+      <TestVirtualList
+        events={events}
+        listDays={60}
+        estimateDayHeight={50}
+        onCalendarReady={(api) => {
+          calendar = api;
+        }}
+      />,
+    );
+    await setViewport(container, 400, 0);
+    act(() => {
+      getEventRow(container, '予定0').focus();
+    });
+    await act(async () => {
+      calendar?.api.setEvents(events.slice(1));
+    });
+
+    await act(async () => {
+      calendar?.api.setEvents(events);
+    });
+
+    expect(getEventRow(container, '予定0')).toBeInTheDocument();
+    expect(document.activeElement).toBe(document.body);
+  });
+});
+
 describe('VirtualListView - カスタム描画 props', () => {
   it('renderEvent で行の内容を差し替えられ、ctx.parts の部位ノード（data-koyomi 付き）を並べ替えに使える', () => {
     const events: CalendarEvent[] = [

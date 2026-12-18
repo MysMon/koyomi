@@ -8,8 +8,14 @@
  *   フォーカスを移し、そのまま矢印キー・A キーで調整できる
  * - イベント本体のドラッグ → 移動（列をまたぐ移動・スナップ対応）
  * - 下端・上端ハンドルのドラッグ → リサイズ（終了・開始時刻の変更）
- * - 矢印キーによる移動・リサイズ（フォーカス中のオカレンスに対して）
- * - ドラッグ中は Escape / pointercancel でキャンセルし、画面端に近づくと自動スクロールする
+ * - 矢印キーによる移動・リサイズ（フォーカス中のオカレンスに対して）。`←` / `→` は
+ *   画面上でその方向の隣の日列へ移動する（書字方向が RTL のときは日列が右から左へ並ぶため、
+ *   `←` が翌日になる）
+ * - ドラッグ中は Escape / pointercancel でキャンセルし、画面端に近づくと自動スクロールする。
+ *   自動スクロールやホイール等でグリッドが動いた場合は、ポインタが止まっていても
+ *   最後のポインタ位置からプレビューを計算し直す
+ * - 主ポインタでない `pointerdown`（マルチタッチの 2 本目以降の指）ではドラッグを始めず、
+ *   進行中のドラッグは自分を始めたポインタのイベントだけを受け取る
  * - イベント本体の移動ドラッグ中にポインタが終日行（`use-day-drag.ts` が担当する領域）に
  *   乗ると、終日イベントへの変換プレビューに切り替わる（Google カレンダー相当の
  *   「時間指定 ⇔ 終日」変換。反対方向の変換は `use-day-drag.ts` が担当する）
@@ -69,18 +75,26 @@ import {
   checkBeforeSelectRange,
   collectOverlapBlockersInRange,
   createAutoScrollLoop,
+  createClickSuppression,
   createCreatedEventFocusController,
   createDefaultEvent,
+  createDragPreviewWriter,
+  createMovedOccurrenceFocusController,
   createOccurrenceDeleteFocusController,
   createOverlapBlockerCache,
+  type DragPreviewWriter,
   type EventNotificationProps,
   eventNotificationProps,
+  isNonPrimaryPointer,
   type OccurrenceDeleteFocusContext,
   originatesFromOccurrenceElement,
+  pointerIdOf,
   reportOperationRejected,
   resolveScopeForRecurring,
+  slotTimeRangeMinutes,
 } from './drag-common';
 import type { CalendarInteractionCallbacks, UseCalendarResult } from './types';
+import { isRtl } from './use-grid-navigation';
 
 /**
  * このフックが担当するビュー（週/日ビューの時間グリッド本体）のルート要素のセレクタ。
@@ -225,6 +239,8 @@ interface DragSession {
    * 終日イベントへの変換として確定する（{@link TimeGridDragHandlers} 参照）。
    */
   allDayConversion: DateRange | null;
+  /** このセッション専用のドラッグプレビューの書き込み口（設定も解除もこれを経由する）。 */
+  preview: DragPreviewWriter;
   /** document に登録したリスナーを解除し、オートスクロールを停止する。 */
   cleanup: () => void;
 }
@@ -269,21 +285,6 @@ function fractionYFromClientY(rect: DOMRect, clientY: number): number {
 
 /** 1 日のミリ秒数。 */
 const MS_PER_DAY = 86_400_000;
-
-/**
- * `state.options.slotMinTime`/`slotMaxTime` を分換算した表示範囲を返す。
- * ポインタ操作（作成・移動・リサイズ）の対象時刻計算を表示時間帯内にクランプするために使う
- * （矢印キー操作は対象外。{@link arrowKeyChange} を参照）。
- */
-function slotTimeRangeMinutes(options: { slotMinTime: string; slotMaxTime: string }): {
-  rangeStartMinutes: number;
-  rangeEndMinutes: number;
-} {
-  return {
-    rangeStartMinutes: parseSlotBoundaryTime(options.slotMinTime),
-    rangeEndMinutes: parseSlotBoundaryTime(options.slotMaxTime),
-  };
-}
 
 /** 終日行の領域を示す `data-koyomi` 属性のセレクタ（セル・行いずれの要素でも一致する）。 */
 const ALLDAY_REGION_SELECTOR =
@@ -349,15 +350,17 @@ function calendarDaySpan(range: DateRange, timeZone: TimeZoneId): number {
  * - `ArrowUp` / `ArrowDown` — オカレンスを ∓/± `snap` 分移動する（開始・終了とも現地時刻での移動）
  * - `Shift+ArrowUp` / `Shift+ArrowDown` — 終了時刻を ∓/± `snap` 分リサイズする。
  *   最小長 `snap` 分を下回る場合は変更しない（`range` は現状の範囲のまま返す）
- * - `ArrowLeft` / `ArrowRight` — オカレンスを ∓/± 1 日移動する
+ * - `ArrowLeft` / `ArrowRight` — オカレンスを ∓/± 1 日移動する。`context.rtl` が `true`
+ *   （日列が右から左へ並ぶ）のときは符号が入れ替わり、`ArrowLeft` が + 1 日になる
+ *   （画面上でキーの方向の隣の日列へ動く）
  */
 function arrowKeyChange(
   occurrence: EventOccurrence,
   key: string,
   shiftKey: boolean,
-  context: { timeZone: string; snap: number },
+  context: { timeZone: string; snap: number; rtl: boolean },
 ): { action: 'move' | 'resize'; range: DateRange } | null {
-  const { timeZone, snap } = context;
+  const { timeZone, snap, rtl } = context;
   switch (key) {
     case 'ArrowUp':
       if (shiftKey) {
@@ -391,21 +394,16 @@ function arrowKeyChange(
         },
       };
     case 'ArrowLeft':
+    case 'ArrowRight': {
+      const dayDelta = (key === 'ArrowRight') !== rtl ? 1 : -1;
       return {
         action: 'move',
         range: {
-          start: addDaysInZone(occurrence.start, -1, timeZone),
-          end: addDaysInZone(occurrence.end, -1, timeZone),
+          start: addDaysInZone(occurrence.start, dayDelta, timeZone),
+          end: addDaysInZone(occurrence.end, dayDelta, timeZone),
         },
       };
-    case 'ArrowRight':
-      return {
-        action: 'move',
-        range: {
-          start: addDaysInZone(occurrence.start, 1, timeZone),
-          end: addDaysInZone(occurrence.end, 1, timeZone),
-        },
-      };
+    }
     default:
       return null;
   }
@@ -465,28 +463,42 @@ export function useTimeGridDrag(params: {
   const overlapCacheRef = useRef(createOverlapBlockerCache());
   /** 進行中のドラッグセッション（非ドラッグ中は `null`）。 */
   const dragSessionRef = useRef<DragSession | null>(null);
-  /** 直後の click イベントを 1 回だけ抑制するフラグ（ドラッグ確定・Escape キャンセル直後用）。 */
-  const suppressNextClickRef = useRef(false);
+  /**
+   * 直近のドラッグセッションのプレビュー書き込み口。セッション終了後（確定処理の
+   * 解決待ち）もアンマウント時にそのプレビューを消せるよう保持する。
+   */
+  const previewWriterRef = useRef<DragPreviewWriter | null>(null);
+  /** ドラッグ確定・Escape キャンセルの直後に届く click を 1 回だけ抑制するコントローラ。 */
+  const clickSuppressionRef = useRef(createClickSuppression());
   /** キーボード削除後のフォーカス復帰を管理するコントローラ（本フック内で使い回す）。 */
   const deleteFocusControllerRef = useRef(createOccurrenceDeleteFocusController());
   /** キーボード作成による既定即時作成後のフォーカス移動を管理するコントローラ。 */
   const createdEventFocusControllerRef = useRef(createCreatedEventFocusController());
+  /** フォーカス中の予定を動かした後、動かした予定へフォーカスを戻すコントローラ。 */
+  const movedFocusControllerRef = useRef(createMovedOccurrenceFocusController());
   const [isDragging, setIsDragging] = useState(false);
 
-  // アンマウント時に進行中のセッションがあれば document リスナーを確実に解除する。
+  // アンマウント時に進行中のセッションがあれば document リスナーを確実に解除し、
+  // このフックのドラッグが設定したプレビューをストアに残さない（ストアはビューより
+  // 長く生きるため、残すと次に表示されるビューに描画されてしまう）。
   useEffect(() => {
     return () => {
       dragSessionRef.current?.cleanup();
       dragSessionRef.current = null;
+      previewWriterRef.current?.clear();
     };
   }, []);
 
-  // キーボード削除・キーボード作成の確定後、DOM 更新完了後（再レンダー後）に一度だけ
-  // フォーカス解決を試みる（`virtual-resource-view.tsx` の pinned フォーカス復元と同じ
+  // click 抑制の予約を、次のポインタ操作の開始時に解除する（無関係な click を巻き込まない）
+  useEffect(() => clickSuppressionRef.current.attach(), []);
+
+  // キーボード削除・キーボード作成・予定を動かす変更の確定後、DOM 更新完了後（再レンダー後）に
+  // 一度だけフォーカス解決を試みる（`virtual-resource-view.tsx` の pinned フォーカス復元と同じ
   // 「無条件・毎レンダーの useLayoutEffect」パターン）。
   useLayoutEffect(() => {
     deleteFocusControllerRef.current.consume();
     createdEventFocusControllerRef.current.consume();
+    movedFocusControllerRef.current.consume();
   });
 
   /**
@@ -637,10 +649,14 @@ export function useTimeGridDrag(params: {
    * @param focus - 既定即時作成の確定後に新規予定へフォーカスを移す場合のビュールート。
    *   キーボード作成のみ指定する（ポインタ経路は `null`）。`onSelectRange` 指定時
    *   （アプリ委譲）はフォーカスを移さない
+   * @param preview - 確定処理の完了時に消すプレビューの書き込み口。作成ドラッグの
+   *   セッションのものを渡す。プレビューを設定しないキーボード作成では `null`
+   *   （進行中の別のドラッグのプレビューを消さない）
    */
   async function commitCreateRange(
     range: DateRange,
     focus: { viewRoot: Element } | null,
+    preview: DragPreviewWriter | null,
   ): Promise<void> {
     try {
       if (!isCreateCandidateValid(range)) {
@@ -682,7 +698,7 @@ export function useTimeGridDrag(params: {
     } catch (error) {
       reportError(error);
     } finally {
-      paramsRef.current.calendar.api.setDragPreview(null);
+      preview?.clear();
     }
   }
 
@@ -698,14 +714,14 @@ export function useTimeGridDrag(params: {
         : clickRangeForCreate(session.anchor);
     } catch (error) {
       reportError(error);
-      paramsRef.current.calendar.api.setDragPreview(null);
+      session.preview.clear();
       return;
     }
     if (range === null) {
-      paramsRef.current.calendar.api.setDragPreview(null);
+      session.preview.clear();
       return;
     }
-    await commitCreateRange(range, null);
+    await commitCreateRange(range, null, session.preview);
   }
 
   /**
@@ -715,7 +731,7 @@ export function useTimeGridDrag(params: {
    * ここに含めて `await` してしまうと、繰り返しでないオカレンスに対しても呼び出し元
    * （{@link commitMoveOrResize}）の完了が 1 マイクロタスク遅れてしまい、
    * ドラッグ確定直後にブラウザが発火するネイティブ `click` に対する
-   * `suppressNextClickRef` の設定が間に合わなくなる。
+   * click 抑制の予約（`clickSuppressionRef`）が間に合わなくなる。
    * ドラッグ確定（{@link commitMoveOrResize}）とキーボード操作の両方から共通で使う。
    */
   function applyOccurrenceRange(
@@ -723,12 +739,16 @@ export function useTimeGridDrag(params: {
     recurringScope: RecurringEditScope | null,
     range: DateRange,
   ): void {
-    const changes = paramsRef.current.calendar.api.updateEvent(
-      occurrence.eventId,
-      { start: range.start, end: range.end },
-      recurringScope === null
-        ? undefined
-        : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+    const changes = movedFocusControllerRef.current.track(
+      { occurrence, newStart: range.start, viewRootSelector: TIME_GRID_DRAG_VIEW_ROOT_SELECTOR },
+      () =>
+        paramsRef.current.calendar.api.updateEvent(
+          occurrence.eventId,
+          { start: range.start, end: range.end },
+          recurringScope === null
+            ? undefined
+            : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+        ),
     );
     paramsRef.current.callbacks?.onEventChange?.({
       occurrence,
@@ -751,12 +771,16 @@ export function useTimeGridDrag(params: {
   ): void {
     // 終日として書き込む start / end はタイムゾーンに依存しない日付キー文字列にする
     // （表示 TZ の絶対時刻のままだと timeZone を持つイベントで日付がずれる）
-    const changes = paramsRef.current.calendar.api.updateEvent(
-      occurrence.eventId,
-      { ...allDayPatchRange(range, paramsRef.current.calendar.state.timeZone), allDay: true },
-      recurringScope === null
-        ? undefined
-        : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+    const changes = movedFocusControllerRef.current.track(
+      { occurrence, newStart: range.start, viewRootSelector: TIME_GRID_DRAG_VIEW_ROOT_SELECTOR },
+      () =>
+        paramsRef.current.calendar.api.updateEvent(
+          occurrence.eventId,
+          { ...allDayPatchRange(range, paramsRef.current.calendar.state.timeZone), allDay: true },
+          recurringScope === null
+            ? undefined
+            : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+        ),
     );
     paramsRef.current.callbacks?.onEventChange?.({
       occurrence,
@@ -833,11 +857,15 @@ export function useTimeGridDrag(params: {
    *
    * 単発オカレンス（繰り返しでない）の場合は `await` が一度も発生せず同期的に完結する
    * （{@link applyOccurrenceRange} 参照）。これは、ドラッグ確定直後にブラウザが
-   * 発火するネイティブ `click` に対して `suppressNextClickRef` の設定を間に合わせるために
+   * 発火するネイティブ `click` に対して click 抑制の予約を間に合わせるために
    * 必要（繰り返しオカレンスの場合のみ `resolveRecurringScope` の解決を待つ）。
    *
-   * `finally` で必ず `setDragPreview(null)` を呼ぶ。`resolveRecurringScope` が
-   * 例外を投げた場合や途中で早期リターンした場合でもプレビューが残留しないようにするため。
+   * 動かしてから元の位置へ戻して離した場合（確定範囲がオカレンスの現在の範囲と同じ）は
+   * 変更なしとして何も確定しない（適用前フック・スコープ解決・`onEventChange` を呼ばない）。
+   *
+   * `finally` で必ずこのセッションのプレビューを消す。`resolveRecurringScope` が
+   * 例外を投げた場合や途中で早期リターンした場合でもプレビューが残留しないようにするため
+   * （解決待ちの間に始まった別のドラッグのプレビューは消さない。{@link DragPreviewWriter}）。
    */
   async function commitMoveOrResize(session: DragSession, nativeEvent: MouseEvent): Promise<void> {
     try {
@@ -848,16 +876,23 @@ export function useTimeGridDrag(params: {
       if (occurrence === null) {
         return;
       }
-      // ネイティブ click の抑止フラグは、繰り返しの scope 解決（`await`）より前に
-      // 同期で立てる。await 後だと click が抑止前に到達し onEventClick が誤発火し得る
-      // （day drag と同じ扱い）。ドラッグで移動した以上、後続 click は常に抑止してよい。
-      suppressNextClickRef.current = true;
+      // ネイティブ click の抑制は、繰り返しの scope 解決（`await`）より前に
+      // 同期で予約する。await 後だと click が予約前に到達し onEventClick が誤発火し得る
+      // （day drag と同じ扱い）。ドラッグで移動した以上、後続 click は常に抑制してよい。
+      clickSuppressionRef.current.arm();
       if (session.allDayConversion !== null) {
         await commitAllDayConversion(occurrence, session.allDayConversion);
         return;
       }
       const range = computeRangeFromEvent(session, nativeEvent.clientX, nativeEvent.clientY);
       if (range === null) {
+        return;
+      }
+      if (
+        range.start.getTime() === occurrence.start.getTime() &&
+        range.end.getTime() === occurrence.end.getTime()
+      ) {
+        // 元の位置へ戻して離した。変更なしのため確定しない（click 抑制は予約済みのまま）
         return;
       }
       const action: 'move' | 'resize' = session.mode === 'move' ? 'move' : 'resize';
@@ -898,7 +933,7 @@ export function useTimeGridDrag(params: {
       }
       applyOccurrenceRange(occurrence, recurringScope, range);
     } finally {
-      paramsRef.current.calendar.api.setDragPreview(null);
+      session.preview.clear();
     }
   }
 
@@ -913,15 +948,26 @@ export function useTimeGridDrag(params: {
 
   /**
    * ドラッグセッションを開始する。document に pointermove / pointerup / pointercancel /
-   * keydown のリスナーを登録し、`cleanup` でそれらを解除できるようにする。
+   * keydown / scroll のリスナーを登録し、`cleanup` でそれらを解除できるようにする。
+   *
+   * @param pointerId - セッションを始めた `pointerdown` の `pointerId`（{@link pointerIdOf}）。
+   *   以降は同じポインタのイベントだけを受け取る
    */
   function startSession(
     mode: DragSession['mode'],
     occurrence: EventOccurrence | null,
     anchor: Date,
+    pointerId: number | undefined,
   ): void {
     // 前のセッションが残っていれば（通常発生しないが）先に後始末する。
-    dragSessionRef.current?.cleanup();
+    // そのセッションのプレビューを消す経路は他に残らないため、ここで消す。
+    const abandoned = dragSessionRef.current;
+    if (abandoned !== null) {
+      abandoned.cleanup();
+      abandoned.preview.clear();
+    }
+    const preview = createDragPreviewWriter(paramsRef.current.calendar.api);
+    previewWriterRef.current = preview;
 
     const { state } = paramsRef.current.calendar;
     const baselineRange = baselineRangeForSession(occurrence, anchor, {
@@ -929,9 +975,24 @@ export function useTimeGridDrag(params: {
       snap: state.options.snapMinutes,
     });
 
+    /** 直近の pointermove の座標。押しただけでポインタを動かしていない間は `null`。 */
+    let lastPointer: { clientX: number; clientY: number } | null = null;
+
+    /**
+     * ポインタが止まったままグリッドがスクロールしたとき、最後のポインタ位置から
+     * プレビューを計算し直す（スクロール後は同じ画面位置が別の日時を指すため。計算し直さ
+     * ないと、離した位置から求める確定結果と表示中のプレビューが食い違う）。
+     */
+    const reapplyLastPointer = (): void => {
+      if (lastPointer !== null) {
+        applyPointer(lastPointer.clientX, lastPointer.clientY);
+      }
+    };
+
     // オートスクロール用のループ。セッションごとに独立させるため startSession の
     // クロージャ内に閉じ込める（同時に有効なドラッグセッションは 1 つだけなので安全）。
-    const autoScroll = createAutoScrollLoop('vertical');
+    // スクロール位置を進めたフレームごとにプレビューを追従させる。
+    const autoScroll = createAutoScrollLoop('vertical', reapplyLastPointer);
 
     /** ポインタ位置からオートスクロールの要否・速度を求め、必要なら rAF ループを開始する。 */
     const updateAutoScroll = (clientX: number, clientY: number): void => {
@@ -955,6 +1016,7 @@ export function useTimeGridDrag(params: {
       baselineRange,
       hasMoved: false,
       allDayConversion: null,
+      preview,
       cleanup: () => {
         detachListeners();
         autoScroll.stop();
@@ -966,13 +1028,11 @@ export function useTimeGridDrag(params: {
       session.cleanup();
       dragSessionRef.current = null;
       setIsDragging(false);
-      paramsRef.current.calendar.api.setDragPreview(null);
+      preview.clear();
     };
 
-    // jsdom は PointerEvent 未実装のことがあるため、MouseEvent 互換の型で受け取る。
-    const handlePointerMove = (nativeEvent: MouseEvent): void => {
-      const { clientX, clientY } = nativeEvent;
-
+    /** ポインタ位置（画面座標）に対応するプレビューを計算してストアへ書き込む。 */
+    const applyPointer = (clientX: number, clientY: number): void => {
       // 'move' セッション中にポインタが終日行の上にあれば、終日帯への変換プレビューに切り替える。
       if (
         session.mode === 'move' &&
@@ -996,7 +1056,7 @@ export function useTimeGridDrag(params: {
           session.hasMoved = true;
           session.allDayConversion = range;
           const conversionInvalid = !isOccurrenceCandidateValid(occurrence, range, true);
-          paramsRef.current.calendar.api.setDragPreview({
+          preview.set({
             kind: 'move',
             occurrenceKey: occurrence.key,
             range,
@@ -1023,13 +1083,30 @@ export function useTimeGridDrag(params: {
       const invalid = session.occurrence
         ? !isOccurrenceCandidateValid(session.occurrence, range, false)
         : !isCreateCandidateValid(range);
-      paramsRef.current.calendar.api.setDragPreview({
+      preview.set({
         kind: previewKindForMode(session.mode),
         occurrenceKey: session.occurrence?.key ?? null,
         range,
         allDay: false,
         ...(invalid ? { invalid: true } : {}),
       });
+    };
+
+    // jsdom は PointerEvent 未実装のことがあるため、MouseEvent 互換の型で受け取る。
+    const handlePointerMove = (nativeEvent: MouseEvent): void => {
+      lastPointer = { clientX: nativeEvent.clientX, clientY: nativeEvent.clientY };
+      applyPointer(nativeEvent.clientX, nativeEvent.clientY);
+    };
+
+    /**
+     * ホイールやトラックパッドによるスクロール。ドラッグとして動かし始めている場合に限り
+     * プレビューを追従させる（押しただけ・スナップ単位に満たない揺れだけの間は、押した
+     * 予定が下で動いてもクリックのまま扱い、意図しない移動にしない）。
+     */
+    const handleScroll = (): void => {
+      if (session.hasMoved) {
+        reapplyLastPointer();
+      }
     };
 
     const handlePointerUp = (nativeEvent: MouseEvent): void => {
@@ -1048,16 +1125,20 @@ export function useTimeGridDrag(params: {
         return;
       }
       // 直後に発火するネイティブ click で onEventClick が誤って発火しないようにする。
-      suppressNextClickRef.current = true;
+      clickSuppressionRef.current.arm();
       cancelSession();
     };
 
-    const detachListeners = attachDragSessionListeners({
-      pointermove: handlePointerMove,
-      pointerup: handlePointerUp,
-      pointercancel: handlePointerCancel,
-      keydown: handleKeyDown,
-    });
+    const detachListeners = attachDragSessionListeners(
+      {
+        pointermove: handlePointerMove,
+        pointerup: handlePointerUp,
+        pointercancel: handlePointerCancel,
+        keydown: handleKeyDown,
+        scroll: handleScroll,
+      },
+      pointerId,
+    );
 
     dragSessionRef.current = session;
     setIsDragging(true);
@@ -1065,7 +1146,7 @@ export function useTimeGridDrag(params: {
 
   /** 空き領域での作成ドラッグを開始する。 */
   function handleDayPointerDown(day: TimeGridDay, event: ReactPointerEvent<HTMLElement>): void {
-    if (event.button !== 0) {
+    if (event.button !== 0 || isNonPrimaryPointer(event.nativeEvent)) {
       return;
     }
     event.preventDefault();
@@ -1078,7 +1159,7 @@ export function useTimeGridDrag(params: {
       snap: state.options.snapMinutes,
       ...slotTimeRangeMinutes(state.options),
     });
-    startSession('create', null, anchor);
+    startSession('create', null, anchor, pointerIdOf(event.nativeEvent));
   }
 
   /**
@@ -1116,9 +1197,11 @@ export function useTimeGridDrag(params: {
     }
     event.preventDefault();
     const viewRoot = event.currentTarget.closest(TIME_GRID_DRAG_VIEW_ROOT_SELECTOR);
-    void commitCreateRange(keyboardCreateRange(day), viewRoot === null ? null : { viewRoot }).catch(
-      reportError,
-    );
+    void commitCreateRange(
+      keyboardCreateRange(day),
+      viewRoot === null ? null : { viewRoot },
+      null,
+    ).catch(reportError);
   }
 
   /** ポインタ位置が乗っている列を基準にアンカー日時を求める（列が未登録なら fallback を使う）。 */
@@ -1141,10 +1224,15 @@ export function useTimeGridDrag(params: {
     if (occurrence.event.editable === false) {
       return;
     }
-    if (event.button !== 0) {
+    if (event.button !== 0 || isNonPrimaryPointer(event.nativeEvent)) {
       return;
     }
-    startSession('move', occurrence, anchorFromPointer(event, occurrence.start));
+    startSession(
+      'move',
+      occurrence,
+      anchorFromPointer(event, occurrence.start),
+      pointerIdOf(event.nativeEvent),
+    );
   }
 
   /**
@@ -1162,14 +1250,20 @@ export function useTimeGridDrag(params: {
     if (occurrence.event.editable === false) {
       return;
     }
-    if (event.button !== 0) {
+    if (event.button !== 0 || isNonPrimaryPointer(event.nativeEvent)) {
       return;
     }
+    const pointerId = pointerIdOf(event.nativeEvent);
     if (edge === 'start') {
-      startSession('resize-start', occurrence, anchorFromPointer(event, occurrence.start));
+      startSession(
+        'resize-start',
+        occurrence,
+        anchorFromPointer(event, occurrence.start),
+        pointerId,
+      );
       return;
     }
-    startSession('resize', occurrence, anchorFromPointer(event, occurrence.end));
+    startSession('resize', occurrence, anchorFromPointer(event, occurrence.end), pointerId);
   }
 
   /** クリック（ドラッグに至らなかった場合）で `onEventClick` を呼ぶ。ドラッグ確定直後は 1 回だけ抑制する。 */
@@ -1177,8 +1271,7 @@ export function useTimeGridDrag(params: {
     occurrence: EventOccurrence,
     event: ReactMouseEvent<HTMLElement>,
   ): void {
-    if (suppressNextClickRef.current) {
-      suppressNextClickRef.current = false;
+    if (clickSuppressionRef.current.consume()) {
       return;
     }
     paramsRef.current.callbacks?.onEventClick?.(occurrence, event.nativeEvent);
@@ -1282,7 +1375,8 @@ export function useTimeGridDrag(params: {
    *   終日イベントへの変換（{@link commitAllDayConversion}）
    * - `ArrowUp` / `ArrowDown` — ± `snapMinutes` 分移動、`Shift` 併用で終了時刻を
    *   ∓/± `snapMinutes` 分リサイズ
-   * - `ArrowLeft` / `ArrowRight` — ∓/± 1 日移動
+   * - `ArrowLeft` / `ArrowRight` — ∓/± 1 日移動（書字方向が RTL のときは符号が入れ替わり、
+   *   画面上でキーの方向の隣の日列へ動く）
    *
    * A キー・矢印キーの操作は認識した時点で `preventDefault` を呼ぶ（`useCalendarShortcuts`
    * などの document レベルのリスナーへ二重に届かせない）。`editable: false` の
@@ -1295,6 +1389,8 @@ export function useTimeGridDrag(params: {
   ): void {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
+      // キーボードの click 相当は、ポインタ操作に由来する click 抑制の対象にしない
+      clickSuppressionRef.current.reset();
       event.currentTarget.click();
       return;
     }
@@ -1325,9 +1421,12 @@ export function useTimeGridDrag(params: {
     }
 
     const { state } = paramsRef.current.calendar;
+    const isHorizontalArrow = event.key === 'ArrowLeft' || event.key === 'ArrowRight';
     const change = arrowKeyChange(occurrence, event.key, event.shiftKey, {
       timeZone: state.timeZone,
       snap: state.options.snapMinutes,
+      // 書字方向は左右の矢印キーでのみ意味を持つ（他のキーでは算出スタイルを読まない）
+      rtl: isHorizontalArrow && isRtl(event.currentTarget),
     });
     if (change === null) {
       return;
@@ -1380,7 +1479,11 @@ export function useTimeGridDrag(params: {
       },
       tabIndex: 0,
       'data-koyomi-occurrence': occurrence.key,
-      ...eventNotificationProps(paramsRef.current.callbacks, occurrence),
+      ...eventNotificationProps(
+        paramsRef.current.callbacks,
+        occurrence,
+        () => paramsRef.current.callbacks,
+      ),
     };
     if (dragSessionRef.current?.occurrence?.key === occurrence.key) {
       return { ...base, 'data-koyomi-dragging': 'true' };

@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createCalendar } from './calendar';
-import type { BusinessHoursRule, CalendarEvent, CalendarResource, CalendarViewType } from './types';
+import type {
+  BusinessHoursRule,
+  CalendarEvent,
+  CalendarResource,
+  CalendarViewType,
+  DragPreview,
+} from './types';
 
 /** テスト用の固定「現在時刻」。東京の 2026-07-15 10:00。 */
 const NOW = new Date('2026-07-15T01:00:00Z');
@@ -321,6 +327,7 @@ describe('createCalendar', () => {
       calendar.setView('month'); // 既に month
       calendar.setTimeZone('Asia/Tokyo'); // 既に Asia/Tokyo
       calendar.goTo(new Date(NOW.getTime())); // 同じ日時（別インスタンス）
+      calendar.today(); // 基準日は既に現在時刻
       calendar.setEvents(calendar.getEvents()); // 同一配列参照
       calendar.setDragPreview(null); // 既に null
       calendar.updateOptions({}); // 空パッチ
@@ -1044,6 +1051,23 @@ describe('createCalendar', () => {
       expect(calendar.updateEvent('e1', { title: '会議' })).toHaveLength(0);
     });
 
+    it('無変化な patch では onEventsChange を呼ばず、購読者にも通知せず、ビューモデルも作り直さない', () => {
+      const onEventsChange = vi.fn();
+      const calendar = makeCalendar({ events: [MEETING], onEventsChange });
+      const listener = vi.fn();
+      calendar.subscribe(listener);
+      const eventsBefore = calendar.getEvents();
+      const viewModelBefore = calendar.getViewModel();
+
+      calendar.updateEvent('meeting', {});
+      calendar.updateEvent('meeting', { title: '会議' });
+
+      expect(onEventsChange).not.toHaveBeenCalled();
+      expect(listener).not.toHaveBeenCalled();
+      expect(calendar.getEvents()).toBe(eventsBefore);
+      expect(calendar.getViewModel()).toBe(viewModelBefore);
+    });
+
     it('exdates を並び替えただけの patch は無変化として扱われ changes は空になる', () => {
       const a = new Date('2026-07-02T00:00:00Z');
       const b = new Date('2026-07-03T00:00:00Z');
@@ -1712,6 +1736,41 @@ describe('createCalendar', () => {
       expect(calendar.getState().options.timelineMaxLanes).toBe(2);
     });
 
+    it('updateOptions に timelineMaxLanes: null を渡すと無制限へ戻る', () => {
+      const calendar = makeCalendar({ timelineMaxLanes: 2 });
+      expect(calendar.getState().options.timelineMaxLanes).toBe(2);
+
+      calendar.updateOptions({ timelineMaxLanes: null });
+
+      expect(calendar.getState().options.timelineMaxLanes).toBeNull();
+    });
+
+    it('updateOptions に allDayMaxEvents: null を渡すと無制限へ戻り、隠れていた終日イベントがすべて表示される', () => {
+      const allDay = (id: string): CalendarEvent => ({
+        id,
+        title: id,
+        start: '2026-07-15',
+        end: '2026-07-16',
+        allDay: true,
+      });
+      const calendar = makeCalendar({
+        initialView: 'week',
+        allDayMaxEvents: 1,
+        events: [allDay('a'), allDay('b'), allDay('c')],
+      });
+      const hiddenCount = (): number => {
+        const vm = calendar.getViewModel();
+        if (vm.type !== 'timeGrid') throw new Error('unreachable');
+        return vm.allDaySegments.filter((segment) => segment.hidden).length;
+      };
+      expect(hiddenCount()).toBe(2);
+
+      calendar.updateOptions({ allDayMaxEvents: null });
+
+      expect(calendar.getState().options.allDayMaxEvents).toBeNull();
+      expect(hiddenCount()).toBe(0);
+    });
+
     it('allDayMaxEvents の既定は無制限で、終日イベントが何件でも hidden にならない', () => {
       const calendar = makeCalendar({
         events: [
@@ -1933,6 +1992,177 @@ describe('createCalendar', () => {
       expect(calendar.getViewModel()).toBe(vm);
       calendar.setDragPreview(null);
       expect(calendar.getState().dragPreview).toBeNull();
+    });
+
+    it('内容が同じドラッグプレビューを設定し直しても通知せず、状態スナップショットも保つ', () => {
+      const calendar = makeCalendar({ events: [MEETING] });
+      const start = new Date('2026-07-15T02:00:00Z');
+      const end = new Date('2026-07-15T03:00:00Z');
+      calendar.setDragPreview({
+        kind: 'move',
+        occurrenceKey: 'meeting@2026-07-15T01:00:00.000Z',
+        range: { start, end },
+        allDay: false,
+        resourceId: 'room-1',
+        invalid: false,
+      });
+      const listener = vi.fn();
+      calendar.subscribe(listener);
+      const stateBefore = calendar.getState();
+
+      // 別インスタンスだが全フィールドが等しい（invalid の省略は false と同義）
+      calendar.setDragPreview({
+        kind: 'move',
+        occurrenceKey: 'meeting@2026-07-15T01:00:00.000Z',
+        range: { start: new Date(start.getTime()), end: new Date(end.getTime()) },
+        allDay: false,
+        resourceId: 'room-1',
+      });
+
+      expect(listener).not.toHaveBeenCalled();
+      expect(calendar.getState()).toBe(stateBefore);
+    });
+
+    it.each([
+      ['kind', { kind: 'resize' }],
+      ['occurrenceKey', { occurrenceKey: 'other@2026-07-15T01:00:00.000Z' }],
+      [
+        'range.start',
+        {
+          range: {
+            start: new Date('2026-07-15T02:15:00Z'),
+            end: new Date('2026-07-15T03:00:00Z'),
+          },
+        },
+      ],
+      [
+        'range.end',
+        {
+          range: {
+            start: new Date('2026-07-15T02:00:00Z'),
+            end: new Date('2026-07-15T03:15:00Z'),
+          },
+        },
+      ],
+      ['allDay', { allDay: true }],
+      ['resourceId', { resourceId: 'room-2' }],
+      ['resourceId（未割り当てレーン）', { resourceId: null }],
+      ['invalid', { invalid: true }],
+    ] satisfies ReadonlyArray<[string, Partial<DragPreview>]>)(
+      'ドラッグプレビューの %s が変わると通知する',
+      (_field, change) => {
+        const calendar = makeCalendar({ events: [MEETING] });
+        const base: DragPreview = {
+          kind: 'move',
+          occurrenceKey: 'meeting@2026-07-15T01:00:00.000Z',
+          range: {
+            start: new Date('2026-07-15T02:00:00Z'),
+            end: new Date('2026-07-15T03:00:00Z'),
+          },
+          allDay: false,
+          resourceId: 'room-1',
+        };
+        calendar.setDragPreview(base);
+        const listener = vi.fn();
+        calendar.subscribe(listener);
+
+        calendar.setDragPreview({ ...base, ...change });
+
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(calendar.getState().dragPreview).toEqual({ ...base, ...change });
+      },
+    );
+
+    it('resourceId を省略したプレビューと null（未割り当てレーン）のプレビューは別の内容として扱う', () => {
+      const calendar = makeCalendar();
+      const range = { start: NOW, end: new Date(NOW.getTime() + 3600_000) };
+      calendar.setDragPreview({ kind: 'create', occurrenceKey: null, range, allDay: false });
+      const listener = vi.fn();
+      calendar.subscribe(listener);
+
+      calendar.setDragPreview({
+        kind: 'create',
+        occurrenceKey: null,
+        range,
+        allDay: false,
+        resourceId: null,
+      });
+
+      expect(listener).toHaveBeenCalledTimes(1);
+    });
+
+    describe('オカレンス展開の再利用', () => {
+      it('イベント・範囲・タイムゾーンが変わらなければ getOccurrences は同じ配列を返す', () => {
+        const calendar = makeCalendar({ events: [MEETING, DAILY] });
+        const range = calendar.getVisibleRange();
+
+        const first = calendar.getOccurrences(range);
+
+        expect(first.length).toBeGreaterThan(1);
+        expect(calendar.getOccurrences(calendar.getVisibleRange())).toBe(first);
+      });
+
+      it('refresh・リソースの折りたたみ・表示だけに関わるオプション変更では展開し直さない', () => {
+        const calendar = makeCalendar({
+          events: [MEETING, DAILY],
+          resources: [ROOM],
+          initialView: 'week',
+        });
+        const first = calendar.getOccurrences(calendar.getVisibleRange());
+        const viewModelBefore = calendar.getViewModel();
+
+        calendar.refresh();
+        calendar.toggleResourceCollapsed('room-1');
+        calendar.updateOptions({ dayMaxEvents: 2, slotMinutes: 15 });
+
+        expect(calendar.getViewModel()).not.toBe(viewModelBefore);
+        expect(calendar.getOccurrences(calendar.getVisibleRange())).toBe(first);
+      });
+
+      it('イベントを変更すると展開し直し、変更が反映される', () => {
+        const calendar = makeCalendar({ events: [MEETING] });
+        const range = calendar.getVisibleRange();
+        const first = calendar.getOccurrences(range);
+
+        calendar.updateEvent('meeting', { title: '改題' });
+        const second = calendar.getOccurrences(range);
+
+        expect(second).not.toBe(first);
+        expect(second.map((occurrence) => occurrence.event.title)).toEqual(['改題']);
+      });
+
+      it('範囲・表示タイムゾーン・defaultEventMinutes のいずれかが変わると展開し直す', () => {
+        const noEnd: CalendarEvent = { id: 'no-end', title: '終了なし', start: '2026-07-15T10:00' };
+        const calendar = makeCalendar({ events: [noEnd] });
+        const range = calendar.getVisibleRange();
+        const first = calendar.getOccurrences(range);
+        expect(first[0]?.end).toEqual(new Date('2026-07-15T02:00:00Z'));
+
+        const narrower = { start: range.start, end: new Date('2026-07-15T12:00:00Z') };
+        expect(calendar.getOccurrences(narrower)).not.toBe(first);
+
+        calendar.updateOptions({ defaultEventMinutes: 30 });
+        const shorter = calendar.getOccurrences(range);
+        expect(shorter[0]?.end).toEqual(new Date('2026-07-15T01:30:00Z'));
+
+        calendar.setTimeZone('America/New_York');
+        const inNewYork = calendar.getOccurrences(range);
+        expect(inNewYork).not.toBe(shorter);
+        // タイムゾーンなしの文字列は表示タイムゾーンの現地時刻として解釈される
+        expect(inNewYork[0]?.start).toEqual(new Date('2026-07-15T14:00:00Z'));
+      });
+
+      it('setEvents に内容が同じでも別の配列を渡すと展開し直す', () => {
+        const calendar = makeCalendar({ events: [MEETING] });
+        const range = calendar.getVisibleRange();
+        const first = calendar.getOccurrences(range);
+
+        calendar.setEvents([{ ...MEETING, start: '2026-07-15T13:00', end: '2026-07-15T14:00' }]);
+
+        const second = calendar.getOccurrences(range);
+        expect(second).not.toBe(first);
+        expect(second[0]?.start).toEqual(new Date('2026-07-15T04:00:00Z'));
+      });
     });
 
     it('イベントがビューモデルに反映される（月ビュー）', () => {

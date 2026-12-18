@@ -115,6 +115,7 @@ export type RecurrenceUnsupportedReason =
   | { code: 'unsupportedWkst' }
   | { code: 'unsupportedFrequency' }
   | { code: 'countAndUntilBothSpecified' }
+  | { code: 'countOutOfRange' }
   | { code: 'byDayFormatUnrecognized' }
   | { code: 'dailyByDayOrByMonthDayUnsupported' }
   | { code: 'yearlyByDayOrByMonthDayUnsupported' }
@@ -122,6 +123,7 @@ export type RecurrenceUnsupportedReason =
   | { code: 'weeklyByDayOrdinalUnsupported' }
   | { code: 'monthlyByDayAndByMonthDayConflict' }
   | { code: 'monthlyByMonthDayMultipleValuesUnsupported' }
+  | { code: 'monthlyByMonthDayOutOfRange' }
   | { code: 'monthlyByDayMultipleTokensUnsupported' }
   | { code: 'monthlyByDayOrdinalRequired' }
   | { code: 'monthlyByDayOrdinalOutOfRange' }
@@ -306,7 +308,11 @@ function resolvePatternForFrequency(
     if (byDayTokens.some((token) => token.ordinal !== undefined)) {
       return { ok: false, reason: { code: 'weeklyByDayOrdinalUnsupported' } };
     }
-    return { ok: true, extra: { byWeekday: byDayTokens.map((token) => token.weekday) } };
+    // 同じ曜日の重複は意味を変えないため、状態では 1 つにまとめる
+    return {
+      ok: true,
+      extra: { byWeekday: [...new Set(byDayTokens.map((token) => token.weekday))] },
+    };
   }
 
   // freq === 'monthly'
@@ -316,6 +322,10 @@ function resolvePatternForFrequency(
   if (byMonthDay !== undefined && byMonthDay !== null) {
     if (Array.isArray(byMonthDay)) {
       return { ok: false, reason: { code: 'monthlyByMonthDayMultipleValuesUnsupported' } };
+    }
+    // エディタの状態で表せるのは 1〜31 日と月末（-1）だけ（validateRecurrenceRuleState と同じ範囲）
+    if (byMonthDay !== -1 && (byMonthDay < 1 || byMonthDay > 31)) {
+      return { ok: false, reason: { code: 'monthlyByMonthDayOutOfRange' } };
     }
     return { ok: true, extra: { monthlyPattern: { kind: 'dayOfMonth', day: byMonthDay } } };
   }
@@ -413,6 +423,11 @@ export function parseRecurrenceRule(params: {
       rawRRule: rrule,
       reason: { code: 'countAndUntilBothSpecified' },
     };
+  }
+
+  // エディタの状態で表せる回数は 1 以上（COUNT=0 は「オカレンスなし」の有効な RRULE）
+  if (typeof parsed.count === 'number' && parsed.count < 1) {
+    return { kind: 'unsupported', rawRRule: rrule, reason: { code: 'countOutOfRange' } };
   }
 
   const byDayTokens = decodeByDayTokens(normalizedText);

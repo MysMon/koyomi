@@ -31,12 +31,30 @@
  *   拒否が確定した直後（早期 return の直前）から呼ぶ）
  * - {@link autoScrollVelocity} — オートスクロールの速度計算（3フック共通）
  * - {@link createAutoScrollLoop} — オートスクロールの rAF ループ管理（3フック共通。
- *   軸（縦/横）だけが違う）
- * - {@link attachDragSessionListeners} — pointermove/pointerup/pointercancel/keydown の
- *   document リスナー配線・解除（3フック共通）
+ *   軸（縦/横）だけが違う）。スクロール位置を進めたフレームごとに呼び出し元へ通知し、
+ *   呼び出し元は止まったままのポインタの位置からプレビューを計算し直す
+ * - {@link attachDragSessionListeners} — pointermove/pointerup/pointercancel/keydown
+ *   （および任意の scroll）の document リスナー配線・解除（4フックに加え
+ *   `use-external-drag.ts` も含む 5 フック共通）。セッションを始めたポインタ以外の
+ *   ポインタイベントをハンドラへ渡さない
+ * - {@link pointerIdOf} / {@link isNonPrimaryPointer} — ポインタの識別
+ *   （5 フック共通。主ポインタでない `pointerdown` ではセッションを始めず、セッションは
+ *   自分を始めたポインタのイベントだけを受け取る）
+ * - {@link slotTimeRangeMinutes} — 表示時間帯（`slotMinTime` / `slotMaxTime`）の分換算
+ *   （時間グリッド・リソースビューの2フックに加え、`use-day-drag.ts` の時間指定への
+ *   変換ドラッグと `use-external-drag.ts` も含む 4 フック共通。列内の縦位置を時刻へ
+ *   変換する処理はすべてこの範囲を使う）
+ * - {@link createClickSuppression} — ドラッグ直後にブラウザが発火する click の抑制と、
+ *   抑制の予約が後続の無関係な操作に及ばないようにする管理
+ *   （4フック共通。`use-day-drag.ts` を含む）
+ * - {@link createDragPreviewWriter} — ドラッグセッション専用のプレビュー書き込み口
+ *   （4フックに加え `use-external-drag.ts` も含む 5 フック共通。プレビューの設定・解除を
+ *   すべてここに通し、解除は自分が設定したプレビューだけを対象にする）
  * - {@link eventNotificationProps} — 追加通知系ハンドラ（`onEventDoubleClick` /
  *   `onEventContextMenu` / `onEventHover` / `onEventHoverEnd`）の配線
- *   （3フックに加え `use-day-drag.ts` と `list-view-parts.tsx` も含む 5 箇所共通）
+ *   （3フックに加え `use-day-drag.ts` と `list-view-parts.tsx` も含む 5 箇所共通）。
+ *   リスナーの付け外しが必要になったこと（指定の有無の変化）は
+ *   {@link eventNotificationSignature} で検出する
  * - {@link createDefaultEvent} — `onSelectRange` 未指定時の既定即時作成
  *   （3フックに加え `use-day-drag.ts` と `use-calendar-announcer.ts` も含む 5 箇所共通。
  *   タイトル・`allDay` / `resourceId` の付与規則をここに集約し、複製を禁止する）
@@ -47,6 +65,9 @@
  *   （3フックのキーボード作成の二重処理防止で共通）
  * - {@link createCreatedEventFocusController} — キーボード作成による既定即時作成の
  *   確定後、新規予定の要素へフォーカスを移す管理（3フック共通）
+ * - {@link createMovedOccurrenceFocusController} — フォーカス中の予定を動かす変更
+ *   （移動・リサイズ・終日 ⇔ 時間指定の変換・リソースや行の付け替え）の確定後、動かした
+ *   予定の要素へフォーカスを戻す管理（4フック共通。`use-day-drag.ts` を含む）
  *
  * 逆に、`startSession` 本体（`DragSession` の構造・pointermove 時の座標→日時変換や
  * レーン追従ロジック・`cancelSession`/`commitSession` の中身）は意図的に共通化して
@@ -59,18 +80,26 @@
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { type OverlapBlocker, occurrenceBlocksOverlap } from '../core/constraints';
 import { rangesOverlap } from '../core/date-utils';
+import { occurrenceKey } from '../core/expansion';
 import { assignedLaneIds, effectiveResourceIds } from '../core/resource-assignment';
-import { addDaysInZone, dateKeyInZone, startOfDayInZone } from '../core/timezone';
+import {
+  addDaysInZone,
+  dateKeyInZone,
+  parseSlotBoundaryTime,
+  startOfDayInZone,
+} from '../core/timezone';
 import type {
   CalendarApi,
   CalendarEvent,
   DateRange,
+  DragPreview,
   EventChangeEntry,
   EventOccurrence,
   RecurringEditScope,
   TimeZoneId,
 } from '../core/types';
 import { resourceIdFromLaneKey } from '../core/views/lane-key';
+import { isFocusLost } from './is-focus-lost';
 import type {
   CalendarInteractionCallbacks,
   EventChangeProposal,
@@ -482,6 +511,29 @@ export function autoScrollVelocity(params: {
   return 0;
 }
 
+/**
+ * `slotMinTime` / `slotMaxTime` を分換算した表示時間帯を返す。
+ *
+ * 戻り値は `timeAtGridPosition`（`core/interaction.ts`）の `rangeStartMinutes` /
+ * `rangeEndMinutes` にそのままスプレッドできる形にしてある。日列・リソース列の高さ全体は
+ * 表示時間帯に対応して描画されるため、列内の縦位置を時刻へ変換する処理（作成・移動・
+ * リサイズのポインタ操作、外部ドラッグのドロップ位置）は必ずこの範囲を渡す
+ * （渡さないと列の高さを 0:00〜24:00 とみなした時刻になり、表示とずれる）。
+ * 矢印キー操作は縦位置を使わないため対象外。
+ *
+ * @param options - 解決済みオプションのうち `slotMinTime` / `slotMaxTime`（`'HH:mm'`）
+ * @returns 表示時間帯の開始・終了（日の 0:00 からの分）
+ */
+export function slotTimeRangeMinutes(options: { slotMinTime: string; slotMaxTime: string }): {
+  rangeStartMinutes: number;
+  rangeEndMinutes: number;
+} {
+  return {
+    rangeStartMinutes: parseSlotBoundaryTime(options.slotMinTime),
+    rangeEndMinutes: parseSlotBoundaryTime(options.slotMaxTime),
+  };
+}
+
 /** {@link createAutoScrollLoop} が返すコントローラ。 */
 export interface AutoScrollLoop {
   /**
@@ -507,9 +559,21 @@ export interface AutoScrollLoop {
  * （セレクタ）や速度計算のための矩形の取り方はビュー固有のため、この関数の外
  * （呼び出し側の pointermove ハンドラ）で行う。
  *
+ * オートスクロール中はポインタが止まっていても、ポインタの直下にある日時が
+ * フレームごとに変わる。`onScrolled` はスクロール位置が実際に変わったフレームごとに
+ * 呼ばれるので、呼び出し側はそこで最後のポインタ位置からプレビューを計算し直す
+ * （計算し直さないと、離した位置から求める確定結果と表示中のプレビューが食い違う）。
+ * スクロール可能範囲の端に達して位置が変わらなかったフレームでは呼ばれない。
+ * `onScrolled` は次のフレームを予約した後に呼ぶため、その中から
+ * {@link AutoScrollLoop.update} / {@link AutoScrollLoop.stop} を呼んでよい。
+ *
  * @param axis - スクロールする軸
+ * @param onScrolled - スクロール位置が変わったフレームごとに呼ばれる関数（省略可）
  */
-export function createAutoScrollLoop(axis: 'vertical' | 'horizontal'): AutoScrollLoop {
+export function createAutoScrollLoop(
+  axis: 'vertical' | 'horizontal',
+  onScrolled?: () => void,
+): AutoScrollLoop {
   let scrollContainer: Element | null = null;
   let scrollVelocity = 0;
   let scrollFrameId: number | null = null;
@@ -519,12 +583,18 @@ export function createAutoScrollLoop(axis: 'vertical' | 'horizontal'): AutoScrol
       scrollFrameId = null;
       return;
     }
+    const container = scrollContainer;
+    const before = axis === 'vertical' ? container.scrollTop : container.scrollLeft;
     if (axis === 'vertical') {
-      scrollContainer.scrollTop += scrollVelocity;
+      container.scrollTop += scrollVelocity;
     } else {
-      scrollContainer.scrollLeft += scrollVelocity;
+      container.scrollLeft += scrollVelocity;
     }
+    const after = axis === 'vertical' ? container.scrollTop : container.scrollLeft;
     scrollFrameId = requestAnimationFrame(scrollStep);
+    if (after !== before) {
+      onScrolled?.();
+    }
   };
 
   const stop = (): void => {
@@ -558,6 +628,52 @@ export function createAutoScrollLoop(axis: 'vertical' | 'horizontal'): AutoScrol
   return { update, stop };
 }
 
+/**
+ * ポインタイベントの `pointerId` を返す。`pointerId` を持たないイベント（`PointerEvent` を
+ * 実装していない環境が `pointerdown` 等として発火する `MouseEvent`）では `undefined`。
+ *
+ * ドラッグセッションは開始時の `pointerdown` の値を控え、以降のポインタイベントが同じ
+ * ポインタのものかを {@link attachDragSessionListeners} で照合する。
+ *
+ * @param event - ポインタイベント（React の合成イベントではなく `nativeEvent` を渡す）
+ * @returns `pointerId`。持たないイベントでは `undefined`
+ */
+export function pointerIdOf(event: object): number | undefined {
+  return 'pointerId' in event && typeof event.pointerId === 'number' ? event.pointerId : undefined;
+}
+
+/**
+ * 主ポインタでないポインタのイベント（マルチタッチで 2 本目以降に触れた指）かを返す。
+ *
+ * ドラッグ系フックは、主ポインタでない `pointerdown` ではセッションを始めない
+ * （進行中のドラッグが 2 本目の指に置き換えられたり、指が触れただけで予定が作成されたり
+ * しないようにする）。
+ *
+ * 主ポインタでないと判定するのは、機器の種類（`pointerType`）が `'touch'` で `isPrimary` が
+ * `false` のイベントだけ。次のイベントは `isPrimary` が `false` でも主ポインタとして扱う。
+ *
+ * - `isPrimary` を持たないイベント（`PointerEvent` を実装していない環境の `MouseEvent`）
+ * - 機器の種類がタッチ以外のイベント。マウスは常に主ポインタで、マウス・ペンのイベントの
+ *   `isPrimary` が `false` になるのは、`isPrimary` を指定せずにスクリプトから合成した
+ *   `PointerEvent`（テストコードの `fireEvent.pointerDown(element, { pointerType: 'mouse' })`
+ *   等。`isPrimary` の既定値は `false`）にほぼ限られる
+ * - 機器の種類が空文字のイベント（初期化値を指定せずに合成した `PointerEvent`）。
+ *   どの機器の何本目のポインタかを表していない
+ *
+ * タッチのイベントを合成する場合は、1 本目の指に `isPrimary: true` を指定する。
+ *
+ * @param event - ポインタイベント（React の合成イベントではなく `nativeEvent` を渡す）
+ * @returns 機器の種類が `'touch'` で `isPrimary` が `false` のときだけ `true`
+ */
+export function isNonPrimaryPointer(event: object): boolean {
+  return (
+    'isPrimary' in event &&
+    event.isPrimary === false &&
+    'pointerType' in event &&
+    event.pointerType === 'touch'
+  );
+}
+
 /** {@link attachDragSessionListeners} に渡すハンドラ集。 */
 export interface DragSessionListenerHandlers {
   /** `pointermove`。jsdom の PointerEvent 未実装環境も考慮し `MouseEvent` で受ける。 */
@@ -568,29 +684,85 @@ export interface DragSessionListenerHandlers {
   pointercancel: (event: PointerEvent) => void;
   /** `keydown`（主に Escape によるキャンセル用）。 */
   keydown: (event: KeyboardEvent) => void;
+  /**
+   * 文書内のいずれかの要素（または文書自体）がスクロールしたときに呼ばれる（省略可）。
+   * ホイールやトラックパッドでのスクロールでは、ポインタが止まっていても直下の日時が
+   * 変わるため、最後のポインタ位置からプレビューを計算し直すのに使う。
+   */
+  scroll?: () => void;
 }
 
 /**
  * ドラッグセッション用の document レベルのリスナー
- * （pointermove/pointerup/pointercancel/keydown）をまとめて登録する。
+ * （pointermove/pointerup/pointercancel/keydown と、指定があれば scroll）をまとめて登録する。
  *
- * 3フックの `startSession` はいずれも同じ4イベントを同じ配線パターンで登録・解除
+ * 各フックのセッション開始処理はいずれも同じイベントを同じ配線パターンで登録・解除
  * するため、その配線部分だけを共通化する（各イベントのハンドラの中身＝
  * ドラッグ座標の解釈やコミット処理はビュー固有のまま、フック側で定義する）。
  *
+ * `pointerId` を渡すと、別のポインタの pointermove / pointerup / pointercancel を
+ * ハンドラへ渡さない（マルチタッチで、ドラッグしていない指の動きや離れた位置で
+ * セッションが更新・確定・キャンセルされないようにする）。どのポインタのものか
+ * 識別できないイベントは、セッションのポインタのものとして扱う。識別できないのは、
+ * `pointerId` を持たないイベント（{@link pointerIdOf} が `undefined` を返すもの）と、
+ * 機器の種類（`pointerType`）が空文字のイベント（初期化値を指定せずにスクリプトから
+ * 合成した `PointerEvent`。`pointerId` は既定値の `0` になり、`pointerdown` にだけ
+ * `pointerId` を指定したテストコードの move / up がこれに当たる）。
+ * keydown と scroll はポインタに依存しないため常にハンドラへ渡す。
+ *
+ * scroll はバブルしないため、キャプチャフェーズで受けて文書内のどの要素の
+ * スクロールにも反応できるようにする。
+ *
  * @param handlers - 各イベントのハンドラ
- * @returns 登録した4つのリスナーをすべて解除する関数（セッションの `cleanup` から呼ぶ）
+ * @param pointerId - セッションを始めた `pointerdown` の `pointerId`（{@link pointerIdOf}）。
+ *   省略または `undefined` のときは、どのポインタのイベントもハンドラへ渡す
+ * @returns 登録したリスナーをすべて解除する関数（セッションの `cleanup` から呼ぶ）
  */
-export function attachDragSessionListeners(handlers: DragSessionListenerHandlers): () => void {
-  document.addEventListener('pointermove', handlers.pointermove);
-  document.addEventListener('pointerup', handlers.pointerup);
-  document.addEventListener('pointercancel', handlers.pointercancel);
-  document.addEventListener('keydown', handlers.keydown);
+export function attachDragSessionListeners(
+  handlers: DragSessionListenerHandlers,
+  pointerId?: number,
+): () => void {
+  /** セッションを始めたポインタのイベントか（識別できないイベントは同じポインタとみなす）。 */
+  const isSessionPointer = (event: Event): boolean => {
+    const eventPointerId = pointerIdOf(event);
+    return (
+      pointerId === undefined ||
+      eventPointerId === undefined ||
+      eventPointerId === pointerId ||
+      ('pointerType' in event && event.pointerType === '')
+    );
+  };
+  const handlePointerMove = (event: MouseEvent): void => {
+    if (isSessionPointer(event)) {
+      handlers.pointermove(event);
+    }
+  };
+  const handlePointerUp = (event: MouseEvent): void => {
+    if (isSessionPointer(event)) {
+      handlers.pointerup(event);
+    }
+  };
+  const handlePointerCancel = (event: PointerEvent): void => {
+    if (isSessionPointer(event)) {
+      handlers.pointercancel(event);
+    }
+  };
+  const { keydown, scroll } = handlers;
+  document.addEventListener('pointermove', handlePointerMove);
+  document.addEventListener('pointerup', handlePointerUp);
+  document.addEventListener('pointercancel', handlePointerCancel);
+  document.addEventListener('keydown', keydown);
+  if (scroll !== undefined) {
+    document.addEventListener('scroll', scroll, { capture: true, passive: true });
+  }
   return () => {
-    document.removeEventListener('pointermove', handlers.pointermove);
-    document.removeEventListener('pointerup', handlers.pointerup);
-    document.removeEventListener('pointercancel', handlers.pointercancel);
-    document.removeEventListener('keydown', handlers.keydown);
+    document.removeEventListener('pointermove', handlePointerMove);
+    document.removeEventListener('pointerup', handlePointerUp);
+    document.removeEventListener('pointercancel', handlePointerCancel);
+    document.removeEventListener('keydown', keydown);
+    if (scroll !== undefined) {
+      document.removeEventListener('scroll', scroll, { capture: true });
+    }
   };
 }
 
@@ -621,43 +793,74 @@ export interface EventNotificationProps {
  * スプレッドすることで、各ビューの「省略時は DOM props を追加しない」という仕様を
  * 1 箇所の実装で保証する。
  *
- * @param callbacks - インタラクションコールバック
+ * 2 つのことを別々の時点で決める:
+ *
+ * - **リスナーを付けるかどうか**（キーの有無）は、この関数を呼んだ時点の `callbacks` の
+ *   指定の有無で決まる。指定の有無が変わったことを要素へ反映するには props を組み立て直す
+ *   （組み立て直しが必要かどうかは {@link eventNotificationSignature} の値の変化で分かる）
+ * - **どのコールバックを呼ぶか**は、ハンドラが呼ばれた時点で `getLatestCallbacks` から
+ *   取り出して決める。組み立て済みの props を使い続ける要素（メモ化された予定要素）でも、
+ *   差し替え後のコールバックが呼ばれ、外されたコールバックは呼ばれない
+ *
+ * @param callbacks - インタラクションコールバック（キーの有無の判定に使う）
  * @param occurrence - 対象のオカレンス
+ * @param getLatestCallbacks - ハンドラの呼び出し時点のコールバックを返す関数。フックは
+ *   最新の引数を保持する ref を読む関数を渡す。省略時は `callbacks` をそのまま使う
+ *   （呼び出しのたびに props を組み立て直す呼び出し元向け）
  * @returns 追加通知系ハンドラ（該当コールバック未指定のキーは含まない）
  */
 export function eventNotificationProps(
   callbacks: CalendarInteractionCallbacks | undefined,
   occurrence: EventOccurrence,
+  getLatestCallbacks: () => CalendarInteractionCallbacks | undefined = () => callbacks,
 ): EventNotificationProps {
   const props: EventNotificationProps = {};
-  const onEventDoubleClick = callbacks?.onEventDoubleClick;
-  if (onEventDoubleClick !== undefined) {
+  if (callbacks?.onEventDoubleClick !== undefined) {
     props.onDoubleClick = (event: ReactMouseEvent<HTMLElement>) => {
-      onEventDoubleClick(occurrence, event.nativeEvent);
+      getLatestCallbacks()?.onEventDoubleClick?.(occurrence, event.nativeEvent);
     };
   }
-  const onEventContextMenu = callbacks?.onEventContextMenu;
-  if (onEventContextMenu !== undefined) {
+  if (callbacks?.onEventContextMenu !== undefined) {
     props.onContextMenu = (event: ReactMouseEvent<HTMLElement>) => {
-      onEventContextMenu(occurrence, event.nativeEvent);
+      getLatestCallbacks()?.onEventContextMenu?.(occurrence, event.nativeEvent);
     };
   }
-  const onEventHover = callbacks?.onEventHover;
-  if (onEventHover !== undefined) {
+  if (callbacks?.onEventHover !== undefined) {
     props.onPointerEnter = (event: ReactPointerEvent<HTMLElement>) => {
-      onEventHover(occurrence, event.nativeEvent);
+      getLatestCallbacks()?.onEventHover?.(occurrence, event.nativeEvent);
     };
   }
-  const onEventHoverEnd = callbacks?.onEventHoverEnd;
-  if (onEventHoverEnd !== undefined) {
+  if (callbacks?.onEventHoverEnd !== undefined) {
     props.onPointerLeave = (event: ReactPointerEvent<HTMLElement>) => {
-      onEventHoverEnd(occurrence, event.nativeEvent);
+      getLatestCallbacks()?.onEventHoverEnd?.(occurrence, event.nativeEvent);
     };
   }
   return props;
 }
 
-/** {@link createDefaultEvent} の `defaultEventTitle` 省略時に使う既定タイトル。 */
+/**
+ * 追加通知系コールバック（`onEventDoubleClick` / `onEventContextMenu` /
+ * `onEventHover` / `onEventHoverEnd`）の指定の有無を 1 つの数値にまとめる。
+ *
+ * {@link eventNotificationProps} が返すキーの集合と 1 対 1 に対応する。値が変わるのは
+ * 4 つのいずれかの指定の有無が変わったときだけで、関数を差し替えただけでは変わらない。
+ * 予定要素をメモ化する側は、この値を比較対象（メモ化の依存・比較関数）に含めると、
+ * リスナーの付け外しが必要なときだけ props を組み立て直せる。
+ *
+ * @param callbacks - インタラクションコールバック
+ * @returns 指定の有無を表す 0〜15 の整数（1 つも指定されていなければ 0）
+ */
+export function eventNotificationSignature(
+  callbacks: CalendarInteractionCallbacks | undefined,
+): number {
+  return (
+    (callbacks?.onEventDoubleClick !== undefined ? 1 : 0) +
+    (callbacks?.onEventContextMenu !== undefined ? 2 : 0) +
+    (callbacks?.onEventHover !== undefined ? 4 : 0) +
+    (callbacks?.onEventHoverEnd !== undefined ? 8 : 0)
+  );
+}
+
 /**
  * 終日イベントとして書き込むパッチの `start` / `end` を、タイムゾーンに依存しない
  * 日付キー文字列に変換する。
@@ -680,6 +883,7 @@ export function allDayPatchRange(
   };
 }
 
+/** {@link createDefaultEvent} の `defaultEventTitle` 省略時に使う既定タイトル。 */
 const FALLBACK_DEFAULT_EVENT_TITLE = '(タイトルなし)';
 
 /**
@@ -687,7 +891,7 @@ const FALLBACK_DEFAULT_EVENT_TITLE = '(タイトルなし)';
  * の既定動作）。
  *
  * 4 つのドラッグ系フック（`use-day-drag` / `use-time-grid-drag` / `use-resource-grid-drag` /
- * `use-timeline-drag`）と `useCalendarAnnouncer` の `wrapCallbacks` が同一実装として呼ぶ。
+ * `use-timeline-drag`）が同一実装として呼ぶ。
  * タイトル・`allDay` / `resourceId` の付与規則をここに集約し、複製を禁止する
  * （呼び出し元ごとに個別実装すると、将来これらの扱いが変わったときに乖離するため）。
  *
@@ -975,4 +1179,281 @@ export function createCreatedEventFocusController(): CreatedEventFocusController
       });
     },
   };
+}
+
+/**
+ * 予定を動かす変更の確定後、動かした予定の要素へフォーカスを戻すために、変更の適用時に
+ * 記録しておく情報（{@link createMovedOccurrenceFocusController} 内部専用）。
+ */
+interface MovedOccurrenceFocusContext {
+  /** 変更前にフォーカスを持っていた予定要素が属するビューのルート要素。 */
+  readonly viewRoot: Element;
+  /** 動かした後の予定要素を探すためのオカレンスキーの候補（優先順）。 */
+  readonly occurrenceKeys: readonly string[];
+}
+
+/** {@link createMovedOccurrenceFocusController} が返すコントローラ。 */
+export interface MovedOccurrenceFocusController {
+  /**
+   * 予定を動かす変更を `apply` で適用する。適用の直前にフォーカスが対象オカレンスの要素
+   * （またはその内側）にあれば、次の再レンダー（DOM 更新）後に一度だけ、動かした後の要素へ
+   * フォーカスを戻すよう予約する。
+   *
+   * @param params.occurrence - 動かす対象のオカレンス（変更前）
+   * @param params.newStart - 変更後のオカレンスの開始（絶対時刻）
+   * @param params.viewRootSelector - ビュールート要素を特定するセレクタ（呼び出し元のビューの
+   *   `data-koyomi` 属性値。複数候補がある場合はカンマ区切り）
+   * @param apply - 変更を適用して `changes`（`api.updateEvent` の戻り値）を返す関数。
+   *   同期的に 1 回だけ呼ばれる。例外を投げた場合はそのまま伝わり、予約は行わない
+   * @returns `apply` の戻り値
+   */
+  track(
+    params: { occurrence: EventOccurrence; newStart: Date; viewRootSelector: string },
+    apply: () => readonly EventChangeEntry[],
+  ): readonly EventChangeEntry[];
+  /**
+   * 予約されたフォーカス移動を消費する。呼び出し元フックの、依存配列なし（＝毎レンダー
+   * 実行される）の `useLayoutEffect` から呼ぶこと
+   * （{@link OccurrenceDeleteFocusController.consume} と同じパターン）。予約がなければ
+   * 何もしない。動かした後の要素が見つからない場合（表示範囲の外へ動いた場合等）と、
+   * 予約後にフォーカスが別の要素へ移っていた場合は、フォーカスを移さない。
+   */
+  consume(): void;
+}
+
+/**
+ * フォーカスが `occurrenceKey` の予定要素（またはその内側）にあれば、その要素が属する
+ * ビューのルート要素を返す。なければ `null`
+ * （{@link createMovedOccurrenceFocusController} 内部専用）。
+ */
+function focusedOccurrenceViewRoot(key: string, viewRootSelector: string): Element | null {
+  const element = document.activeElement?.closest('[data-koyomi-occurrence]') ?? null;
+  if (element === null || element.getAttribute('data-koyomi-occurrence') !== key) {
+    return null;
+  }
+  return element.closest(viewRootSelector);
+}
+
+/**
+ * 動かした後のオカレンスのキーの候補を、優先順に返す
+ * （{@link createMovedOccurrenceFocusController} 内部専用）。
+ *
+ * 動かした後のオカレンスがどのイベントに属するかは、適用したスコープで変わる
+ * （単発・`'all'` は元のイベント、`'this'` は新しく作られたオーバーライド、
+ * `'thisAndFollowing'` は分割で作られた新しいシリーズ）。`changes` から候補を集め、
+ * 新しく作られたイベント → 元のイベント → そのほかの変更されたイベントの順に並べる
+ * （新しいシリーズを元のシリーズの別のオカレンスと同じ日時へ動かした場合に、
+ * 元のシリーズ側の要素を選ばないようにする）。
+ */
+function movedOccurrenceKeys(
+  eventId: CalendarEvent['id'],
+  changes: readonly EventChangeEntry[],
+  newStart: Date,
+): string[] {
+  const created: CalendarEvent['id'][] = [];
+  const changed: CalendarEvent['id'][] = [];
+  for (const entry of changes) {
+    if (entry.after !== undefined) {
+      (entry.before === undefined ? created : changed).push(entry.after.id);
+    }
+  }
+  const ids = new Set([...created, eventId, ...changed]);
+  return Array.from(ids, (id) => occurrenceKey(id, newStart));
+}
+
+/**
+ * フォーカス中の予定を動かす変更（移動・リサイズ・終日 ⇔ 時間指定の変換・リソースや行の
+ * 付け替え）の確定後、動かした予定の要素へフォーカスを戻す管理を行うコントローラを作る。
+ *
+ * 予定要素の React の key はオカレンスキー（イベント ID と開始）で、所属する列・行・週も
+ * 親要素として現れるため、予定を動かすと元の要素は取り除かれて新しい要素が作られる。
+ * フォーカスを持っていた要素が取り除かれると、ブラウザはフォーカスを `body` へ戻すので、
+ * そのままでは続けてキーボードで操作できない。
+ *
+ * 4 つのドラッグ系フックが `useRef(createMovedOccurrenceFocusController())` で 1 つ保持し、
+ * キーボード・ポインタのどちらの経路でも、`api.updateEvent` の呼び出しを
+ * {@link MovedOccurrenceFocusController.track} で包む。
+ *
+ * @returns 空のコントローラ（未予約の状態）
+ */
+export function createMovedOccurrenceFocusController(): MovedOccurrenceFocusController {
+  let pending: MovedOccurrenceFocusContext | null = null;
+  return {
+    track(params, apply): readonly EventChangeEntry[] {
+      const { occurrence, newStart, viewRootSelector } = params;
+      const viewRoot = focusedOccurrenceViewRoot(occurrence.key, viewRootSelector);
+      const changes = apply();
+      if (viewRoot !== null) {
+        pending = {
+          viewRoot,
+          occurrenceKeys: movedOccurrenceKeys(occurrence.eventId, changes, newStart),
+        };
+      }
+      return changes;
+    },
+    consume(): void {
+      if (pending === null) {
+        return;
+      }
+      const context = pending;
+      pending = null;
+      // 戻すのは、要素の作り直しでフォーカスが失われた場合だけ。要素がそのまま残って
+      // フォーカスを保っている場合（開始が変わらないリサイズ等）は何もする必要がなく、
+      // 利用者側が別の要素へ移したフォーカス（onEventChange で開いたダイアログ等）は奪わない
+      if (!isFocusLost()) {
+        return;
+      }
+      for (const key of context.occurrenceKeys) {
+        const element = findOccurrenceElementByKey(context.viewRoot, key);
+        if (element !== null) {
+          element.focus({ preventScroll: true });
+          return;
+        }
+      }
+    },
+  };
+}
+
+/** {@link createClickSuppression} が返すコントローラ。 */
+export interface ClickSuppression {
+  /**
+   * 次に予定要素へ届く click を 1 回だけ抑制するよう予約する。ドラッグによる変更の確定時と
+   * Escape によるキャンセル時（いずれもボタンを離した直後にブラウザが click を発火し得る
+   * 場面）に、`await` を挟まず同期的に呼ぶ。
+   */
+  arm(): void;
+  /**
+   * 予約されていれば予約を解除して `true` を返す（呼び出し元は click を処理しない）。
+   * 予約がなければ `false` を返す。予定要素などの click ハンドラの先頭で呼ぶ。
+   */
+  consume(): boolean;
+  /**
+   * 予約を解除する。キーボード操作（Enter / Space）を click として扱う直前に呼び、
+   * ポインタ操作に由来する予約がキーボード操作を巻き込まないようにする。
+   */
+  reset(): void;
+  /**
+   * 予約の有効範囲を「予約した操作そのものが発火させる click」に限るための
+   * document リスナーを登録する。主ポインタの `pointerdown`（次のクリックやドラッグの
+   * 始まり）をキャプチャフェーズで受け、予約を解除する。フックのマウント時の
+   * `useEffect` から呼び、戻り値をそのままクリーンアップ関数として返す。
+   *
+   * @returns 登録したリスナーを解除する関数
+   */
+  attach(): () => void;
+}
+
+/**
+ * ドラッグ直後にブラウザが発火する click を 1 回だけ抑制するためのコントローラを作る。
+ *
+ * ドラッグで変更を確定した直後・Escape でキャンセルした直後は、ボタンを離した位置に
+ * 予定要素があるとブラウザが click を発火し、`onEventClick` が意図せず呼ばれてしまう。
+ * {@link ClickSuppression.arm} でその click を 1 回だけ無視するよう予約し、予定要素の
+ * click ハンドラが {@link ClickSuppression.consume} で消費する。
+ *
+ * ボタンを離した位置に予定要素がない場合（別の列へ移動した・空き領域でキャンセルした等）は
+ * click が予定要素へ届かず、予約が消費されないまま残る。残った予約が後続の無関係な操作を
+ * 巻き込まないよう、次の主ポインタの `pointerdown`（{@link ClickSuppression.attach}）と
+ * キーボードによる click 相当の操作（{@link ClickSuppression.reset}）で予約を解除する。
+ *
+ * 4 つのドラッグ系フック（`use-day-drag` / `use-time-grid-drag` / `use-resource-grid-drag` /
+ * `use-timeline-drag`）が `useRef(createClickSuppression())` で 1 つ保持する。
+ *
+ * @returns 未予約の状態のコントローラ
+ */
+export function createClickSuppression(): ClickSuppression {
+  let armed = false;
+  const reset = (): void => {
+    armed = false;
+  };
+  // click は主ポインタに対してのみ発火するため、主ポインタでない `pointerdown`
+  // （2 本目以降の指）では予約を解除しない（`isPrimary` を持たない MouseEvent は
+  // 主ポインタとして扱う。{@link isNonPrimaryPointer}）
+  const handlePointerDown = (event: Event): void => {
+    if (isNonPrimaryPointer(event)) {
+      return;
+    }
+    reset();
+  };
+  return {
+    arm(): void {
+      armed = true;
+    },
+    consume(): boolean {
+      if (!armed) {
+        return false;
+      }
+      armed = false;
+      return true;
+    },
+    reset,
+    attach(): () => void {
+      document.addEventListener('pointerdown', handlePointerDown, true);
+      return () => {
+        document.removeEventListener('pointerdown', handlePointerDown, true);
+      };
+    },
+  };
+}
+
+/**
+ * 1 回のドラッグセッション専用の、ストアのドラッグプレビュー（`state.dragPreview`）の
+ * 書き込み口。{@link createDragPreviewWriter} で作る。
+ */
+export interface DragPreviewWriter {
+  /**
+   * プレビューを設定する。以後、このセッションがストアのプレビューの持ち主になる
+   * （それまで別のセッションが持ち主だった場合は、持ち主が入れ替わる）。
+   */
+  set(preview: DragPreview): void;
+  /**
+   * このセッションがプレビューの持ち主である場合に限り、プレビューを消す。
+   * 一度もプレビューを設定していない場合や、後から始まった別のセッションが
+   * プレビューを設定した後は何もしない。何度呼んでもよい。
+   */
+  clear(): void;
+}
+
+/**
+ * カレンダー（`CalendarApi`）ごとの、現在のドラッグプレビューの持ち主。
+ * ストアのプレビューは 1 つしかなく、複数のフック（週/日ビューの時間グリッドと終日行、
+ * 外部ドラッグ等）が同じストアへ書き込むため、「最後に設定したセッション」をここで
+ * 記録して {@link DragPreviewWriter.clear} の判定に使う。
+ */
+const dragPreviewOwners = new WeakMap<CalendarApi, DragPreviewWriter>();
+
+/**
+ * 1 回のドラッグセッション専用のプレビュー書き込み口を作る。
+ *
+ * ドラッグ系フックはプレビューを `api.setDragPreview` で直接操作せず、セッションごとに
+ * この書き込み口を 1 つ作り、設定（pointermove）も解除（確定・キャンセル・アンマウント）も
+ * 必ずこれを経由する。解除は「自分が設定したプレビュー」だけを対象にするため、
+ * 次のいずれの場面でも、無関係なセッションのプレビューを消さない:
+ *
+ * - 非同期の確定処理（`onBeforeEventChange` / `resolveRecurringScope` の解決待ち）の
+ *   完了時に、その間に始まった別のドラッグのプレビューが表示されている
+ * - ドラッグしていないフックがアンマウントされる
+ * - プレビューを設定しない経路（キーボード操作・クリック作成）の確定処理が完了する
+ *
+ * 5 つのドラッグ系フック（`use-day-drag` / `use-time-grid-drag` / `use-resource-grid-drag` /
+ * `use-timeline-drag` / `use-external-drag`）が共通で使う。
+ *
+ * @param api - プレビューを書き込むカレンダーの `CalendarApi`（セッション開始時点のもの）
+ * @returns まだ何も設定していない状態の書き込み口
+ */
+export function createDragPreviewWriter(api: CalendarApi): DragPreviewWriter {
+  const writer: DragPreviewWriter = {
+    set(preview: DragPreview): void {
+      dragPreviewOwners.set(api, writer);
+      api.setDragPreview(preview);
+    },
+    clear(): void {
+      if (dragPreviewOwners.get(api) !== writer) {
+        return;
+      }
+      dragPreviewOwners.delete(api);
+      api.setDragPreview(null);
+    },
+  };
+  return writer;
 }

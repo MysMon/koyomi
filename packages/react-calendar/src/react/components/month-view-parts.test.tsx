@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { DateRange } from '../../core/types';
+import type { DateRange, EventSegment, MonthWeek } from '../../core/types';
 import {
   formatOccurrenceRangeLabel,
   formatTimeLabel,
   percentOfSlotRange,
+  weekDraggingOccurrenceKey,
   withEventColorStyle,
   withMonthLanesStyle,
   withTimegridHoursStyle,
@@ -122,5 +123,53 @@ describe('month-view-parts', () => {
     it('表示時間帯を制限すると、その時間数（分差 / 60）になる', () => {
       expect(withTimegridHoursStyle(480, 1200)).toEqual({ '--koyomi-timegrid-hours': '12' });
     });
+  });
+});
+
+describe('weekDraggingOccurrenceKey', () => {
+  /** 指定キーのオカレンスを持つセグメントを作る。 */
+  function segment(key: string, hidden = false): EventSegment {
+    const start = new Date('2026-07-14T01:00:00Z');
+    const end = new Date('2026-07-14T02:00:00Z');
+    return {
+      occurrence: {
+        key,
+        eventId: key,
+        event: { id: key, title: key, start, end },
+        start,
+        end,
+        allDay: false,
+        isRecurring: false,
+        originalStart: start,
+      },
+      startCol: 2,
+      span: 1,
+      lane: 0,
+      continuesBefore: false,
+      continuesAfter: false,
+      hidden,
+    };
+  }
+
+  /** 指定セグメントを持つ週を作る（日セルはこの判定に使わないため空にする）。 */
+  function week(segments: readonly EventSegment[]): MonthWeek {
+    return { days: [], segments, laneCount: 1, weekNumber: null };
+  }
+
+  it('ドラッグ中のオカレンスのセグメントが週内にあれば、そのキーを返す', () => {
+    expect(weekDraggingOccurrenceKey(week([segment('a'), segment('b')]), 'b')).toBe('b');
+  });
+
+  it('週内に該当するセグメントがなければ null を返す', () => {
+    expect(weekDraggingOccurrenceKey(week([segment('a')]), 'b')).toBeNull();
+    expect(weekDraggingOccurrenceKey(week([]), 'b')).toBeNull();
+  });
+
+  it('ドラッグ中でない（キーが null）なら null を返す', () => {
+    expect(weekDraggingOccurrenceKey(week([segment('a')]), null)).toBeNull();
+  });
+
+  it('該当するセグメントが「+N 件」に集約されて非表示の場合は null を返す', () => {
+    expect(weekDraggingOccurrenceKey(week([segment('a', true)]), 'a')).toBeNull();
   });
 });

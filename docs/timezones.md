@@ -313,7 +313,7 @@ console.log(parseDateValue('2026-07-01T10:00', 'Asia/Tokyo', false).toISOString(
 ### 存在しない時刻・曖昧な時刻の解決規則（DST）
 
 `fromWallClock`（および内部的にこれを使う `parseDateValue` のオフセットなし文字列解釈、
-`startOfDayInZone`、`dateFromKey`、`addMinutesInZone`）に、DST の切り替えにより
+`startOfDayInZone`、`dateFromKey`、`addMinutesInZone`、`addDaysInZone`、`addMonthsInZone`）に、DST の切り替えにより
 「存在しない現地時刻」（例: 春に時計が 2:00 → 3:00 へ進むゾーンでの 2:30）や
 「二重に存在する現地時刻」（例: 秋に時計が戻るゾーンでの、切り替え前後どちらにも
 現れる時刻）を渡した場合、次の規則で解決されます。

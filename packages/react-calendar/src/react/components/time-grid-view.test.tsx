@@ -898,6 +898,67 @@ describe('TimeGridView - A キーによる終日 ⇔ 時間指定の変換', () 
   });
 });
 
+describe('TimeGridView - 予定を動かした後のフォーカス', () => {
+  /** `selector` に一致する最初の要素を返す（なければ失敗させる）。 */
+  function elementOf(container: HTMLElement, selector: string): HTMLElement {
+    const element = container.querySelector<HTMLElement>(selector);
+    if (element === null) {
+      throw new Error(`要素が見つかりません: ${selector}`);
+    }
+    return element;
+  }
+
+  it('終日行の帯を矢印キーで隣の日へ動かした後も、動かした帯にフォーカスが残る', () => {
+    const events: CalendarEvent[] = [
+      { id: 'allday', title: '休暇', start: '2026-07-15', end: '2026-07-16', allDay: true },
+    ];
+    const { container } = render(<Harness initialView="week" events={events} />);
+    const band = elementOf(container, '[data-koyomi="allday-event"]');
+    band.focus();
+
+    act(() => {
+      fireEvent.keyDown(band, { key: 'ArrowRight' });
+    });
+
+    const moved = elementOf(container, '[data-koyomi="allday-event"]');
+    // 東京の 7/16 0:00
+    expect(moved.getAttribute('data-koyomi-occurrence')).toBe('allday@2026-07-15T15:00:00.000Z');
+    expect(document.activeElement).toBe(moved);
+  });
+
+  it('時間指定の予定を A キーで終日に変換した後は、終日行の帯にフォーカスが移る', () => {
+    const events: CalendarEvent[] = [
+      { id: 'timed', title: '会議', start: '2026-07-15T10:00', end: '2026-07-15T11:00' },
+    ];
+    const { container } = render(<Harness initialView="week" events={events} />);
+    const eventEl = elementOf(container, '[data-koyomi="timegrid-event"]');
+    eventEl.focus();
+
+    act(() => {
+      fireEvent.keyDown(eventEl, { key: 'a' });
+    });
+
+    expect(document.activeElement).toBe(elementOf(container, '[data-koyomi="allday-event"]'));
+  });
+
+  it('終日の帯を A キーで時間指定に変換した後は、時間グリッドの予定にフォーカスが移る', () => {
+    const events: CalendarEvent[] = [
+      { id: 'allday', title: '休暇', start: '2026-07-15', end: '2026-07-16', allDay: true },
+    ];
+    const { container } = render(
+      <Harness initialView="week" events={events} slotMinTime="08:00" />,
+    );
+    const band = elementOf(container, '[data-koyomi="allday-event"]');
+    band.focus();
+
+    act(() => {
+      fireEvent.keyDown(band, { key: 'a' });
+    });
+
+    expect(document.activeElement).toBe(elementOf(container, '[data-koyomi="timegrid-event"]'));
+  });
+});
+
 describe('TimeGridView - showWeekNumbers（週番号）', () => {
   it('省略時（既定 false）は data-koyomi-week-number 属性が付かない', () => {
     const { container } = render(<Harness initialView="week" />);
@@ -1075,7 +1136,7 @@ describe('TimeGridView - 初期スクロール位置（initialScrollTime）・�
     expect(getBody(container).scrollTop).toBe(0);
   });
 
-  it('initialScrollTime 指定時にマウント時 1 回だけ scrollTop が設定される', () => {
+  it('initialScrollTime 指定時、グリッドが表示された時点で 1 回だけ scrollTop が設定される', () => {
     const { container } = render(
       <Harness initialView="day" viewProps={{ initialScrollTime: '09:00' }} />,
     );
@@ -1130,6 +1191,60 @@ describe('TimeGridView - 初期スクロール位置（initialScrollTime）・�
       <Harness initialView="day" viewProps={{ initialScrollTime: '09:00' }} />,
     );
     expect(getBody(remounted).scrollTop).toBe((540 / 1440) * 2000);
+  });
+
+  it('別のビューの間もマウントされ続けている場合、週/日ビューへ切り替えてグリッドが表示された時点で initialScrollTime が適用される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness initialView="month" sink={sink} viewProps={{ initialScrollTime: '09:00' }} />,
+    );
+    expect(container.querySelector('[data-koyomi="timegrid-body"]')).toBeNull();
+
+    act(() => {
+      sink.current?.api.setView('week');
+    });
+    expect(getBody(container).scrollTop).toBe((540 / 1440) * 2000);
+  });
+
+  it('グリッドが非表示になってから再び表示されるたびに initialScrollTime が適用し直される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness initialView="week" sink={sink} viewProps={{ initialScrollTime: '09:00' }} />,
+    );
+    getBody(container).scrollTop = 999;
+
+    act(() => {
+      sink.current?.api.setView('month');
+    });
+    act(() => {
+      sink.current?.api.setView('week');
+    });
+    expect(getBody(container).scrollTop).toBe((540 / 1440) * 2000);
+  });
+
+  it('グリッドが表示されたままの更新（日付移動・週/日の切り替え・イベント更新）では initialScrollTime を適用し直さない', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness initialView="week" sink={sink} viewProps={{ initialScrollTime: '09:00' }} />,
+    );
+    const body = getBody(container);
+    body.scrollTop = 999; // 利用者がスクロールした位置
+
+    act(() => {
+      sink.current?.api.next();
+    });
+    act(() => {
+      sink.current?.api.setView('day');
+    });
+    act(() => {
+      sink.current?.api.createEvent({
+        title: '会議',
+        start: '2026-07-22T10:00',
+        end: '2026-07-22T11:00',
+      });
+    });
+    expect(getBody(container)).toBe(body);
+    expect(body.scrollTop).toBe(999);
   });
 });
 
@@ -1498,5 +1613,118 @@ describe('TimeGridView - 終日行のあふれ（allDayMaxEvents）', () => {
     expect(container.querySelectorAll('[data-koyomi="allday-event"]')).toHaveLength(2);
     const overflowButton = container.querySelector('[data-koyomi="allday-overflow"]');
     expect(overflowButton?.textContent).toBe('+1 件');
+  });
+});
+
+/** `renderEvent` で場所（`event.location`）だけを描画するレンダラー（参照を固定する）。 */
+function renderLocation(item: { occurrence: EventOccurrence }): ReactElement {
+  return <span data-testid="loc">{item.occurrence.event.location}</span>;
+}
+
+describe('TimeGridView - イベント更新の反映', () => {
+  const events: readonly CalendarEvent[] = [
+    {
+      id: 'e1',
+      title: '会議',
+      start: '2026-07-15T10:00',
+      end: '2026-07-15T11:00',
+      location: '会議室A',
+    },
+  ];
+
+  it.each(['week', 'day'] as const)(
+    '%s ビュー: 表示位置に関係しないフィールド（location）だけを更新しても renderEvent の内容が更新される',
+    (view) => {
+      const sink: { current: UseCalendarResult | null } = { current: null };
+      const { container } = render(
+        <Harness
+          initialView={view}
+          events={events}
+          sink={sink}
+          viewProps={{ renderEvent: renderLocation }}
+        />,
+      );
+      expect(container.querySelector('[data-testid="loc"]')?.textContent).toBe('会議室A');
+      act(() => {
+        sink.current?.api.updateEvent('e1', { location: '会議室B' });
+      });
+      expect(container.querySelector('[data-testid="loc"]')?.textContent).toBe('会議室B');
+    },
+  );
+
+  it.each(['week', 'day'] as const)(
+    '%s ビュー: extendedProps だけを更新した後のクリックでは、onEventClick に更新後のイベントが渡る',
+    (view) => {
+      const sink: { current: UseCalendarResult | null } = { current: null };
+      const onEventClick = vi.fn<(occurrence: EventOccurrence) => void>();
+      const { container } = render(
+        <Harness initialView={view} events={events} sink={sink} callbacks={{ onEventClick }} />,
+      );
+      act(() => {
+        sink.current?.api.updateEvent('e1', { extendedProps: { status: 'done' } });
+      });
+      const eventEl = container.querySelector('[data-koyomi="timegrid-event"]');
+      expect(eventEl).not.toBeNull();
+      if (eventEl !== null) {
+        fireEvent.click(eventEl);
+      }
+      expect(onEventClick).toHaveBeenCalledTimes(1);
+      expect(onEventClick.mock.calls[0]?.[0].event.extendedProps).toEqual({ status: 'done' });
+    },
+  );
+
+  it('終日の帯も、title 以外のフィールドだけの更新で renderAllDayEvent の内容が更新される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const allDayEvents: readonly CalendarEvent[] = [
+      { id: 'a1', title: '出張', start: '2026-07-15', allDay: true, location: '大阪' },
+    ];
+    const { container } = render(
+      <Harness
+        initialView="week"
+        events={allDayEvents}
+        sink={sink}
+        viewProps={{ renderAllDayEvent: renderLocation }}
+      />,
+    );
+    expect(container.querySelector('[data-testid="loc"]')?.textContent).toBe('大阪');
+    act(() => {
+      sink.current?.api.updateEvent('a1', { location: '福岡' });
+    });
+    expect(container.querySelector('[data-testid="loc"]')?.textContent).toBe('福岡');
+  });
+
+  it('単発イベントに rrule を付けた後のキーボード移動では、resolveRecurringScope が呼ばれ、選んだスコープだけが変更される', async () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const resolveRecurringScope = vi.fn<
+      NonNullable<CalendarInteractionCallbacks['resolveRecurringScope']>
+    >(async () => 'this');
+    const { container } = render(
+      <Harness
+        initialView="week"
+        events={events}
+        sink={sink}
+        callbacks={{ resolveRecurringScope }}
+      />,
+    );
+    act(() => {
+      sink.current?.api.updateEvent('e1', { rrule: 'FREQ=DAILY;COUNT=3' });
+    });
+    expect(container.querySelectorAll('[data-koyomi="timegrid-event"]')).toHaveLength(3);
+
+    const first = container.querySelector('[data-koyomi-occurrence="e1@2026-07-15T01:00:00.000Z"]');
+    expect(first).not.toBeNull();
+    await act(async () => {
+      if (first !== null) {
+        fireEvent.keyDown(first, { key: 'ArrowDown' });
+      }
+      // resolveRecurringScope（非同期）の解決と、その後の更新を待つ
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(resolveRecurringScope).toHaveBeenCalledTimes(1);
+    expect(resolveRecurringScope.mock.calls[0]?.[0].isRecurring).toBe(true);
+    // 'this' を選んだので、シリーズ本体（マスター）の開始時刻は変わらない
+    const master = sink.current?.state.events.find((event) => event.id === 'e1');
+    expect(master?.start).toBe('2026-07-15T10:00');
   });
 });

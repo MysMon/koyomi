@@ -13,7 +13,7 @@ import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { createEventHistory } from '../core/history';
 import type { EventChangeEntry } from '../core/types';
 import type { UseCalendarResult } from './types';
-import { isIgnoredTarget } from './use-calendar-shortcuts';
+import { isIgnoredKeyboardEvent } from './use-calendar-shortcuts';
 
 /** `useCalendarHistory` のオプション。 */
 export interface UseCalendarHistoryOptions {
@@ -51,8 +51,10 @@ export interface UseCalendarHistoryResult {
    */
   redo(): boolean;
   /**
-   * 1 操作分の変更を履歴に積む。`onEventChange` / `onEventDelete` 内、または
-   * `api.createEvent` / `updateEvent` / `deleteEvent` の戻り値を得た直後に呼ぶ。
+   * 1 操作分の変更を履歴に積む。`onEventChange` / `onEventCreate` / `onEventDelete` の
+   * `changes`、または `api.updateEvent` / `api.deleteEvent` の戻り値をそのまま渡す。
+   * `api.createEvent` の戻り値は作成されたイベントそのものなので、
+   * `[{ after: created }]` の形にして渡す。
    */
   push(changes: readonly EventChangeEntry[]): void;
   /** 履歴を空にする。 */
@@ -129,7 +131,7 @@ export function useCalendarHistory(options: UseCalendarHistoryOptions): UseCalen
     }
 
     function handleKeyDown(event: KeyboardEvent): void {
-      if (event.defaultPrevented || isIgnoredTarget(event.target)) {
+      if (event.defaultPrevented || isIgnoredKeyboardEvent(event)) {
         return;
       }
       if (isUndoShortcut(event)) {

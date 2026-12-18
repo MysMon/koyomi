@@ -7,23 +7,28 @@
  * （announcer は `calendar.api` / `calendar.state` のみを参照するため、
  * `useCalendar` 経由の購読は不要）。
  */
-import { act, renderHook } from '@testing-library/react';
+import { act, fireEvent, render, renderHook } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { renderToString } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { createCalendar } from '../core/calendar';
 import type {
+  CalendarApi,
   CalendarEvent,
   CalendarRangeChangeInfo,
   CalendarResource,
   CalendarViewType,
   EventOccurrence,
 } from '../core/types';
+import { CalendarView } from './components/calendar-view';
 import { formatViewTitle } from './components/format';
+import { CalendarProvider } from './context';
+import { createDefaultEvent } from './drag-common';
 import type { MessageCatalogOverrides } from './locales/types';
-import type { OperationRejection, RangeSelection } from './types';
+import type { CalendarInteractionCallbacks, OperationRejection, RangeSelection } from './types';
+import { useCalendar } from './use-calendar';
 import type { UseCalendarAnnouncerOptions } from './use-calendar-announcer';
-import { useCalendarAnnouncer } from './use-calendar-announcer';
+import { classifyEventChangeVerb, useCalendarAnnouncer } from './use-calendar-announcer';
 
 /** announce の連続通知対策が付与する不可視トークン（U+2060 WORD JOINER）。 */
 const REPEAT_TOKEN_FOR_TEST = '⁠';
@@ -53,6 +58,95 @@ function makeOccurrence(overrides: Partial<EventOccurrence> = {}): EventOccurren
     ...overrides,
   };
 }
+
+describe('classifyEventChangeVerb', () => {
+  /** `occurrence` を `newRange` へ変更した `EventChange` の種別を判定する。 */
+  function verbOf(
+    occurrence: EventOccurrence,
+    newRange: { start: string; end: string },
+    allDay: boolean = occurrence.allDay,
+  ): string {
+    return classifyEventChangeVerb(occurrence, {
+      occurrence,
+      newRange: { start: new Date(newRange.start), end: new Date(newRange.end) },
+      allDay,
+      scope: null,
+      changes: [],
+    });
+  }
+
+  /** ニューヨーク表示の終日オカレンス（`start`〜`end` は表示 TZ の 0:00 同士）。 */
+  function allDayOccurrence(start: string, end: string): EventOccurrence {
+    return makeOccurrence({ allDay: true, start: new Date(start), end: new Date(end) });
+  }
+
+  it('長さが変わらない時間指定の変更は moved になる', () => {
+    expect(
+      verbOf(makeOccurrence(), { start: '2026-07-16T03:00:00Z', end: '2026-07-16T04:00:00Z' }),
+    ).toBe('moved');
+  });
+
+  it('長さが変わる時間指定の変更は resized になる', () => {
+    expect(
+      verbOf(makeOccurrence(), { start: '2026-07-15T01:00:00Z', end: '2026-07-15T03:00:00Z' }),
+    ).toBe('resized');
+  });
+
+  it('時間指定から終日への変更は convertedToAllDay、終日から時間指定への変更は convertedToTimed になる', () => {
+    expect(
+      verbOf(
+        makeOccurrence(),
+        { start: '2026-07-14T15:00:00Z', end: '2026-07-15T15:00:00Z' },
+        true,
+      ),
+    ).toBe('convertedToAllDay');
+    expect(
+      verbOf(
+        makeOccurrence({ allDay: true }),
+        { start: '2026-07-15T01:00:00Z', end: '2026-07-15T02:00:00Z' },
+        false,
+      ),
+    ).toBe('convertedToTimed');
+  });
+
+  describe('終日予定と DST の切替日（表示タイムゾーンはニューヨーク）', () => {
+    // 2026-03-08 は夏時間の開始日（23 時間の日）、2026-11-01 は終了日（25 時間の日）
+    it.each([
+      [
+        '夏時間の開始日への移動（24 時間 → 23 時間）',
+        allDayOccurrence('2026-03-07T05:00:00Z', '2026-03-08T05:00:00Z'),
+        { start: '2026-03-08T05:00:00Z', end: '2026-03-09T04:00:00Z' },
+      ],
+      [
+        '夏時間の開始日からの移動（23 時間 → 24 時間）',
+        allDayOccurrence('2026-03-08T05:00:00Z', '2026-03-09T04:00:00Z'),
+        { start: '2026-03-09T04:00:00Z', end: '2026-03-10T04:00:00Z' },
+      ],
+      [
+        '夏時間の終了日への移動（24 時間 → 25 時間）',
+        allDayOccurrence('2026-10-31T04:00:00Z', '2026-11-01T04:00:00Z'),
+        { start: '2026-11-01T04:00:00Z', end: '2026-11-02T05:00:00Z' },
+      ],
+    ])('日数が変わらない%sは moved になる', (_label, occurrence, newRange) => {
+      expect(verbOf(occurrence, newRange)).toBe('moved');
+    });
+
+    it.each([
+      [
+        '1 日から、夏時間の開始日を含む 2 日（47 時間）への変更',
+        allDayOccurrence('2026-03-07T05:00:00Z', '2026-03-08T05:00:00Z'),
+        { start: '2026-03-07T05:00:00Z', end: '2026-03-09T04:00:00Z' },
+      ],
+      [
+        '夏時間の終了日を含む 2 日（49 時間）から 1 日への変更',
+        allDayOccurrence('2026-10-31T04:00:00Z', '2026-11-02T05:00:00Z'),
+        { start: '2026-10-31T04:00:00Z', end: '2026-11-01T04:00:00Z' },
+      ],
+    ])('日数が変わる%sは resized になる', (_label, occurrence, newRange) => {
+      expect(verbOf(occurrence, newRange)).toBe('resized');
+    });
+  });
+});
 
 describe('useCalendarAnnouncer', () => {
   describe('liveRegionProps / message の初期値', () => {
@@ -388,185 +482,233 @@ describe('useCalendarAnnouncer', () => {
     });
   });
 
-  describe('wrapCallbacks - onSelectRange（既定即時作成）', () => {
-    it('callbacks.onSelectRange が指定済みの場合、それが呼ばれるだけで createEvent も announce も発生しない', () => {
+  describe('wrapCallbacks - onSelectRange', () => {
+    it('callbacks.onSelectRange が指定済みの場合、その関数をそのまま返す（作成の確定はアプリ側が担う）', () => {
       const calendar = makeCalendar();
       const onSelectRange = vi.fn();
       const { result } = renderHook(() => useCalendarAnnouncer({ calendar }));
+
       const wrapped = result.current.wrapCallbacks({ onSelectRange });
-      const selection = {
-        range: {
-          start: new Date('2026-07-16T01:00:00Z'),
-          end: new Date('2026-07-16T02:00:00Z'),
-        },
-        allDay: false,
-      };
 
-      act(() => {
-        wrapped.onSelectRange?.(selection);
-      });
-
-      expect(onSelectRange).toHaveBeenCalledWith(selection);
-      expect(calendar.api.getEvents()).toHaveLength(0);
-      expect(result.current.message).toBe('');
+      expect(wrapped.onSelectRange).toBe(onSelectRange);
     });
 
-    it('callbacks.onSelectRange が未指定の場合、既定即時作成を代行し「作成しました」で announce する', () => {
+    it('callbacks.onSelectRange が未指定の場合、onSelectRange を定義しない（ビューの既定即時作成に任せる）', () => {
       const calendar = makeCalendar();
       const { result } = renderHook(() => useCalendarAnnouncer({ calendar }));
-      const wrapped = result.current.wrapCallbacks({});
 
+      expect(result.current.wrapCallbacks({}).onSelectRange).toBeUndefined();
+      expect(result.current.wrapCallbacks().onSelectRange).toBeUndefined();
+    });
+  });
+
+  describe('wrapCallbacks - onEventCreate（既定即時作成の通知）', () => {
+    const TIMED_SELECTION: RangeSelection = {
+      range: {
+        start: new Date('2026-07-16T01:00:00Z'), // 東京 10:00
+        end: new Date('2026-07-16T02:00:00Z'), // 東京 11:00
+      },
+      allDay: false,
+    };
+
+    /** ビューの既定即時作成と同じ手順（`createDefaultEvent`）で予定を作成する。 */
+    function createByDefault(
+      calendar: UseCalendarAnnouncerOptions['calendar'],
+      wrapped: CalendarInteractionCallbacks,
+      selection: RangeSelection,
+      title?: string,
+    ): void {
       act(() => {
-        wrapped.onSelectRange?.({
-          range: {
-            start: new Date('2026-07-16T01:00:00Z'),
-            end: new Date('2026-07-16T02:00:00Z'),
-          },
-          allDay: false,
-        });
+        createDefaultEvent(calendar.api, selection, title, wrapped);
       });
+    }
 
-      const events = calendar.api.getEvents();
-      expect(events).toHaveLength(1);
-      expect(events[0]).toMatchObject({
-        title: '(タイトルなし)',
-        start: new Date('2026-07-16T01:00:00Z'),
-        end: new Date('2026-07-16T02:00:00Z'),
-      });
-      expect(events[0]?.resourceId).toBeUndefined();
+    it('既定即時作成が確定すると「作成しました」で announce する', () => {
+      const calendar = makeCalendar();
+      const { result } = renderHook(() => useCalendarAnnouncer({ calendar }));
+
+      createByDefault(calendar, result.current.wrapCallbacks({}), TIMED_SELECTION);
+
+      expect(calendar.api.getEvents()).toHaveLength(1);
       expect(result.current.message).toBe('(タイトルなし) を 7月16日 10:00〜11:00 に作成しました');
     });
 
-    it('selection.resourceId が null のときは createEvent に resourceId キー自体を渡さない', () => {
+    it('作成された予定のタイトル（ビューが解決した文言）を通知に使う', () => {
       const calendar = makeCalendar();
       const { result } = renderHook(() => useCalendarAnnouncer({ calendar }));
-      const wrapped = result.current.wrapCallbacks({});
 
-      act(() => {
-        wrapped.onSelectRange?.({
-          range: {
-            start: new Date('2026-07-16T01:00:00Z'),
-            end: new Date('2026-07-16T02:00:00Z'),
-          },
-          allDay: false,
-          resourceId: null,
-        });
+      createByDefault(calendar, result.current.wrapCallbacks({}), TIMED_SELECTION, '新しい予定');
+
+      expect(result.current.message).toBe('新しい予定 を 7月16日 10:00〜11:00 に作成しました');
+    });
+
+    it('selection.resourceId が null のときは未割り当てのラベルを添えて announce する', () => {
+      const calendar = makeCalendar();
+      const { result } = renderHook(() => useCalendarAnnouncer({ calendar }));
+
+      createByDefault(calendar, result.current.wrapCallbacks({}), {
+        ...TIMED_SELECTION,
+        resourceId: null,
       });
 
-      const events = calendar.api.getEvents();
-      expect(events[0]?.resourceId).toBeUndefined();
       expect(result.current.message).toContain('（未割り当て）');
     });
 
-    it('selection.resourceId が文字列のときは createEvent に resourceId を渡し、リソース名で announce する', () => {
+    it('selection.resourceId が文字列のときはリソース名を添えて announce する', () => {
       const resources: CalendarResource[] = [{ id: 'r1', title: '会議室A' }];
       const calendar = makeCalendar({ resources });
       const { result } = renderHook(() => useCalendarAnnouncer({ calendar }));
-      const wrapped = result.current.wrapCallbacks({});
 
-      act(() => {
-        wrapped.onSelectRange?.({
-          range: {
-            start: new Date('2026-07-16T01:00:00Z'),
-            end: new Date('2026-07-16T02:00:00Z'),
-          },
-          allDay: false,
-          resourceId: 'r1',
-        });
+      createByDefault(calendar, result.current.wrapCallbacks({}), {
+        ...TIMED_SELECTION,
+        resourceId: 'r1',
       });
 
-      const events = calendar.api.getEvents();
-      expect(events[0]?.resourceId).toBe('r1');
       expect(result.current.message).toContain('（会議室A）');
     });
 
-    it('allDay: true の選択では作成イベントにも allDay: true を付与する', () => {
+    it('終日の選択は日付だけのラベルで announce する', () => {
       const calendar = makeCalendar();
       const { result } = renderHook(() => useCalendarAnnouncer({ calendar }));
-      const wrapped = result.current.wrapCallbacks({});
 
-      act(() => {
-        wrapped.onSelectRange?.({
-          range: {
-            start: new Date('2026-07-16T01:00:00Z'),
-            end: new Date('2026-07-16T15:00:00Z'),
-          },
-          allDay: true,
-        });
+      createByDefault(calendar, result.current.wrapCallbacks({}), {
+        range: {
+          start: new Date('2026-07-15T15:00:00Z'), // 東京 7/16 0:00
+          end: new Date('2026-07-16T15:00:00Z'), // 東京 7/17 0:00
+        },
+        allDay: true,
       });
 
-      expect(calendar.api.getEvents()[0]?.allDay).toBe(true);
       expect(result.current.message).toBe('(タイトルなし) を 7月16日 に作成しました');
     });
 
-    it('announce: { eventCreate: false } を渡すと既定即時作成は行われるが announce されない', () => {
+    it('announce: { eventCreate: false } を渡すと announce しない', () => {
       const calendar = makeCalendar();
       const { result } = renderHook(() =>
         useCalendarAnnouncer({ calendar, announce: { eventCreate: false } }),
       );
-      const wrapped = result.current.wrapCallbacks({});
 
-      act(() => {
-        wrapped.onSelectRange?.({
-          range: {
-            start: new Date('2026-07-16T01:00:00Z'),
-            end: new Date('2026-07-16T02:00:00Z'),
-          },
-          allDay: false,
-        });
-      });
+      createByDefault(calendar, result.current.wrapCallbacks({}), TIMED_SELECTION);
 
       expect(calendar.api.getEvents()).toHaveLength(1);
       expect(result.current.message).toBe('');
     });
 
-    it('callbacks.onEventCreate が指定されている場合、既定即時作成の代行後に作成イベント・changes・selection 付きで呼ばれる', () => {
+    it('callbacks.onEventCreate が指定されている場合、作成イベント・changes・selection 付きで呼んでから announce する', () => {
       const calendar = makeCalendar();
-      const onEventCreate = vi.fn();
+      const messagesAtCall: string[] = [];
       const { result } = renderHook(() => useCalendarAnnouncer({ calendar }));
-      const wrapped = result.current.wrapCallbacks({ onEventCreate });
-      const selection = {
-        range: {
-          start: new Date('2026-07-16T01:00:00Z'),
-          end: new Date('2026-07-16T02:00:00Z'),
-        },
-        allDay: false,
-      };
-
-      act(() => {
-        wrapped.onSelectRange?.(selection);
+      const onEventCreate = vi.fn(() => {
+        messagesAtCall.push(result.current.message);
       });
 
+      createByDefault(calendar, result.current.wrapCallbacks({ onEventCreate }), TIMED_SELECTION);
+
       const events = calendar.api.getEvents();
-      expect(events).toHaveLength(1);
       expect(onEventCreate).toHaveBeenCalledWith({
         event: events[0],
         changes: [{ after: events[0], index: 0 }],
-        selection,
+        selection: TIMED_SELECTION,
       });
+      expect(messagesAtCall).toEqual(['']);
+      expect(result.current.message).toContain('作成しました');
     });
+  });
 
-    it('callbacks.onSelectRange が指定済みの場合、onEventCreate は呼ばれない（既定即時作成の代行自体が行われないため）', () => {
-      const calendar = makeCalendar();
-      const onSelectRange = vi.fn();
-      const onEventCreate = vi.fn();
-      const { result } = renderHook(() => useCalendarAnnouncer({ calendar }));
-      const wrapped = result.current.wrapCallbacks({ onSelectRange, onEventCreate });
-      const selection = {
-        range: {
-          start: new Date('2026-07-16T01:00:00Z'),
-          end: new Date('2026-07-16T02:00:00Z'),
-        },
-        allDay: false,
-      };
+  describe('wrapCallbacks を渡した CalendarView でのキーボード作成', () => {
+    const NOW = new Date('2026-07-15T01:00:00Z'); // 東京 7/15 10:00
+    const NO_EVENTS: readonly CalendarEvent[] = [];
+    const RESOURCES: readonly CalendarResource[] = [{ id: 'r1', title: '会議室A' }];
 
-      act(() => {
-        wrapped.onSelectRange?.(selection);
+    /** announcer の `wrapCallbacks()` を `CalendarProvider` に渡したカレンダー。 */
+    function AnnouncedCalendar(props: {
+      view: CalendarViewType;
+      apiRef: { current: CalendarApi | null };
+      messages?: MessageCatalogOverrides;
+    }): ReactElement {
+      const calendar = useCalendar({
+        timeZone: 'Asia/Tokyo',
+        now: () => NOW,
+        initialDate: NOW,
+        initialView: props.view,
+        events: NO_EVENTS,
+        resources: RESOURCES,
       });
+      props.apiRef.current = calendar.api;
+      const announcer = useCalendarAnnouncer({ calendar });
+      return (
+        <div>
+          <div data-testid="live" {...announcer.liveRegionProps}>
+            {announcer.message}
+          </div>
+          <CalendarProvider
+            value={calendar}
+            callbacks={announcer.wrapCallbacks()}
+            {...(props.messages !== undefined ? { messages: props.messages } : {})}
+          >
+            <CalendarView />
+          </CalendarProvider>
+        </div>
+      );
+    }
 
-      expect(onSelectRange).toHaveBeenCalledWith(selection);
-      expect(onEventCreate).not.toHaveBeenCalled();
-      expect(calendar.api.getEvents()).toHaveLength(0);
+    /** `selector` の要素にフォーカスして Enter を押し、作成された予定を返す。 */
+    function createWithEnter(
+      container: HTMLElement,
+      selector: string,
+      apiRef: { current: CalendarApi | null },
+    ): CalendarEvent {
+      const target = container.querySelector(selector);
+      if (!(target instanceof HTMLElement)) {
+        throw new Error(`作成対象が見つかりません: ${selector}`);
+      }
+      act(() => target.focus());
+      fireEvent.keyDown(target, { key: 'Enter' });
+      const created = apiRef.current?.getEvents()[0];
+      if (created === undefined) {
+        throw new Error('予定が作成されていません');
+      }
+      return created;
+    }
+
+    it.each<[CalendarViewType, string]>([
+      ['week', '[data-koyomi="timegrid-day"][data-koyomi-date="2026-07-15"]'],
+      ['resource', '[data-koyomi="resource-column"]'],
+      ['timeline', '[data-koyomi="timeline-row"]'],
+    ])(
+      '%s ビュー: Enter で作成された予定へフォーカスが移り、作成が通知される',
+      (view, selector) => {
+        const apiRef: { current: CalendarApi | null } = { current: null };
+        const { container, getByTestId } = render(
+          <AnnouncedCalendar view={view} apiRef={apiRef} />,
+        );
+
+        const created = createWithEnter(container, selector, apiRef);
+
+        const focusedKey = document.activeElement?.getAttribute('data-koyomi-occurrence');
+        expect(focusedKey?.startsWith(`${created.id}@`)).toBe(true);
+        expect(getByTestId('live').textContent).toContain('作成しました');
+      },
+    );
+
+    it('作成される予定のタイトルは CalendarProvider の messages.common.untitledEvent になり、通知にも使われる', () => {
+      const apiRef: { current: CalendarApi | null } = { current: null };
+      const { container, getByTestId } = render(
+        <AnnouncedCalendar
+          view="week"
+          apiRef={apiRef}
+          messages={{ common: { untitledEvent: '新しい予定' } }}
+        />,
+      );
+
+      const created = createWithEnter(
+        container,
+        '[data-koyomi="timegrid-day"][data-koyomi-date="2026-07-15"]',
+        apiRef,
+      );
+
+      expect(created.title).toBe('新しい予定');
+      expect(getByTestId('live').textContent).toContain('新しい予定 を');
     });
   });
 
@@ -699,14 +841,14 @@ describe('useCalendarAnnouncer', () => {
       expect(wrapped.onError).toBe(onError);
     });
 
-    it('callbacks 省略時は onEventChange/onEventDelete/onSelectRange/onOperationRejected 以外のキーを持たない', () => {
+    it('callbacks 省略時は onEventChange/onEventCreate/onEventDelete/onOperationRejected 以外のキーを持たない', () => {
       const calendar = makeCalendar();
       const { result } = renderHook(() => useCalendarAnnouncer({ calendar }));
 
       const wrapped = result.current.wrapCallbacks();
 
       expect(Object.keys(wrapped).sort()).toEqual(
-        ['onEventChange', 'onEventDelete', 'onOperationRejected', 'onSelectRange'].sort(),
+        ['onEventChange', 'onEventCreate', 'onEventDelete', 'onOperationRejected'].sort(),
       );
     });
   });
@@ -994,7 +1136,7 @@ describe('useCalendarAnnouncer', () => {
       };
 
       act(() => {
-        wrapped.onSelectRange?.(selection);
+        createDefaultEvent(calendar.api, selection, undefined, wrapped);
       });
 
       expect(eventCreated).toHaveBeenCalledTimes(1);
@@ -1049,27 +1191,6 @@ describe('useCalendarAnnouncer', () => {
 
       expect(viewChanged).toHaveBeenCalledWith(expectedInfo, '2026年7月');
       expect(result.current.message).toBe('カスタム表示切替文言');
-    });
-
-    it('messages.common.untitledEvent を指定すると、既定即時作成のタイトルにも announcer の通知にも反映される', () => {
-      const calendar = makeCalendar();
-      const messages: MessageCatalogOverrides = { common: { untitledEvent: '（無題）' } };
-      const { result } = renderHook(() => useCalendarAnnouncer({ calendar, messages }));
-      const wrapped = result.current.wrapCallbacks({});
-
-      act(() => {
-        wrapped.onSelectRange?.({
-          range: {
-            start: new Date('2026-07-16T01:00:00Z'),
-            end: new Date('2026-07-16T02:00:00Z'),
-          },
-          allDay: false,
-        });
-      });
-
-      const events = calendar.api.getEvents();
-      expect(events[0]?.title).toBe('（無題）');
-      expect(result.current.message).toBe('（無題） を 7月16日 10:00〜11:00 に作成しました');
     });
   });
 

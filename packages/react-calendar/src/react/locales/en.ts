@@ -14,7 +14,8 @@ import type {
   RecurrenceValidationIssue,
   RecurrenceWeekdayOrdinal,
 } from '../../core/recurrence-editor';
-import type { RecurringEditScope, Weekday } from '../../core/types';
+import { getWallClock } from '../../core/timezone';
+import type { RecurringEditScope, TimeZoneId, Weekday } from '../../core/types';
 import type { OperationRejection } from '../types';
 import type { EventChangeVerb, MessageCatalog } from './types';
 
@@ -166,18 +167,25 @@ function describeBaseEn(state: RecurrenceRuleState, interval: number): string {
   }
 }
 
-/** `until` を英語の日付表記（"Jul 5, 2026"）に整形する（UTC 成分を使用）。 */
-function formatUntilDateEn(until: Date): string {
+/**
+ * `until` を英語の日付表記（"Jul 5, 2026"）に整形する。`timeZone` を渡すとその
+ * タイムゾーンの現地日付、省略時は UTC の日付を使う。
+ */
+function formatUntilDateEn(until: Date, timeZone: TimeZoneId | undefined): string {
+  if (timeZone !== undefined) {
+    const wall = getWallClock(until, timeZone);
+    return `${monthAbbrEn(wall.month - 1)} ${wall.day}, ${wall.year}`;
+  }
   return `${monthAbbrEn(until.getUTCMonth())} ${until.getUTCDate()}, ${until.getUTCFullYear()}`;
 }
 
 /** 終了条件の末尾テキスト（" (for 5 occurrences)"・" (until Jul 5, 2026)" 等）。`never` は空文字列。 */
-function describeEndSuffixEn(end: RecurrenceEnd): string {
+function describeEndSuffixEn(end: RecurrenceEnd, timeZone: TimeZoneId | undefined): string {
   if (end.type === 'count') {
     return end.count === 1 ? ' (for 1 occurrence)' : ` (for ${end.count} occurrences)`;
   }
   if (end.type === 'until') {
-    return ` (until ${formatUntilDateEn(end.until)})`;
+    return ` (until ${formatUntilDateEn(end.until, timeZone)})`;
   }
   return '';
 }
@@ -185,13 +193,16 @@ function describeEndSuffixEn(end: RecurrenceEnd): string {
 /**
  * `state` を英語の人間可読な説明文にする。
  *
- * `context`（DTSTART・タイムゾーン）は受け取るが使用しない。`YEARLY` の月日を
- * 含む文言化には曜日・月日名の英訳判断が別途必要になるため、現状は `state` に
- * 保持された情報のみから組み立てる（日本語版との既知の差）。
+ * `context.timeZone` は `until` の日付をそのタイムゾーンの現地日付で整形するために使う。
+ * 曜日・日にち・月日は `state` に保持された情報のみから組み立て、`context.dtstart` からは
+ * 補わない（`YEARLY` は月日を含まない文言になる）。
  */
-function describeRecurrenceRuleEn(state: RecurrenceRuleState): string {
+function describeRecurrenceRuleEn(
+  state: RecurrenceRuleState,
+  context?: { dtstart?: Date; timeZone?: TimeZoneId },
+): string {
   const interval = Number.isInteger(state.interval) && state.interval >= 1 ? state.interval : 1;
-  return `${describeBaseEn(state, interval)}${describeEndSuffixEn(state.end)}`;
+  return `${describeBaseEn(state, interval)}${describeEndSuffixEn(state.end, context?.timeZone)}`;
 }
 
 /** {@link validateRecurrenceRuleState} の検証エラー 1 件の英語文言。 */
@@ -277,6 +288,10 @@ function unsupportedReasonEn(reason: RecurrenceUnsupportedReason): string {
       return 'BYDAY and BYMONTHDAY cannot be specified together for MONTHLY.';
     case 'monthlyByMonthDayMultipleValuesUnsupported':
       return 'Only a single BYMONTHDAY value is supported by the editor for MONTHLY.';
+    case 'monthlyByMonthDayOutOfRange':
+      return 'BYMONTHDAY must be between 1 and 31, or -1 (last day), for MONTHLY.';
+    case 'countOutOfRange':
+      return 'Only a COUNT of 1 or more is supported by the editor.';
     case 'monthlyByDayMultipleTokensUnsupported':
       return 'Only a single weekday in BYDAY is supported by the editor for MONTHLY.';
     case 'monthlyByDayOrdinalRequired':

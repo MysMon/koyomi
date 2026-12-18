@@ -34,6 +34,11 @@ import type { ResourcePreviewSegment } from '../use-resource-grid-drag';
 import { timedTextEventContentContext, titleOnlyEventContentContext } from './event-content';
 import { formatClockRangeLabel, formatDayHeader } from './format';
 import { formatOccurrenceRangeLabel } from './month-view-parts';
+import {
+  sameOccurrenceForRender,
+  sameOccurrencesForRender,
+  sameResourceForRender,
+} from './render-equality';
 
 /** 1 日の分（24:00 = 1440 分）。 */
 export const MINUTES_PER_DAY = 1440;
@@ -208,18 +213,18 @@ export function resourceAllDayContentContext(occurrence: EventOccurrence): Event
   return titleOnlyEventContentContext('allday-event', 'resource', occurrence.event.title);
 }
 
-/** `CalendarResource | null` の、表示に影響する内容が等しいかどうかを比較する。 */
+/**
+ * `CalendarResource | null` の内容が等しいかどうかを比較する
+ * （全フィールドを対象にする。{@link sameResourceForRender}）。
+ */
 export function sameResource(a: CalendarResource | null, b: CalendarResource | null): boolean {
-  if (a === b) {
-    return true;
-  }
-  if (a === null || b === null) {
-    return false;
-  }
-  return a.id === b.id && a.title === b.title && a.color === b.color;
+  return sameResourceForRender(a, b);
 }
 
-/** `PositionedOccurrence` 1 件分の、表示に影響する内容が等しいかどうかを比較する。 */
+/**
+ * `PositionedOccurrence` 1 件分の内容が等しいかどうかを比較する
+ * （オカレンスは {@link sameOccurrenceForRender}、加えて配置情報）。
+ */
 export function samePositionedOccurrence(
   a: PositionedOccurrence,
   b: PositionedOccurrence,
@@ -228,13 +233,7 @@ export function samePositionedOccurrence(
     return true;
   }
   return (
-    a.occurrence.key === b.occurrence.key &&
-    a.occurrence.event.title === b.occurrence.event.title &&
-    a.occurrence.event.color === b.occurrence.event.color &&
-    a.occurrence.event.resourceId === b.occurrence.event.resourceId &&
-    a.occurrence.event.editable === b.occurrence.event.editable &&
-    a.occurrence.start.getTime() === b.occurrence.start.getTime() &&
-    a.occurrence.end.getTime() === b.occurrence.end.getTime() &&
+    sameOccurrenceForRender(a.occurrence, b.occurrence) &&
     a.startMinutes === b.startMinutes &&
     a.endMinutes === b.endMinutes &&
     a.left === b.left &&
@@ -261,19 +260,39 @@ export function samePositionedOccurrences(
   });
 }
 
-/** `EventOccurrence` 1 件分の、表示に影響する内容が等しいかどうかを比較する（終日アイテム用）。 */
+/**
+ * `EventOccurrence` 1 件分の内容が等しいかどうかを比較する（終日アイテム用。
+ * {@link sameOccurrenceForRender}）。
+ */
 export function sameEventOccurrence(a: EventOccurrence, b: EventOccurrence): boolean {
+  return sameOccurrenceForRender(a, b);
+}
+
+/**
+ * `ResourceColumn` 全体の内容が等しいかどうかを比較する。
+ *
+ * 列をそのまま受け取るレンダラー（`renderColumnHeader` / `renderOverflowLabel` /
+ * `overflowButtonProps`）やコールバック（`onAllDayOverflowClick`）が読み取れる
+ * フィールドをすべて対象にする。列を丸ごと渡すコンポーネントの `memo` 比較に使う。
+ */
+export function sameResourceColumn(a: ResourceColumn, b: ResourceColumn): boolean {
   if (a === b) {
     return true;
   }
   return (
     a.key === b.key &&
-    a.event.title === b.event.title &&
-    a.event.color === b.event.color &&
-    a.event.resourceId === b.event.resourceId &&
-    a.event.editable === b.event.editable &&
-    a.start.getTime() === b.start.getTime() &&
-    a.end.getTime() === b.end.getTime()
+    a.dayKey === b.dayKey &&
+    a.dayIndex === b.dayIndex &&
+    a.isToday === b.isToday &&
+    a.date.getTime() === b.date.getTime() &&
+    a.depth === b.depth &&
+    a.hasChildren === b.hasChildren &&
+    a.collapsed === b.collapsed &&
+    a.allDayOverflowCount === b.allDayOverflowCount &&
+    sameResource(a.resource, b.resource) &&
+    samePositionedOccurrences(a.items, b.items) &&
+    sameOccurrencesForRender(a.allDayItems, b.allDayItems) &&
+    sameOccurrencesForRender(a.hiddenAllDayItems, b.hiddenAllDayItems)
   );
 }
 

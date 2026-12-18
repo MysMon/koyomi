@@ -21,7 +21,7 @@
  */
 
 import type { CSSProperties, ReactElement, ReactNode, Ref } from 'react';
-import { memo, useCallback, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef } from 'react';
 import type {
   BusinessHourSlot,
   EventOccurrence,
@@ -33,9 +33,11 @@ import type {
   TimeZoneId,
 } from '../../core/types';
 import { useCalendarContext } from '../context';
+import { eventNotificationSignature } from '../drag-common';
 import type { CommonMessages } from '../locales/types';
 import { scrollContainerToTime } from '../scroll-to-time';
 import type {
+  CalendarInteractionCallbacks,
   EventContentContext,
   EventContentRenderer,
   MonthOverflowButtonProps,
@@ -127,9 +129,13 @@ export interface ResourceViewProps {
     hiddenOccurrences: readonly EventOccurrence[],
   ) => MonthOverflowButtonProps;
   /**
-   * マウント時に一度だけ `scrollToTime` 相当を実行する初期スクロール位置（`'HH:mm'`）。
+   * グリッドが表示された時点で一度だけ `scrollToTime` 相当を実行する初期スクロール位置
+   * （`'HH:mm'`）。マウント時にグリッドが表示されていればマウント時に、リソースが後から
+   * 読み込まれた場合（空状態 → グリッド）や、リソースビュー以外の間もマウントされ続けていて
+   * 後からリソースビューへ切り替わった場合は、グリッドが表示されるたびに適用する。
    * 表示時間帯制限（{@link CalendarOptions.slotMinTime}/{@link CalendarOptions.slotMaxTime}）とは
-   * 独立して機能する。事後に値を変更しても再適用されない（`ref.current.scrollToTime` を使うこと）。
+   * 独立して機能する。グリッドの表示中に値を変更しても再適用されない
+   * （`ref.current.scrollToTime` を使うこと）。
    */
   initialScrollTime?: string;
   /**
@@ -178,16 +184,27 @@ interface ResourceColumnDragHandlers {
  * この差は DOM 構造上の理由による意図的なものなので、`resource-view-parts.tsx` へは
  * 統合していない。
  */
-function useStableResourceDrag(drag: ResourceGridDragHandlers): ResourceColumnDragHandlers {
+function useStableResourceDrag(
+  drag: ResourceGridDragHandlers,
+  callbacks: CalendarInteractionCallbacks | undefined,
+): ResourceColumnDragHandlers {
   const dragRef = useRef(drag);
   dragRef.current = drag;
-  const [stable] = useState<ResourceColumnDragHandlers>(() => ({
-    getColumnProps: (column) => dragRef.current.getColumnProps(column),
-    getEventProps: (item) => dragRef.current.getEventProps(item),
-    getResizeHandleProps: (item, edge) => dragRef.current.getResizeHandleProps(item, edge),
-    getAllDayItemProps: (occurrence) => dragRef.current.getAllDayItemProps(occurrence),
-  }));
-  return stable;
+  // 追加通知系コールバック（`onEventDoubleClick` 等）の指定の有無が変わると、予定要素に付ける
+  // リスナーの集合が変わる。そのときだけラッパーを作り直し、memo 化した子に props を
+  // 組み立て直させる（関数を差し替えただけでは作り直さない。呼び出し時点の関数は
+  // フック側が常に最新のものを使う）。
+  const notificationSignature = eventNotificationSignature(callbacks);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 上記のとおり、ラッパーを作り直す契機としてだけ使う
+  return useMemo<ResourceColumnDragHandlers>(
+    () => ({
+      getColumnProps: (column) => dragRef.current.getColumnProps(column),
+      getEventProps: (item) => dragRef.current.getEventProps(item),
+      getResizeHandleProps: (item, edge) => dragRef.current.getResizeHandleProps(item, edge),
+      getAllDayItemProps: (occurrence) => dragRef.current.getAllDayItemProps(occurrence),
+    }),
+    [notificationSignature],
+  );
 }
 
 /**
@@ -259,7 +276,7 @@ export function ResourceView(props: ResourceViewProps): ReactElement | null {
   });
   // `drag` は毎レンダー新しいオブジェクトになるため、列・終日アイテムの
   // memo 化が効くよう、参照が変わらないラッパー経由で渡す（詳細は関数コメント参照）。
-  const stableDrag = useStableResourceDrag(drag);
+  const stableDrag = useStableResourceDrag(drag, callbacks);
   // api の参照は再レンダリングを跨いで安定するため、onToggleCollapse も安定する
   // （TimelineView の同名コールバックと同じ狙い）。
   const onToggleCollapse = useCallback(
@@ -299,12 +316,24 @@ export function ResourceView(props: ResourceViewProps): ReactElement | null {
     [slotMinTimeMinutes, slotMaxTimeMinutes],
   );
 
-  // マウント時に一度だけ initialScrollTime を適用する（TimeGridView と同型。
-  // 事後の initialScrollTime / 表示時間帯の変更では再適用しない意図的な設計のため、
-  // 依存配列は空にする）。
-  // biome-ignore lint/correctness/useExhaustiveDependencies: マウント時に 1 回だけ実行する意図的な設計（initialScrollTime は「初期」スクロール位置であり、事後の変更を反映しない）
+  // グリッド（スクロールコンテナと本文）が描画されているか。リソースビュー以外の間は
+  // 何も描画せず、空状態（isEmpty）の間は resource-empty だけを描画するため、
+  // どちらの間も rootRef / bodyRef は null になる。
+  const gridRendered = viewModel.type === 'resource' && !viewModel.isEmpty;
+
+  // initialScrollTime は、グリッドが「描画されていない → 描画された」に変わるたびに
+  // 適用する（TimeGridView と同型。マウント時に描画済みならマウント時、リソースの
+  // 読み込みやビューの切り替えで後から表示された場合はその時点）。表示中の
+  // initialScrollTime / 表示時間帯の変更では再適用しない意図的な設計のため、
+  // 依存配列は gridRendered だけにする。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: グリッドが表示された時点でだけ適用する意図的な設計（initialScrollTime は「初期」スクロール位置であり、表示中の変更を反映しない）
   useLayoutEffect(() => {
-    if (initialScrollTime !== undefined && rootRef.current !== null && bodyRef.current !== null) {
+    if (
+      gridRendered &&
+      initialScrollTime !== undefined &&
+      rootRef.current !== null &&
+      bodyRef.current !== null
+    ) {
       scrollContainerToTime(
         rootRef.current,
         initialScrollTime,
@@ -313,7 +342,7 @@ export function ResourceView(props: ResourceViewProps): ReactElement | null {
         bodyRef.current,
       );
     }
-  }, []);
+  }, [gridRendered]);
 
   if (viewModel.type !== 'resource') {
     return null;
@@ -710,7 +739,7 @@ function AllDayItemButtonImpl(props: AllDayItemButtonProps): ReactElement {
  * {@link AllDayItemButtonImpl} を `memo` でラップしたもの。
  *
  * `column`（`ResourceColumn`）は `viewModel` 再構築のたびに新しい参照になるため、
- * 表示に影響する値（`occurrence` / リソースの id・title・color）だけを比較する
+ * このボタンが使う値（`occurrence` と列のリソース）の内容を比較する
  * カスタム比較関数を使う。`isDragging` はドラッグ開始・終了の瞬間だけ変化する値で、
  * 変化時には全終日アイテムを再評価させ、`data-koyomi-dragging` を正しく反映させる
  * （`time-grid-view.tsx` の `TimeGridEventButton` と同じ設計）。

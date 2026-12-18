@@ -2,12 +2,18 @@
  * `CalendarView` のテスト。ビューに応じた出し分けとルート要素の属性を検証する。
  */
 
-import { render } from '@testing-library/react';
-import type { ReactElement } from 'react';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { CalendarEvent, CalendarResource, CalendarViewType } from '../../core/types';
+import { act, fireEvent, render } from '@testing-library/react';
+import { type ReactElement, useState } from 'react';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  CalendarApi,
+  CalendarEvent,
+  CalendarResource,
+  CalendarViewType,
+} from '../../core/types';
 import { CalendarProvider } from '../context';
-import type { EventContentRenderer } from '../types';
+import { overflowPopoverButtonProps } from '../overflow-popover-props';
+import type { CalendarInteractionCallbacks, EventContentRenderer } from '../types';
 import { useCalendar } from '../use-calendar';
 import type { CalendarViewProps } from './calendar-view';
 import { CalendarView } from './calendar-view';
@@ -23,12 +29,26 @@ const DEFAULT_EVENTS: readonly CalendarEvent[] = [
 /** `renderView` の既定リソース（リソース未指定時は空配列で固定参照を渡す）。 */
 const EMPTY_RESOURCES: readonly CalendarResource[] = [];
 
+/** イベントなしで描画するテスト用（毎レンダー同じ参照を渡す）。 */
+const NO_EVENTS: readonly CalendarEvent[] = [];
+
+/** `renderView` の追加設定。 */
+interface RenderViewExtra {
+  /** 描画後の `calendar.api` を受け取る（`api.setResources` 等をテストから呼ぶため）。 */
+  apiRef?: { current: CalendarApi | null };
+  /** 終日行に表示する最大件数（{@link CalendarOptions.allDayMaxEvents}）。 */
+  allDayMaxEvents?: number;
+  /** タイムラインビューの表示日数（{@link CalendarOptions.timelineDays}）。 */
+  timelineDays?: number;
+}
+
 /** `CalendarView` を指定ビューで描画するテスト用ラッパ。 */
 function renderView(
   initialView: CalendarViewType,
   props?: CalendarViewProps,
   events?: readonly CalendarEvent[],
   resources?: readonly CalendarResource[],
+  extra?: RenderViewExtra,
 ) {
   function Harness(): ReactElement {
     const calendar = useCalendar({
@@ -38,7 +58,12 @@ function renderView(
       initialView,
       events: events ?? DEFAULT_EVENTS,
       resources: resources ?? EMPTY_RESOURCES,
+      ...(extra?.allDayMaxEvents !== undefined ? { allDayMaxEvents: extra.allDayMaxEvents } : {}),
+      ...(extra?.timelineDays !== undefined ? { timelineDays: extra.timelineDays } : {}),
     });
+    if (extra?.apiRef !== undefined) {
+      extra.apiRef.current = calendar.api;
+    }
     return (
       <CalendarProvider value={calendar}>
         <CalendarView {...(props ?? {})} />
@@ -443,6 +468,31 @@ describe('CalendarView', () => {
         const scroller = container.querySelector('[data-koyomi="resource"]');
         expect((scroller as HTMLElement).scrollTop).toBe(0);
       });
+
+      it.each([
+        ['ResourceView', false],
+        ['VirtualResourceView', true],
+      ] as const)(
+        '%s: リソースが後から読み込まれた場合、グリッドが表示された時点で resourceInitialScrollTime が適用される',
+        (_name, virtualizeResource) => {
+          const apiRef: { current: CalendarApi | null } = { current: null };
+          const { container } = renderView(
+            'resource',
+            { resourceInitialScrollTime: '09:00', virtualizeResource },
+            NO_EVENTS,
+            EMPTY_RESOURCES,
+            { apiRef },
+          );
+          expect(container.querySelector('[data-koyomi="resource-empty"]')).not.toBeNull();
+
+          act(() => {
+            apiRef.current?.setResources([{ id: 'room-a', title: '会議室A' }]);
+          });
+          const scroller = container.querySelector('[data-koyomi="resource"]');
+          expect(scroller).not.toBeNull();
+          expect((scroller as HTMLElement).scrollTop).toBe((540 / 1440) * 2000);
+        },
+      );
     });
 
     it('既定では resource は ResourceView（非仮想化）で描画される', () => {
@@ -535,6 +585,381 @@ describe('CalendarView', () => {
       expect(container.querySelector('[data-koyomi-virtualized="true"]')).not.toBeNull();
       // timeline 系 props（renderTimelineEvent）が VirtualTimelineView へ転送される
       expect(container.querySelector('[data-testid="v"]')?.textContent).toBe('会議');
+    });
+  });
+
+  describe('終日行の「+N 件」の転送（週/日・リソース）', () => {
+    /** 2026-07-15 に終日イベントを 3 件作る（`allDayMaxEvents: 2` で 1 件があふれる）。 */
+    function allDayEvents(resourceId?: string): CalendarEvent[] {
+      return ['a', 'b', 'c'].map((id) => ({
+        id,
+        title: `終日${id}`,
+        start: '2026-07-15',
+        allDay: true,
+        ...(resourceId !== undefined ? { resourceId } : {}),
+      }));
+    }
+    const rooms: readonly CalendarResource[] = [{ id: 'room-a', title: '会議室A' }];
+
+    it('renderTimeGridOverflowLabel が TimeGridView の renderOverflowLabel へ転送される', () => {
+      const { container } = renderView(
+        'week',
+        {
+          renderTimeGridOverflowLabel: (day, ctx) => (
+            <span data-testid="overflow-label">
+              {day.key}:他{ctx.hiddenOccurrences.length}件
+            </span>
+          ),
+        },
+        allDayEvents(),
+        EMPTY_RESOURCES,
+        { allDayMaxEvents: 2 },
+      );
+      const button = container.querySelector('[data-koyomi="allday-overflow"]');
+      expect(button?.querySelector('[data-testid="overflow-label"]')?.textContent).toBe(
+        '2026-07-15:他1件',
+      );
+    });
+
+    it('timeGridOverflowButtonProps が TimeGridView の overflowButtonProps へ転送される', () => {
+      const { container } = renderView(
+        'week',
+        {
+          timeGridOverflowButtonProps: (day, hiddenOccurrences) =>
+            overflowPopoverButtonProps({
+              open: true,
+              popoverId: `popover-${day.key}-${hiddenOccurrences.length}`,
+            }),
+        },
+        allDayEvents(),
+        EMPTY_RESOURCES,
+        { allDayMaxEvents: 2 },
+      );
+      const button = container.querySelector('[data-koyomi="allday-overflow"]');
+      expect(button).toHaveAttribute('aria-haspopup', 'dialog');
+      expect(button).toHaveAttribute('aria-expanded', 'true');
+      expect(button).toHaveAttribute('aria-controls', 'popover-2026-07-15-1');
+    });
+
+    it.each([
+      ['ResourceView', false],
+      ['VirtualResourceView', true],
+    ] as const)(
+      'renderResourceOverflowLabel が %s の renderOverflowLabel へ転送される',
+      (_name, virtualizeResource) => {
+        const { container } = renderView(
+          'resource',
+          {
+            virtualizeResource,
+            renderResourceOverflowLabel: (column, ctx) => (
+              <span data-testid="overflow-label">
+                {column.resource?.title}:他{ctx.hiddenOccurrences.length}件
+              </span>
+            ),
+          },
+          allDayEvents('room-a'),
+          rooms,
+          { allDayMaxEvents: 2 },
+        );
+        const button = container.querySelector('[data-koyomi="allday-overflow"]');
+        expect(button?.querySelector('[data-testid="overflow-label"]')?.textContent).toBe(
+          '会議室A:他1件',
+        );
+      },
+    );
+
+    it.each([
+      ['ResourceView', false],
+      ['VirtualResourceView', true],
+    ] as const)(
+      'resourceOverflowButtonProps が %s の overflowButtonProps へ転送される',
+      (_name, virtualizeResource) => {
+        const { container } = renderView(
+          'resource',
+          {
+            virtualizeResource,
+            resourceOverflowButtonProps: (column, hiddenOccurrences) =>
+              overflowPopoverButtonProps({
+                open: true,
+                popoverId: `popover-${column.resource?.id}-${hiddenOccurrences.length}`,
+              }),
+          },
+          allDayEvents('room-a'),
+          rooms,
+          { allDayMaxEvents: 2 },
+        );
+        const button = container.querySelector('[data-koyomi="allday-overflow"]');
+        expect(button).toHaveAttribute('aria-haspopup', 'dialog');
+        expect(button).toHaveAttribute('aria-expanded', 'true');
+        expect(button).toHaveAttribute('aria-controls', 'popover-room-a-1');
+      },
+    );
+  });
+
+  describe('仮想化ビュー専用の props の転送', () => {
+    /** jsdom は ResizeObserver を持たないため、何もしない実装を入れる（実測は行われない）。 */
+    class NoopResizeObserver {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    }
+    const originalResizeObserver = globalThis.ResizeObserver;
+    beforeAll(() => {
+      globalThis.ResizeObserver = NoopResizeObserver as unknown as typeof ResizeObserver;
+    });
+    afterAll(() => {
+      globalThis.ResizeObserver = originalResizeObserver;
+    });
+    beforeEach(() => {
+      // 境界サイズが無い間の「仮想化が効いていない」開発警告は、このテストの関心外
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    /** スクロールコンテナに境界サイズを定義し、scroll を発火して可視範囲を同期させる。 */
+    async function setViewport(
+      container: HTMLElement,
+      selector: string,
+      size: { clientWidth?: number; clientHeight?: number },
+    ): Promise<void> {
+      const scroller = container.querySelector(selector);
+      if (!(scroller instanceof HTMLElement)) {
+        throw new Error(`スクロールコンテナ ${selector} が見つかりません`);
+      }
+      if (size.clientWidth !== undefined) {
+        Object.defineProperty(scroller, 'clientWidth', {
+          configurable: true,
+          value: size.clientWidth,
+        });
+      }
+      if (size.clientHeight !== undefined) {
+        Object.defineProperty(scroller, 'clientHeight', {
+          configurable: true,
+          value: size.clientHeight,
+        });
+      }
+      await act(async () => {
+        scroller.dispatchEvent(new Event('scroll'));
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+      });
+    }
+
+    /** N 件のリソースを作る。 */
+    function makeResources(count: number): CalendarResource[] {
+      return Array.from({ length: count }, (_, i) => ({ id: `r${i}`, title: `リソース${i}` }));
+    }
+
+    /** 2026-07-16 の 1 日に `count` 件の予定を作る（1 分刻み）。 */
+    function makeSingleDayEvents(count: number): CalendarEvent[] {
+      return Array.from({ length: count }, (_, index) => {
+        const hh = String(Math.floor(index / 60)).padStart(2, '0');
+        const mm = String(index % 60).padStart(2, '0');
+        return {
+          id: `m${index}`,
+          title: `多数${index}`,
+          start: `2026-07-16T${hh}:${mm}:00`,
+          end: `2026-07-16T${hh}:${mm}:30`,
+        };
+      });
+    }
+
+    describe('VirtualListView（virtualizeList）', () => {
+      /** 境界高 100px を与えたときに描画されるイベント行数を返す。 */
+      async function renderedItemCount(
+        props: CalendarViewProps,
+        eventCount: number,
+      ): Promise<{ count: number; windowed: boolean }> {
+        const { container, unmount } = renderView(
+          'list',
+          { virtualizeList: true, listEstimateDayHeight: 50, ...props },
+          makeSingleDayEvents(eventCount),
+        );
+        await setViewport(container, '[data-koyomi="list"]', { clientHeight: 100 });
+        const result = {
+          count: container.querySelectorAll('[data-koyomi="list-event"]').length,
+          windowed: container.querySelector('[data-koyomi="list-event-spacer"]') !== null,
+        };
+        unmount();
+        return result;
+      }
+
+      it('listSectionItemWindowThreshold が sectionItemWindowThreshold へ転送される', async () => {
+        // 12 件の日は既定の閾値（50 件）では全件描画、閾値 10 ではウィンドウ描画になる
+        const byDefault = await renderedItemCount({ listEstimateItemHeight: 20 }, 12);
+        expect(byDefault).toEqual({ count: 12, windowed: false });
+
+        const lowered = await renderedItemCount(
+          { listEstimateItemHeight: 20, listSectionItemWindowThreshold: 10 },
+          12,
+        );
+        expect(lowered.windowed).toBe(true);
+        expect(lowered.count).toBeLessThan(12);
+      });
+
+      it('listEstimateItemHeight が estimateItemHeight へ転送される', async () => {
+        // 推定高が小さいほど、同じ境界高に入るイベント行が多くなる
+        const small = await renderedItemCount({ listEstimateItemHeight: 5 }, 60);
+        const large = await renderedItemCount({ listEstimateItemHeight: 50 }, 60);
+        expect(small.windowed).toBe(true);
+        expect(large.windowed).toBe(true);
+        expect(small.count).toBeGreaterThan(large.count);
+      });
+
+      it('onListVisibleRangeChange が onVisibleRangeChange へ転送される', async () => {
+        const onListVisibleRangeChange =
+          vi.fn<NonNullable<CalendarViewProps['onListVisibleRangeChange']>>();
+        const { container } = renderView(
+          'list',
+          { virtualizeList: true, onListVisibleRangeChange },
+          makeSingleDayEvents(3),
+        );
+        await setViewport(container, '[data-koyomi="list"]', { clientHeight: 100 });
+        expect(onListVisibleRangeChange).toHaveBeenCalled();
+        expect(onListVisibleRangeChange.mock.calls.at(-1)?.[0].days.startKey).toBe('2026-07-16');
+      });
+    });
+
+    describe('VirtualResourceView（virtualizeResource）', () => {
+      it('resourceColumnWidth が columnWidth へ転送される', () => {
+        const { container } = renderView(
+          'resource',
+          { virtualizeResource: true, resourceColumnWidth: 200 },
+          NO_EVENTS,
+          makeResources(3),
+        );
+        const headerCell = container.querySelector('[data-koyomi="resource-header-cell"]');
+        expect((headerCell as HTMLElement).style.minWidth).toBe('200px');
+      });
+
+      it('resourceOverscan が overscan へ転送される', async () => {
+        /** 境界幅 320px（既定の列幅 160px で 2 列分）を与えたときに描画される列数を返す。 */
+        async function renderedColumnCount(props: CalendarViewProps): Promise<number> {
+          const { container, unmount } = renderView(
+            'resource',
+            { virtualizeResource: true, ...props },
+            NO_EVENTS,
+            makeResources(50),
+          );
+          await setViewport(container, '[data-koyomi="resource"]', { clientWidth: 320 });
+          const count = container.querySelectorAll('[data-koyomi="resource-column"]').length;
+          unmount();
+          return count;
+        }
+        // 可視 2 列 + 既定の overscan 3 列 = 5 列。overscan 0 なら可視の 2 列だけ
+        expect(await renderedColumnCount({})).toBe(5);
+        expect(await renderedColumnCount({ resourceOverscan: 0 })).toBe(2);
+      });
+
+      it('onResourceVisibleRangeChange が onVisibleRangeChange へ転送される', async () => {
+        const onResourceVisibleRangeChange =
+          vi.fn<NonNullable<CalendarViewProps['onResourceVisibleRangeChange']>>();
+        const { container } = renderView(
+          'resource',
+          { virtualizeResource: true, onResourceVisibleRangeChange },
+          NO_EVENTS,
+          makeResources(50),
+        );
+        await setViewport(container, '[data-koyomi="resource"]', { clientWidth: 320 });
+        expect(onResourceVisibleRangeChange).toHaveBeenCalled();
+        expect(onResourceVisibleRangeChange.mock.calls.at(-1)?.[0].columns).toEqual({
+          startIndex: 0,
+          endIndex: 1,
+          startKey: 'r:r0',
+          endKey: 'r:r1',
+        });
+      });
+    });
+
+    describe('VirtualTimelineView（virtualizeTimeline）', () => {
+      /** 境界高 112px（既定の行高 28px で 4 行分）を与えたときに描画される行数を返す。 */
+      async function renderedRowCount(props: CalendarViewProps): Promise<number> {
+        const { container, unmount } = renderView(
+          'timeline',
+          { virtualizeTimeline: true, ...props },
+          NO_EVENTS,
+          makeResources(200),
+        );
+        await setViewport(container, '[data-koyomi="timeline-body"]', { clientHeight: 112 });
+        const count = container.querySelectorAll('[data-koyomi="timeline-row-group"]').length;
+        unmount();
+        return count;
+      }
+
+      it('timelineOverscan が overscan へ転送される', async () => {
+        // 可視 4 行 + 既定の overscan 3 行 = 7 行。overscan 0 なら可視の 4 行だけ
+        expect(await renderedRowCount({})).toBe(7);
+        expect(await renderedRowCount({ timelineOverscan: 0 })).toBe(4);
+      });
+
+      it('timelineEstimateRowHeight が estimateRowHeight へ転送される', async () => {
+        // 推定行高 56px なら、同じ境界高（112px）に入るのは 2 行（+ overscan 0）
+        expect(await renderedRowCount({ timelineOverscan: 0, timelineEstimateRowHeight: 56 })).toBe(
+          2,
+        );
+      });
+
+      it('timelineOverscanDays が overscanDays へ転送される', async () => {
+        const originalRect = HTMLElement.prototype.getBoundingClientRect;
+        // 時間軸トラックの実測幅を 3600px（5 日 × 720px）にする
+        // biome-ignore lint/suspicious/noExplicitAny: DOMRect 相当を簡易に用意するためのテスト専用モック
+        HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement): any {
+          const width = this.getAttribute('data-koyomi') === 'timeline-axis' ? 3600 : 0;
+          return { width, height: 0, top: 0, left: 0, right: width, bottom: 0, x: 0, y: 0 };
+        };
+        try {
+          /** 境界幅 720px（1 日分）を与えたときに描画される日ヘッダー数を返す。 */
+          async function renderedDayCount(props: CalendarViewProps): Promise<number> {
+            const { container, unmount } = renderView(
+              'timeline',
+              { virtualizeTimeline: true, ...props },
+              NO_EVENTS,
+              makeResources(2),
+              { timelineDays: 5 },
+            );
+            await setViewport(container, '[data-koyomi="timeline-body"]', { clientWidth: 720 });
+            const count = container.querySelectorAll('[data-koyomi="timeline-day-header"]').length;
+            unmount();
+            return count;
+          }
+          // 可視 1 日 + 既定の overscan 1 日 = 2 日。overscan 0 なら可視の 1 日だけ
+          expect(await renderedDayCount({})).toBe(2);
+          expect(await renderedDayCount({ timelineOverscanDays: 0 })).toBe(1);
+        } finally {
+          HTMLElement.prototype.getBoundingClientRect = originalRect;
+        }
+      });
+
+      it('onTimelineVisibleRangeChange が onVisibleRangeChange へ転送される', async () => {
+        const onTimelineVisibleRangeChange =
+          vi.fn<NonNullable<CalendarViewProps['onTimelineVisibleRangeChange']>>();
+        const { container } = renderView(
+          'timeline',
+          { virtualizeTimeline: true, onTimelineVisibleRangeChange },
+          NO_EVENTS,
+          makeResources(200),
+        );
+        await setViewport(container, '[data-koyomi="timeline-body"]', { clientHeight: 112 });
+        expect(onTimelineVisibleRangeChange).toHaveBeenCalled();
+        expect(onTimelineVisibleRangeChange.mock.calls.at(-1)?.[0].rows).toEqual({
+          startIndex: 0,
+          endIndex: 3,
+          startKey: 'r:r0',
+          endKey: 'r:r3',
+        });
+      });
+    });
+
+    it('仮想化していないビューでは、仮想化ビュー専用の props を指定しても表示は変わらない', () => {
+      const { container } = renderView(
+        'resource',
+        { resourceColumnWidth: 200, resourceOverscan: 0 },
+        NO_EVENTS,
+        makeResources(3),
+      );
+      expect(container.querySelector('[data-koyomi-virtualized]')).toBeNull();
+      expect(container.querySelectorAll('[data-koyomi="resource-column"]')).toHaveLength(3);
     });
   });
 
@@ -690,4 +1115,164 @@ describe('CalendarView', () => {
       expect(alldayEvent?.querySelectorAll('[data-koyomi="allday-resize"]')).toHaveLength(2);
     });
   });
+});
+
+describe('CalendarView - マウント後に追加通知コールバックの指定を変えた場合', () => {
+  /** 予定 1 件（リソース r1 に割り当て）と、指定を切り替えるボタンを持つテスト用ラッパ。 */
+  const EVENTS: readonly CalendarEvent[] = [
+    {
+      id: 'e1',
+      title: '会議',
+      start: '2026-07-15T10:00',
+      end: '2026-07-15T11:00',
+      resourceId: 'r1',
+    },
+  ];
+  const RESOURCES: readonly CalendarResource[] = [{ id: 'r1', title: 'R1' }];
+
+  /** 検証するビュー（`CalendarView` の props で仮想化版にも切り替える）。 */
+  const VIEW_CASES: readonly (readonly [string, CalendarViewType, CalendarViewProps])[] = [
+    ['month', 'month', {}],
+    ['multiMonth', 'multiMonth', {}],
+    ['week', 'week', {}],
+    ['day', 'day', {}],
+    ['list', 'list', {}],
+    ['resource', 'resource', {}],
+    ['resource（仮想化）', 'resource', { virtualizeResource: true }],
+    ['timeline', 'timeline', {}],
+    ['timeline（仮想化）', 'timeline', { virtualizeTimeline: true }],
+  ];
+
+  /**
+   * `callbacks` を「切り替え」ボタンで `initial` から `next` へ差し替えるラッパを描画する。
+   * 予定データ・ビューは変えないため、メモ化された予定要素は再レンダーされない。
+   */
+  function renderWithSwitchableCallbacks(
+    view: CalendarViewType,
+    viewProps: CalendarViewProps,
+    initial: CalendarInteractionCallbacks,
+    next: CalendarInteractionCallbacks,
+    events: readonly CalendarEvent[] = EVENTS,
+  ) {
+    function Harness(): ReactElement {
+      const [switched, setSwitched] = useState(false);
+      const calendar = useCalendar({
+        timeZone: 'Asia/Tokyo',
+        now: () => NOW,
+        initialDate: NOW,
+        initialView: view,
+        events,
+        resources: RESOURCES,
+      });
+      return (
+        <>
+          <button type="button" data-testid="switch" onClick={() => setSwitched(true)}>
+            切り替え
+          </button>
+          <CalendarProvider value={calendar} callbacks={switched ? next : initial}>
+            <CalendarView {...viewProps} />
+          </CalendarProvider>
+        </>
+      );
+    }
+    const utils = render(<Harness />);
+    const eventElement = (): Element => {
+      const element =
+        utils.container.querySelector('[data-koyomi-occurrence]') ??
+        utils.container.querySelector('[data-koyomi="list-event"]');
+      if (element === null) {
+        throw new Error('予定要素が見つかりません');
+      }
+      return element;
+    };
+    return { ...utils, eventElement };
+  }
+
+  it.each(VIEW_CASES)(
+    '%s: 後から指定した onEventDoubleClick / onEventContextMenu / onEventHover が呼ばれる',
+    (_label, view, viewProps) => {
+      const onEventDoubleClick = vi.fn();
+      const onEventContextMenu = vi.fn();
+      const onEventHover = vi.fn();
+      const { eventElement, getByTestId } = renderWithSwitchableCallbacks(
+        view,
+        viewProps,
+        {},
+        { onEventDoubleClick, onEventContextMenu, onEventHover },
+      );
+
+      fireEvent.click(getByTestId('switch'));
+      fireEvent.doubleClick(eventElement());
+      fireEvent.contextMenu(eventElement());
+      fireEvent.pointerEnter(eventElement());
+
+      expect(onEventDoubleClick).toHaveBeenCalledTimes(1);
+      expect(onEventContextMenu).toHaveBeenCalledTimes(1);
+      expect(onEventHover).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(VIEW_CASES)(
+    '%s: 後から外した onEventDoubleClick は呼ばれない',
+    (_label, view, viewProps) => {
+      const onEventDoubleClick = vi.fn();
+      const { eventElement, getByTestId } = renderWithSwitchableCallbacks(
+        view,
+        viewProps,
+        { onEventDoubleClick },
+        {},
+      );
+
+      fireEvent.click(getByTestId('switch'));
+      fireEvent.doubleClick(eventElement());
+
+      expect(onEventDoubleClick).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(VIEW_CASES)(
+    '%s: 差し替えた onEventDoubleClick は差し替え後の関数だけが呼ばれる',
+    (_label, view, viewProps) => {
+      const before = vi.fn();
+      const after = vi.fn();
+      const { eventElement, getByTestId } = renderWithSwitchableCallbacks(
+        view,
+        viewProps,
+        { onEventDoubleClick: before },
+        { onEventDoubleClick: after },
+      );
+
+      fireEvent.click(getByTestId('switch'));
+      fireEvent.doubleClick(eventElement());
+
+      expect(before).not.toHaveBeenCalled();
+      expect(after).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ['week', 'week', {}],
+    ['resource', 'resource', {}],
+    ['resource（仮想化）', 'resource', { virtualizeResource: true }],
+  ] satisfies readonly (readonly [string, CalendarViewType, CalendarViewProps])[])(
+    '%s の終日行の予定でも、後から指定した onEventDoubleClick が呼ばれる',
+    (_label, view, viewProps) => {
+      const onEventDoubleClick = vi.fn();
+      const allDayEvents: readonly CalendarEvent[] = [
+        { id: 'ad1', title: '休暇', start: '2026-07-15', allDay: true, resourceId: 'r1' },
+      ];
+      const { eventElement, getByTestId } = renderWithSwitchableCallbacks(
+        view,
+        viewProps,
+        {},
+        { onEventDoubleClick },
+        allDayEvents,
+      );
+
+      fireEvent.click(getByTestId('switch'));
+      fireEvent.doubleClick(eventElement());
+
+      expect(onEventDoubleClick).toHaveBeenCalledTimes(1);
+    },
+  );
 });

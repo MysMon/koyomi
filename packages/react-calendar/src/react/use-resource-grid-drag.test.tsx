@@ -11,7 +11,7 @@
  */
 import { act, fireEvent, render, renderHook } from '@testing-library/react';
 import type { ReactElement } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { parseDateValue } from '../core/timezone';
 import type {
   BusinessHoursRule,
@@ -833,6 +833,156 @@ describe('useResourceGridDrag - 追加通知（onEventDoubleClick / onEventConte
       ['data-koyomi-occurrence', 'onClick', 'onKeyDown', 'onPointerDown', 'tabIndex'].sort(),
     );
   });
+
+  describe('props を組み立てた後にコールバックを差し替えた場合', () => {
+    /** 追加通知系コールバック 1 つ分のモックの型（4 つとも同じシグネチャ）。 */
+    type NotifyMock = Mock<NonNullable<CalendarInteractionCallbacks['onEventDoubleClick']>>;
+
+    /** 4 つの追加通知系コールバックのモック一式を作る。 */
+    function makeNotifyCallbacks(): {
+      onEventDoubleClick: NotifyMock;
+      onEventContextMenu: NotifyMock;
+      onEventHover: NotifyMock;
+      onEventHoverEnd: NotifyMock;
+    } {
+      return {
+        onEventDoubleClick: vi.fn(),
+        onEventContextMenu: vi.fn(),
+        onEventHover: vi.fn(),
+        onEventHoverEnd: vi.fn(),
+      };
+    }
+
+    /** 各コールバックが呼ばれた回数を取り出す。 */
+    function callCounts(callbacks: ReturnType<typeof makeNotifyCallbacks>): Record<string, number> {
+      return {
+        onEventDoubleClick: callbacks.onEventDoubleClick.mock.calls.length,
+        onEventContextMenu: callbacks.onEventContextMenu.mock.calls.length,
+        onEventHover: callbacks.onEventHover.mock.calls.length,
+        onEventHoverEnd: callbacks.onEventHoverEnd.mock.calls.length,
+      };
+    }
+
+    /** props に含まれる追加通知系のキーだけを取り出す。 */
+    function notificationKeys(props: object): string[] {
+      const names = ['onDoubleClick', 'onContextMenu', 'onPointerEnter', 'onPointerLeave'];
+      return Object.keys(props).filter((key) => names.includes(key));
+    }
+
+    const EVENTS: readonly CalendarEvent[] = [EVENT];
+    const RESOURCES: readonly CalendarResource[] = [ROOM_A];
+
+    /**
+     * `initial` のコールバックでフックを描画する。`buildProps` は呼んだ時点のフックから
+     * 予定要素の props を組み立て、`replaceCallbacks` はコールバックを差し替えて再レンダーする。
+     */
+    function setup(initial: CalendarInteractionCallbacks): {
+      buildProps: () => ReturnType<ReturnType<typeof useResourceGridDrag>['getEventProps']>;
+      replaceCallbacks: (next: CalendarInteractionCallbacks) => void;
+    } {
+      const { result, rerender } = renderHook(
+        (callbacks: CalendarInteractionCallbacks) => {
+          const calendar = useCalendar({
+            timeZone: TOKYO,
+            now: () => NOW,
+            initialDate: NOW,
+            initialView: 'resource',
+            events: EVENTS,
+            resources: RESOURCES,
+          });
+          const drag = useResourceGridDrag({ calendar, callbacks });
+          return { calendar, drag };
+        },
+        { initialProps: initial },
+      );
+      return {
+        buildProps: () => {
+          const { viewModel } = result.current.calendar;
+          if (viewModel.type !== 'resource') {
+            throw new Error('テストはリソースビューを前提とする');
+          }
+          const item = viewModel.columns
+            .flatMap((column) => column.items)
+            .find((positioned) => positioned.occurrence.eventId === 'ev-notify');
+          if (item === undefined) {
+            throw new Error('アイテムが見つかりません');
+          }
+          return result.current.drag.getEventProps(item);
+        },
+        replaceCallbacks: (next) => {
+          rerender(next);
+        },
+      };
+    }
+
+    /**
+     * 組み立て済みの props をそのまま付けた要素を描画し、dblclick / contextmenu /
+     * pointerenter / pointerleave を 1 回ずつ起こす。props を組み立て直さずに使い続ける
+     * 要素（メモ化された予定要素）に相当する。
+     */
+    function fireAllNotificationsWith(
+      props: ReturnType<ReturnType<typeof useResourceGridDrag>['getEventProps']>,
+    ): void {
+      const { getByTestId } = render(<div data-testid="kept-props" {...props} />);
+      const element = getByTestId('kept-props');
+      const outside = document.createElement('div');
+      document.body.appendChild(outside);
+      fireEvent.dblClick(element);
+      fireEvent.contextMenu(element);
+      fireEvent(element, new MouseEvent('pointerover', { bubbles: true, relatedTarget: outside }));
+      fireEvent(element, new MouseEvent('pointerout', { bubbles: true, relatedTarget: outside }));
+    }
+
+    it('組み立て済みの props のハンドラは、差し替え後のコールバックを呼ぶ', () => {
+      const initial = makeNotifyCallbacks();
+      const replaced = makeNotifyCallbacks();
+      const { buildProps, replaceCallbacks } = setup(initial);
+      const props = buildProps();
+
+      replaceCallbacks(replaced);
+      fireAllNotificationsWith(props);
+
+      expect(callCounts(replaced)).toEqual({
+        onEventDoubleClick: 1,
+        onEventContextMenu: 1,
+        onEventHover: 1,
+        onEventHoverEnd: 1,
+      });
+      expect(callCounts(initial)).toEqual({
+        onEventDoubleClick: 0,
+        onEventContextMenu: 0,
+        onEventHover: 0,
+        onEventHoverEnd: 0,
+      });
+    });
+
+    it('組み立て済みの props のハンドラは、外されたコールバックを呼ばない', () => {
+      const initial = makeNotifyCallbacks();
+      const { buildProps, replaceCallbacks } = setup(initial);
+      const props = buildProps();
+
+      replaceCallbacks({});
+      fireAllNotificationsWith(props);
+
+      expect(callCounts(initial)).toEqual({
+        onEventDoubleClick: 0,
+        onEventContextMenu: 0,
+        onEventHover: 0,
+        onEventHoverEnd: 0,
+      });
+    });
+
+    it('リスナーの有無は props を組み立てた時点の指定で決まり、指定の有無が変わった後に組み立てた props へ反映される', () => {
+      const { buildProps, replaceCallbacks } = setup({});
+      expect(notificationKeys(buildProps())).toEqual([]);
+
+      replaceCallbacks({ onEventDoubleClick: vi.fn(), onEventHover: vi.fn() });
+      expect(notificationKeys(buildProps()).sort()).toEqual(['onDoubleClick', 'onPointerEnter']);
+
+      replaceCallbacks({});
+      expect(notificationKeys(buildProps())).toEqual([]);
+    });
+  });
 });
 
 describe('useResourceGridDrag - 終日アイテムの列間移動', () => {
@@ -1289,6 +1439,88 @@ describe('useResourceGridDrag - キーボード削除後のフォーカス管理
   });
 });
 
+describe('useResourceGridDrag - 予定を動かした後のフォーカス', () => {
+  const event: CalendarEvent = {
+    id: 'ev-move',
+    title: 'A',
+    start: `${DAY}T09:00`,
+    end: `${DAY}T10:00`,
+    resourceId: 'room-a',
+  };
+
+  /** 東京の現地時刻に始まる `ev-move` のオカレンスのキー。 */
+  function keyAt(isoLocal: string): string {
+    return `ev-move@${at(isoLocal).toISOString()}`;
+  }
+
+  /** フォーカス中の要素が持つオカレンスキー（予定要素でなければ `null`）。 */
+  function focusedOccurrenceKey(): string | null {
+    return document.activeElement?.getAttribute('data-koyomi-occurrence') ?? null;
+  }
+
+  it('矢印キーで時刻を動かした後も、動かした予定にフォーカスが残り、続けてキーで操作できる', async () => {
+    const { container, sink } = renderHarness({ resources: [ROOM_A, ROOM_B], events: [event] });
+    const eventEl = getEventElement(container, 'ev-move', `${DAY}T09:00`);
+    eventEl.focus();
+
+    await act(async () => {
+      fireEvent.keyDown(eventEl, { key: 'ArrowDown' });
+    });
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${DAY}T09:15`));
+
+    await act(async () => {
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'ArrowDown' });
+    });
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${DAY}T09:30`));
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({ start: at(`${DAY}T09:30`) });
+  });
+
+  it('左右の矢印キーで隣のリソースの列へ動かした後も、動かした予定にフォーカスが残る', async () => {
+    const { container, sink } = renderHarness({ resources: [ROOM_A, ROOM_B], events: [event] });
+    const eventEl = getEventElement(container, 'ev-move', `${DAY}T09:00`);
+    eventEl.focus();
+
+    await act(async () => {
+      fireEvent.keyDown(eventEl, { key: 'ArrowRight' });
+    });
+
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({ resourceId: 'room-b' });
+    // 開始は変わらないためキーは同じだが、要素は隣の列に作り直される
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${DAY}T09:00`));
+    expect(document.activeElement).toBe(getEventElement(container, 'ev-move', `${DAY}T09:00`));
+  });
+
+  it('フォーカスを持つ予定をポインタで別のリソース・時刻へ動かした後も、動かした予定にフォーカスが残る', () => {
+    const { container } = renderHarness({ resources: [ROOM_A, ROOM_B], events: [event] });
+    mockAllColumnRects(container);
+    const eventEl = getEventElement(container, 'ev-move', `${DAY}T09:00`);
+    eventEl.focus();
+
+    firePointerDown(eventEl, columnCenterX(0), 9 * 60 + 30);
+    movePointer(columnCenterX(1), 13 * 60 + 30);
+    releasePointer(columnCenterX(1), 13 * 60 + 30);
+
+    expect(focusedOccurrenceKey()).toBe(keyAt(`${DAY}T13:00`));
+  });
+
+  it('フォーカスが予定の外にあるときにポインタで動かしても、フォーカスは動かない', () => {
+    const { container } = renderHarness({ resources: [ROOM_A, ROOM_B], events: [event] });
+    mockAllColumnRects(container);
+    const outside = document.createElement('button');
+    document.body.appendChild(outside);
+    outside.focus();
+    const eventEl = getEventElement(container, 'ev-move', `${DAY}T09:00`);
+
+    firePointerDown(eventEl, columnCenterX(0), 9 * 60 + 30);
+    movePointer(columnCenterX(1), 13 * 60 + 30);
+    releasePointer(columnCenterX(1), 13 * 60 + 30);
+
+    expect(getEventElement(container, 'ev-move', `${DAY}T13:00`)).toBeInTheDocument();
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+});
+
 describe('useResourceGridDrag - Escape キャンセル', () => {
   it('Escape でドラッグをキャンセルする（イベントは変更されない）', () => {
     const event: CalendarEvent = {
@@ -1322,7 +1554,7 @@ describe('useResourceGridDrag - Escape キャンセル', () => {
   });
 });
 
-describe('useResourceGridDrag - 参照先のない resourceId の正規化（Codex 再レビュー回帰）', () => {
+describe('useResourceGridDrag - resources に存在しない resourceId を持つ予定（未割り当てレーンとして扱う）', () => {
   it('参照先のないリソース ID を持つ予定は未割り当てレーン扱いになり、←キーで隣のリソース列へ移動できる', () => {
     // resources に存在しない 'ghost' を持つ予定 → 未割り当て列（末尾）に表示される。
     // 現在レーン = 未割り当て（null）と正規化されていれば、← で左隣（room-b）へ移動できる
@@ -3454,5 +3686,776 @@ describe('useResourceGridDrag - 終日 ⇔ 時間指定の変換（A キー）',
       reason: 'rejected',
       occurrence: expect.objectContaining({ eventId: 'ev-key-rejected' }),
     });
+  });
+});
+
+describe('useResourceGridDrag - ドラッグ直後の click 抑制の有効範囲', () => {
+  /** room-b の列の空き領域で作成ドラッグを始め、Escape でキャンセルしてからボタンを離す。 */
+  function cancelCreateDragWithEscape(container: HTMLElement): void {
+    const roomBColumn = getColumnElement(container, 1);
+    firePointerDown(roomBColumn, columnCenterX(1), 600);
+    movePointer(columnCenterX(1), 700);
+    pressEscape();
+    releasePointer(columnCenterX(1), 700);
+    // ボタンを離した位置は空き領域のため、ブラウザの click は予定要素には届かない
+    fireEvent.click(roomBColumn);
+  }
+
+  const EVENT: CalendarEvent = {
+    id: 'ev-after-escape',
+    title: '会議',
+    start: `${DAY}T10:00`,
+    end: `${DAY}T11:00`,
+    resourceId: 'room-a',
+  };
+
+  it('列の作成ドラッグを Escape でキャンセルした後、予定を押して離したときの click で onEventClick が呼ばれる', () => {
+    const onEventClick = vi.fn();
+    const { container } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      events: [EVENT],
+      callbacks: { onEventClick },
+    });
+    mockAllColumnRects(container);
+    cancelCreateDragWithEscape(container);
+
+    const eventEl = getEventElement(container, 'ev-after-escape', `${DAY}T10:00`);
+    firePointerDown(eventEl, columnCenterX(0), 630);
+    releasePointer(columnCenterX(0), 630);
+    fireEvent.click(eventEl);
+
+    expect(onEventClick).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([['Enter'], [' ']])(
+    '列の作成ドラッグを Escape でキャンセルした後、予定上の %j キーで onEventClick が呼ばれる',
+    (key) => {
+      const onEventClick = vi.fn();
+      const { container } = renderHarness({
+        resources: [ROOM_A, ROOM_B],
+        events: [EVENT],
+        callbacks: { onEventClick },
+      });
+      mockAllColumnRects(container);
+      cancelCreateDragWithEscape(container);
+
+      fireEvent.keyDown(getEventElement(container, 'ev-after-escape', `${DAY}T10:00`), { key });
+
+      expect(onEventClick).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([['Enter'], [' ']])(
+    '列の作成ドラッグを Escape でキャンセルした後、終日セルの %j キーでその列の終日イベントが作成される',
+    (key) => {
+      const { container, sink } = renderHarness({ resources: [ROOM_A, ROOM_B] });
+      mockAllColumnRects(container);
+      cancelCreateDragWithEscape(container);
+      expect(sink.current?.api.getEvents()).toHaveLength(0);
+
+      const roomACell = container.querySelectorAll('[data-koyomi="resource-allday-cell"]')[0];
+      if (roomACell === undefined) {
+        throw new Error('終日セルが見つかりません');
+      }
+      fireEvent.keyDown(roomACell, { key });
+
+      expect(sink.current?.api.getEvents()).toEqual([
+        expect.objectContaining({ allDay: true, resourceId: 'room-a' }),
+      ]);
+    },
+  );
+});
+
+describe('useResourceGridDrag - 動かしてから元の位置へ戻して離した場合', () => {
+  const EVENT: CalendarEvent = {
+    id: 'ev-back',
+    title: '会議',
+    start: `${DAY}T10:00`,
+    end: `${DAY}T11:00`,
+    resourceId: 'room-a',
+  };
+
+  it('別の列・別の時刻へ動かしてから元の列・元の時刻へ戻すと、onEventChange が呼ばれず、イベントも変更されない', () => {
+    const onEventChange = vi.fn();
+    const onBeforeEventChange = vi.fn().mockReturnValue(true);
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      events: [EVENT],
+      callbacks: { onEventChange, onBeforeEventChange },
+    });
+    mockAllColumnRects(container);
+    const eventEl = getEventElement(container, 'ev-back', `${DAY}T10:00`);
+
+    firePointerDown(eventEl, columnCenterX(0), 630);
+    movePointer(columnCenterX(1), 700); // 別の列・別の時刻へ
+    movePointer(columnCenterX(0), 630); // 元へ戻す
+    releasePointer(columnCenterX(0), 630);
+
+    expect(onBeforeEventChange).not.toHaveBeenCalled();
+    expect(onEventChange).not.toHaveBeenCalled();
+    expect(sink.current?.api.getEvents()).toEqual([EVENT]);
+    expect(sink.current?.state.dragPreview).toBeNull();
+  });
+
+  it('元の時刻のまま別の列で離した場合は、リソースの変更として確定する', () => {
+    const onEventChange = vi.fn();
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      events: [EVENT],
+      callbacks: { onEventChange },
+    });
+    mockAllColumnRects(container);
+    const eventEl = getEventElement(container, 'ev-back', `${DAY}T10:00`);
+
+    firePointerDown(eventEl, columnCenterX(0), 630);
+    movePointer(columnCenterX(1), 630);
+    releasePointer(columnCenterX(1), 630);
+
+    expect(onEventChange).toHaveBeenCalledTimes(1);
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({ resourceId: 'room-b' });
+  });
+
+  it('直後に予定へ届く click では onEventClick が呼ばれない（ドラッグ操作の一部として扱う）', () => {
+    const onEventClick = vi.fn();
+    const { container } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      events: [EVENT],
+      callbacks: { onEventClick },
+    });
+    mockAllColumnRects(container);
+    const eventEl = getEventElement(container, 'ev-back', `${DAY}T10:00`);
+
+    firePointerDown(eventEl, columnCenterX(0), 630);
+    movePointer(columnCenterX(1), 700);
+    movePointer(columnCenterX(0), 630);
+    releasePointer(columnCenterX(0), 630);
+    fireEvent.click(eventEl);
+
+    expect(onEventClick).not.toHaveBeenCalled();
+  });
+});
+
+describe('useResourceGridDrag - ドラッグプレビューの後始末', () => {
+  const FIRST: CalendarEvent = {
+    id: 'ev-first',
+    title: '先に動かす予定',
+    start: `${DAY}T10:00`,
+    end: `${DAY}T11:00`,
+    resourceId: 'room-a',
+  };
+  const SECOND: CalendarEvent = {
+    id: 'ev-second',
+    title: '後から動かす予定',
+    start: `${DAY}T14:00`,
+    end: `${DAY}T15:00`,
+    resourceId: 'room-b',
+  };
+
+  it('ドラッグ中にビューがアンマウントされると、ストアの dragPreview が消える', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container, unmount } = render(
+      <Harness resources={[ROOM_A, ROOM_B]} events={[FIRST]} sink={sink} />,
+    );
+    mockAllColumnRects(container);
+    const api = sink.current?.api;
+
+    firePointerDown(getEventElement(container, 'ev-first', `${DAY}T10:00`), columnCenterX(0), 630);
+    movePointer(columnCenterX(1), 720);
+    expect(api?.getState().dragPreview).not.toBeNull();
+
+    unmount();
+
+    expect(api?.getState().dragPreview).toBeNull();
+  });
+
+  it('ドラッグしていないビューのアンマウントでは、他の操作が設定した dragPreview を消さない', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { unmount } = render(<Harness resources={[ROOM_A, ROOM_B]} sink={sink} />);
+    const api = sink.current?.api;
+    const preview = {
+      kind: 'create',
+      occurrenceKey: null,
+      range: { start: at(`${DAY}T10:00`), end: at(`${DAY}T11:00`) },
+      allDay: false,
+    } as const;
+    act(() => {
+      api?.setDragPreview(preview);
+    });
+
+    unmount();
+
+    expect(api?.getState().dragPreview).toEqual(preview);
+  });
+
+  it('非同期の適用前フックが保留中に始めた次のドラッグのプレビューは、先の確定処理が完了しても消えない', async () => {
+    let resolveGate: (allowed: boolean) => void = () => {};
+    const onBeforeEventChange = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveGate = resolve;
+        }),
+    );
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      events: [FIRST, SECOND],
+      callbacks: { onBeforeEventChange },
+    });
+    mockAllColumnRects(container);
+    const secondKey = `ev-second@${at(`${DAY}T14:00`).toISOString()}`;
+
+    // 1 件目を移動して離す（適用前フックの解決待ち）
+    firePointerDown(getEventElement(container, 'ev-first', `${DAY}T10:00`), columnCenterX(0), 630);
+    movePointer(columnCenterX(0), 720);
+    releasePointer(columnCenterX(0), 720);
+    expect(onBeforeEventChange).toHaveBeenCalledTimes(1);
+
+    // 保留中に 2 件目のドラッグを始める
+    firePointerDown(getEventElement(container, 'ev-second', `${DAY}T14:00`), columnCenterX(1), 870);
+    movePointer(columnCenterX(1), 930);
+    expect(sink.current?.state.dragPreview?.occurrenceKey).toBe(secondKey);
+
+    // 1 件目の適用前フックが解決する（2 件目のドラッグは継続中）
+    await act(async () => {
+      resolveGate(true);
+    });
+
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({ start: at(`${DAY}T11:30`) });
+    expect(sink.current?.state.dragPreview?.occurrenceKey).toBe(secondKey);
+    pressEscape();
+  });
+
+  it('終日セルのクリック作成の適用前フックが保留中に始めたドラッグのプレビューは、作成の確定処理が完了しても消えない', async () => {
+    let resolveGate: (allowed: boolean) => void = () => {};
+    const onBeforeSelectRange = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveGate = resolve;
+        }),
+    );
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      events: [SECOND],
+      callbacks: { onBeforeSelectRange },
+    });
+    mockAllColumnRects(container);
+    const secondKey = `ev-second@${at(`${DAY}T14:00`).toISOString()}`;
+    const roomACell = container.querySelectorAll('[data-koyomi="resource-allday-cell"]')[0];
+    if (roomACell === undefined) {
+      throw new Error('終日セルが見つかりません');
+    }
+
+    fireEvent.click(roomACell);
+    expect(onBeforeSelectRange).toHaveBeenCalledTimes(1);
+
+    firePointerDown(getEventElement(container, 'ev-second', `${DAY}T14:00`), columnCenterX(1), 870);
+    movePointer(columnCenterX(1), 930);
+    expect(sink.current?.state.dragPreview?.occurrenceKey).toBe(secondKey);
+
+    await act(async () => {
+      resolveGate(true);
+    });
+
+    expect(sink.current?.api.getEvents()).toHaveLength(2);
+    expect(sink.current?.state.dragPreview?.occurrenceKey).toBe(secondKey);
+    pressEscape();
+  });
+});
+
+describe('useResourceGridDrag - 終日行の列間移動のプレビューと確定の一致', () => {
+  /** 毎日 9:00〜18:00 のみ配置を許可する制約。 */
+  const RULES: readonly BusinessHoursRule[] = [
+    { daysOfWeek: [0, 1, 2, 3, 4, 5, 6], startTime: '09:00', endTime: '18:00' },
+  ];
+
+  it('終日行に表示される複数日の時間指定の予定は、時間指定として制約を判定する（違反する移動はプレビューが invalid になり、確定も拒否される）', () => {
+    const onEventChange = vi.fn();
+    const onOperationRejected = vi.fn();
+    // 7/15 10:00 〜 7/16 12:00（2 日にまたがる時間指定）。夜間を含むため制約に違反する
+    const event: CalendarEvent = {
+      id: 'ev-multi-day',
+      title: '合宿',
+      start: `${DAY}T10:00`,
+      end: `${NEXT_DAY}T12:00`,
+      resourceId: 'room-a',
+    };
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      events: [event],
+      eventConstraint: RULES,
+      callbacks: { onEventChange, onOperationRejected },
+    });
+    mockAllColumnRects(container);
+    const allDayItemEl = container.querySelector('[data-koyomi="allday-event"]');
+    if (allDayItemEl === null) {
+      throw new Error('終日行のアイテムが見つかりません');
+    }
+
+    firePointerDown(allDayItemEl, columnCenterX(0), 10);
+    movePointer(columnCenterX(1), 10);
+    expect(sink.current?.state.dragPreview).toMatchObject({
+      allDay: true,
+      resourceId: 'room-b',
+      invalid: true,
+    });
+
+    releasePointer(columnCenterX(1), 10);
+    expect(onEventChange).not.toHaveBeenCalled();
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({ resourceId: 'room-a' });
+    expect(onOperationRejected).toHaveBeenCalledWith({
+      action: 'move',
+      reason: 'constraint',
+      occurrence: expect.objectContaining({ eventId: 'ev-multi-day' }),
+    });
+  });
+
+  it('終日イベントは時間帯の制約の対象外のため、同じ制約のもとでもプレビューは有効で、確定も通る', () => {
+    const onOperationRejected = vi.fn();
+    const event: CalendarEvent = {
+      id: 'ev-all-day',
+      title: '休暇',
+      start: DAY,
+      end: NEXT_DAY,
+      allDay: true,
+      resourceId: 'room-a',
+    };
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      events: [event],
+      eventConstraint: RULES,
+      callbacks: { onOperationRejected },
+    });
+    mockAllColumnRects(container);
+    const allDayItemEl = container.querySelector('[data-koyomi="allday-event"]');
+    if (allDayItemEl === null) {
+      throw new Error('終日アイテムが見つかりません');
+    }
+
+    firePointerDown(allDayItemEl, columnCenterX(0), 10);
+    movePointer(columnCenterX(1), 10);
+    expect(sink.current?.state.dragPreview?.invalid).toBeUndefined();
+
+    releasePointer(columnCenterX(1), 10);
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({ resourceId: 'room-b' });
+    expect(onOperationRejected).not.toHaveBeenCalled();
+  });
+});
+
+/** ポインタの識別情報（複数のポインタが同時に存在する場面の検証用）。 */
+interface PointerIdentity {
+  pointerId: number;
+  isPrimary: boolean;
+}
+
+/** 最初に触れた指（主ポインタ）。 */
+const FIRST_POINTER: PointerIdentity = { pointerId: 1, isPrimary: true };
+/** 1 本目が触れている間に触れた 2 本目の指（主ポインタでない）。 */
+const SECOND_POINTER: PointerIdentity = { pointerId: 2, isPrimary: false };
+
+/**
+ * ポインタの識別情報（`pointerId` / `isPrimary`）を持つポインタイベントを作る。
+ * 他のヘルパと同じく `MouseEvent` を土台にする（`PointerEvent` の実装有無に依存しない）。
+ */
+function pointerEventOf(
+  type: string,
+  clientX: number,
+  clientY: number,
+  pointer: PointerIdentity,
+): MouseEvent {
+  const event = new MouseEvent(type, {
+    clientX,
+    clientY,
+    button: 0,
+    bubbles: true,
+    cancelable: true,
+  });
+  Object.defineProperty(event, 'pointerId', { value: pointer.pointerId });
+  Object.defineProperty(event, 'isPrimary', { value: pointer.isPrimary });
+  // 指（タッチ）のポインタとして作る。機器の種類が空のイベントは合成イベントとみなされる
+  Object.defineProperty(event, 'pointerType', { value: 'touch' });
+  return event;
+}
+
+/** 識別情報付きのポインタイベントを document へディスパッチする（同期）。 */
+function dispatchPointer(
+  type: string,
+  clientX: number,
+  clientY: number,
+  pointer: PointerIdentity,
+): void {
+  act(() => {
+    document.dispatchEvent(pointerEventOf(type, clientX, clientY, pointer));
+  });
+}
+
+describe('useResourceGridDrag - 複数のポインタ（マルチタッチ）', () => {
+  it('主ポインタでない pointerdown では作成ドラッグが始まらない', () => {
+    const onSelectRange = vi.fn();
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      callbacks: { onSelectRange },
+    });
+    mockAllColumnRects(container);
+    const down = pointerEventOf('pointerdown', columnCenterX(1), 300, SECOND_POINTER);
+
+    fireEvent(getColumnElement(container, 1), down);
+    dispatchPointer('pointermove', columnCenterX(1), 420, SECOND_POINTER);
+    expect(sink.current?.api.getState().dragPreview).toBeNull();
+    dispatchPointer('pointerup', columnCenterX(1), 420, SECOND_POINTER);
+
+    expect(onSelectRange).not.toHaveBeenCalled();
+    expect(sink.current?.api.getEvents()).toHaveLength(0);
+    // 既定動作も抑止しない（ドラッグとして扱っていないため）
+    expect(down.defaultPrevented).toBe(false);
+  });
+
+  it('主ポインタでない pointerdown では予定の移動が始まらない', () => {
+    const onEventChange = vi.fn();
+    const event: CalendarEvent = {
+      id: 'ev-second-finger',
+      title: '会議',
+      start: `${DAY}T10:00`,
+      end: `${DAY}T11:00`,
+      resourceId: 'room-a',
+    };
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      events: [event],
+      callbacks: { onEventChange },
+    });
+    mockAllColumnRects(container);
+
+    fireEvent(
+      getEventElement(container, 'ev-second-finger', `${DAY}T10:00`),
+      pointerEventOf('pointerdown', columnCenterX(0), 630, SECOND_POINTER),
+    );
+    dispatchPointer('pointermove', columnCenterX(1), 720, SECOND_POINTER);
+    dispatchPointer('pointerup', columnCenterX(1), 720, SECOND_POINTER);
+
+    expect(onEventChange).not.toHaveBeenCalled();
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({
+      start: `${DAY}T10:00`,
+      resourceId: 'room-a',
+    });
+  });
+
+  it('移動ドラッグ中に 2 本目の指が別の列に触れて離れても、ドラッグは続き、予定は作成されない', () => {
+    const onEventChange = vi.fn();
+    const event: CalendarEvent = {
+      id: 'ev-held',
+      title: '会議',
+      start: `${DAY}T10:00`,
+      end: `${DAY}T11:00`,
+      resourceId: 'room-a',
+    };
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      events: [event],
+      callbacks: { onEventChange },
+    });
+    mockAllColumnRects(container);
+
+    fireEvent(
+      getEventElement(container, 'ev-held', `${DAY}T10:00`),
+      pointerEventOf('pointerdown', columnCenterX(0), 630, FIRST_POINTER),
+    );
+    dispatchPointer('pointermove', columnCenterX(0), 690, FIRST_POINTER); // +1 時間
+
+    // 2 本目の指が room-b 列の空き領域に触れて、すぐ離れる
+    fireEvent(
+      getColumnElement(container, 1),
+      pointerEventOf('pointerdown', columnCenterX(1), 300, SECOND_POINTER),
+    );
+    dispatchPointer('pointerup', columnCenterX(1), 300, SECOND_POINTER);
+
+    expect(sink.current?.api.getEvents()).toHaveLength(1);
+    expect(onEventChange).not.toHaveBeenCalled();
+    expect(sink.current?.api.getState().dragPreview?.kind).toBe('move');
+
+    // 1 本目の指を離すと、その位置で移動が確定する
+    dispatchPointer('pointerup', columnCenterX(0), 690, FIRST_POINTER);
+    expect(onEventChange).toHaveBeenCalledTimes(1);
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({
+      start: at(`${DAY}T11:00`),
+      end: at(`${DAY}T12:00`),
+      resourceId: 'room-a',
+    });
+  });
+
+  it('進行中のドラッグは、別のポインタの pointermove / pointercancel を無視する', () => {
+    const onSelectRange = vi.fn();
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      callbacks: { onSelectRange },
+    });
+    mockAllColumnRects(container);
+    const x = columnCenterX(0);
+
+    fireEvent(getColumnElement(container, 0), pointerEventOf('pointerdown', x, 600, FIRST_POINTER));
+    dispatchPointer('pointermove', x, 660, FIRST_POINTER); // 10:00〜11:00
+    dispatchPointer('pointermove', x, 900, SECOND_POINTER);
+    dispatchPointer('pointercancel', 0, 0, SECOND_POINTER);
+
+    expect(sink.current?.api.getState().dragPreview?.range).toEqual({
+      start: at(`${DAY}T10:00`),
+      end: at(`${DAY}T11:00`),
+    });
+    dispatchPointer('pointerup', x, 660, FIRST_POINTER);
+    expect(onSelectRange).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('useResourceGridDrag - 書字方向が RTL の文書でのキーボード操作', () => {
+  beforeEach(() => {
+    document.documentElement.dir = 'rtl';
+  });
+
+  afterEach(() => {
+    document.documentElement.removeAttribute('dir');
+  });
+
+  it('← は画面上の左隣の列（列が右から左へ並ぶため、並び順で次のリソース）へ移動する', async () => {
+    const event: CalendarEvent = {
+      id: 'ev-rtl-left',
+      title: '会議',
+      start: `${DAY}T10:00`,
+      end: `${DAY}T11:00`,
+      resourceId: 'room-a',
+    };
+    const { container, sink } = renderHarness({ resources: [ROOM_A, ROOM_B], events: [event] });
+
+    await act(async () => {
+      fireEvent.keyDown(getEventElement(container, 'ev-rtl-left', `${DAY}T10:00`), {
+        key: 'ArrowLeft',
+      });
+    });
+
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({ resourceId: 'room-b' });
+  });
+
+  it('→ は画面上の右隣の列（並び順で前のリソース）へ移動する', async () => {
+    const event: CalendarEvent = {
+      id: 'ev-rtl-right',
+      title: '会議',
+      start: `${DAY}T10:00`,
+      end: `${DAY}T11:00`,
+      resourceId: 'room-b',
+    };
+    const { container, sink } = renderHarness({ resources: [ROOM_A, ROOM_B], events: [event] });
+
+    await act(async () => {
+      fireEvent.keyDown(getEventElement(container, 'ev-rtl-right', `${DAY}T10:00`), {
+        key: 'ArrowRight',
+      });
+    });
+
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({ resourceId: 'room-a' });
+  });
+
+  it('複数日表示では、← は同一リソース内の翌日の列（画面上の左隣）へ移動する', async () => {
+    const event: CalendarEvent = {
+      id: 'ev-rtl-days',
+      title: '会議',
+      start: `${DAY}T10:00`,
+      end: `${DAY}T11:00`,
+      resourceId: 'room-a',
+    };
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      resourceViewDays: 2,
+      events: [event],
+    });
+
+    await act(async () => {
+      fireEvent.keyDown(getEventElement(container, 'ev-rtl-days', `${DAY}T10:00`), {
+        key: 'ArrowLeft',
+      });
+    });
+
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({
+      start: at(`${NEXT_DAY}T10:00`),
+      end: at(`${NEXT_DAY}T11:00`),
+      resourceId: 'room-a',
+    });
+  });
+
+  it('↑ / ↓ の時間移動は書字方向に依存しない', async () => {
+    const event: CalendarEvent = {
+      id: 'ev-rtl-vertical',
+      title: '会議',
+      start: `${DAY}T10:00`,
+      end: `${DAY}T11:00`,
+      resourceId: 'room-a',
+    };
+    const { container, sink } = renderHarness({ resources: [ROOM_A, ROOM_B], events: [event] });
+
+    await act(async () => {
+      fireEvent.keyDown(getEventElement(container, 'ev-rtl-vertical', `${DAY}T10:00`), {
+        key: 'ArrowDown',
+      });
+    });
+
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({
+      start: at(`${DAY}T10:15`),
+      end: at(`${DAY}T11:15`),
+      resourceId: 'room-a',
+    });
+  });
+});
+
+describe('useResourceGridDrag - ポインタを止めたままグリッドがスクロールした場合', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** `requestAnimationFrame` を差し替え、予約されたフレームを 1 つずつ手動で実行できるようにする。 */
+  function stubAnimationFrames(): { runFrame: () => void } {
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback): number => {
+      const id = nextId;
+      nextId += 1;
+      frames.set(id, callback);
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number): void => {
+      frames.delete(id);
+    });
+    return {
+      runFrame: (): void => {
+        act(() => {
+          for (const [id, callback] of frames) {
+            frames.delete(id);
+            callback(0);
+            return;
+          }
+        });
+      },
+    };
+  }
+
+  /**
+   * スクロールコンテナ（ルートの `resource`）を高さ 600px の窓にし、列の矩形がスクロール位置の
+   * 分だけ上へずれるようにする（列の高さは 1440px = 1 分 1px のまま）。
+   */
+  function mockScrollableRoot(container: HTMLElement): HTMLElement {
+    const root = container.querySelector('[data-koyomi="resource"]');
+    if (!(root instanceof HTMLElement)) {
+      throw new Error('リソースビューのルート要素が見つかりません');
+    }
+    vi.spyOn(root, 'getBoundingClientRect').mockReturnValue(
+      DOMRect.fromRect({ x: 0, y: 0, width: 2 * COLUMN_WIDTH, height: 600 }),
+    );
+    container.querySelectorAll('[data-koyomi="resource-column"]').forEach((element, index) => {
+      vi.spyOn(element, 'getBoundingClientRect').mockImplementation(() =>
+        DOMRect.fromRect({
+          x: index * COLUMN_WIDTH,
+          y: -root.scrollTop,
+          width: COLUMN_WIDTH,
+          height: COLUMN_HEIGHT,
+        }),
+      );
+    });
+    return root;
+  }
+
+  /** ホイールやトラックパッドによるスクロールを再現する（位置を変えて scroll イベントを発火する）。 */
+  function scrollRootTo(root: HTMLElement, scrollTop: number): void {
+    act(() => {
+      root.scrollTop = scrollTop;
+      root.dispatchEvent(new Event('scroll'));
+    });
+  }
+
+  it('オートスクロールでグリッドが動くと、プレビューはポインタ直下の時刻へ追従し、離した結果と一致する', () => {
+    const frames = stubAnimationFrames();
+    const onSelectRange = vi.fn();
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      callbacks: { onSelectRange },
+    });
+    const root = mockScrollableRoot(container);
+    const x = columnCenterX(0);
+
+    firePointerDown(getColumnElement(container, 0), x, 300); // 05:00
+    movePointer(x, 596); // コンテナ下端（600）の手前で止める
+    expect(sink.current?.api.getState().dragPreview?.range).toEqual({
+      start: at(`${DAY}T05:00`),
+      end: at(`${DAY}T10:00`),
+    });
+
+    // ポインタは動かさず、オートスクロールだけが 9 フレーム進む（1 フレームあたり約 13.3px）
+    for (let frame = 0; frame < 9; frame += 1) {
+      frames.runFrame();
+    }
+    expect(root.scrollTop).toBeCloseTo(120);
+
+    // ポインタ（y=596）の直下は 716 分 → 12:00 にスナップ
+    const shown = sink.current?.api.getState().dragPreview?.range;
+    expect(shown).toEqual({ start: at(`${DAY}T05:00`), end: at(`${DAY}T12:00`) });
+
+    releasePointer(x, 596);
+    expect(onSelectRange).toHaveBeenCalledWith({
+      range: shown,
+      allDay: false,
+      resourceId: 'room-a',
+    });
+  });
+
+  it('ドラッグ中にホイール等でグリッドがスクロールされると、最後のポインタ位置からプレビューを計算し直す', () => {
+    const event: CalendarEvent = {
+      id: 'ev-wheel',
+      title: '会議',
+      start: `${DAY}T05:00`,
+      end: `${DAY}T06:00`,
+      resourceId: 'room-a',
+    };
+    const { container, sink } = renderHarness({ resources: [ROOM_A, ROOM_B], events: [event] });
+    const root = mockScrollableRoot(container);
+
+    firePointerDown(getEventElement(container, 'ev-wheel', `${DAY}T05:00`), columnCenterX(0), 330);
+    movePointer(columnCenterX(1), 360); // room-b 列へ、+30 分（端から離れているためオートスクロールはしない）
+    scrollRootTo(root, 120);
+
+    // ポインタ直下は 480 分。掴んだ位置（5:30）との差 +2 時間 30 分
+    const shown = sink.current?.api.getState().dragPreview;
+    expect(shown).toMatchObject({
+      range: { start: at(`${DAY}T07:30`), end: at(`${DAY}T08:30`) },
+      resourceId: 'room-b',
+    });
+
+    releasePointer(columnCenterX(1), 360);
+    expect(sink.current?.api.getEvents()[0]).toMatchObject({
+      start: at(`${DAY}T07:30`),
+      end: at(`${DAY}T08:30`),
+      resourceId: 'room-b',
+    });
+  });
+
+  it('予定を押しただけでポインタを動かしていない間のスクロールでは、移動にならない', () => {
+    const onEventChange = vi.fn();
+    const event: CalendarEvent = {
+      id: 'ev-pressed',
+      title: '会議',
+      start: `${DAY}T05:00`,
+      end: `${DAY}T06:00`,
+      resourceId: 'room-a',
+    };
+    const { container, sink } = renderHarness({
+      resources: [ROOM_A, ROOM_B],
+      events: [event],
+      callbacks: { onEventChange },
+    });
+    const root = mockScrollableRoot(container);
+
+    firePointerDown(
+      getEventElement(container, 'ev-pressed', `${DAY}T05:00`),
+      columnCenterX(0),
+      330,
+    );
+    scrollRootTo(root, 120);
+
+    expect(sink.current?.api.getState().dragPreview).toBeNull();
+    releasePointer(columnCenterX(0), 330);
+    expect(onEventChange).not.toHaveBeenCalled();
   });
 });

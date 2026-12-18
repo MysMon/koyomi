@@ -392,12 +392,56 @@ describe('parseRecurrenceRule', () => {
       ['FREQ=MONTHLY;BYDAY=MO,WE', { code: 'monthlyByDayMultipleTokensUnsupported' }],
       ['FREQ=MONTHLY;BYDAY=MO', { code: 'monthlyByDayOrdinalRequired' }],
       ['FREQ=MONTHLY;BYDAY=5MO', { code: 'monthlyByDayOrdinalOutOfRange' }],
+      ['FREQ=MONTHLY;BYMONTHDAY=-2', { code: 'monthlyByMonthDayOutOfRange' }],
+      ['FREQ=MONTHLY;BYMONTHDAY=32', { code: 'monthlyByMonthDayOutOfRange' }],
+      ['FREQ=MONTHLY;BYMONTHDAY=0', { code: 'monthlyByMonthDayOutOfRange' }],
+      ['FREQ=DAILY;COUNT=0', { code: 'countOutOfRange' }],
     ];
 
     it.each(cases)('%s → %j', (rrule, expectedReason) => {
       const result = parseRecurrenceRule({ rrule, dtstart: TOKYO_JULY_1_9AM, timeZone: TOKYO });
       expect(result.kind).toBe('unsupported');
       expect(result.kind === 'unsupported' && result.reason).toEqual(expectedReason);
+    });
+  });
+});
+
+describe('parseRecurrenceRule が editable として返す状態', () => {
+  it.each([
+    'FREQ=DAILY',
+    'FREQ=DAILY;COUNT=1',
+    'FREQ=WEEKLY;BYDAY=MO,WE',
+    'FREQ=WEEKLY;BYDAY=MO,MO',
+    'FREQ=MONTHLY;BYMONTHDAY=1',
+    'FREQ=MONTHLY;BYMONTHDAY=31',
+    'FREQ=MONTHLY;BYMONTHDAY=-1',
+    'FREQ=MONTHLY;BYDAY=-1FR',
+    'FREQ=YEARLY;INTERVAL=2;UNTIL=20300101T000000Z',
+  ])('%s の状態は validateRecurrenceRuleState を通り、そのまま RRULE へ戻せる', (rrule) => {
+    const parsed = parseRecurrenceRule({ rrule, dtstart: TOKYO_JULY_1_9AM, timeZone: TOKYO });
+    expect(parsed.kind).toBe('editable');
+    if (parsed.kind !== 'editable') {
+      return;
+    }
+    expect(validateRecurrenceRuleState(parsed.state)).toEqual([]);
+    expect(() =>
+      buildRecurrenceRuleString({
+        state: parsed.state,
+        dtstart: TOKYO_JULY_1_9AM,
+        timeZone: TOKYO,
+      }),
+    ).not.toThrow();
+  });
+
+  it('BYDAY に同じ曜日が重複していても、重複を除いた曜日になる', () => {
+    const parsed = parseRecurrenceRule({
+      rrule: 'FREQ=WEEKLY;BYDAY=MO,MO,WE',
+      dtstart: TOKYO_JULY_1_9AM,
+      timeZone: TOKYO,
+    });
+    expect(parsed).toEqual({
+      kind: 'editable',
+      state: { freq: 'weekly', interval: 1, byWeekday: [1, 3], end: { type: 'never' } },
     });
   });
 });

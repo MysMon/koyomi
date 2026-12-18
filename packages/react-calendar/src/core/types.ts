@@ -1250,9 +1250,10 @@ export interface CalendarOptions {
  *
  * `initialView` / `initialDate` / `initialCollapsedResourceIds` を除く
  * {@link CalendarOptions} のフィールドを部分的に指定できる。`onEventsChange` /
- * `onRangeChange` / `eventConstraint` の 3 つだけは `null` を渡すことで
- * 「登録済みのコールバックの解除」「配置制約の解除」ができる（フィールド自体を
- * 省略した場合は「変更しない」、`null` を渡した場合は「解除する」の意味になる）。
+ * `onRangeChange` / `eventConstraint` / `allDayMaxEvents` / `timelineMaxLanes` は
+ * `null` を渡すことで「登録済みのコールバックの解除」「配置制約の解除」
+ * 「上限の解除（無制限へ戻す）」ができる（フィールド自体を省略した場合は
+ * 「変更しない」、`null` を渡した場合は「解除する」の意味になる）。
  */
 export type CalendarOptionsPatch = Partial<
   Omit<
@@ -1263,8 +1264,20 @@ export type CalendarOptionsPatch = Partial<
     | 'onEventsChange'
     | 'onRangeChange'
     | 'eventConstraint'
+    | 'allDayMaxEvents'
+    | 'timelineMaxLanes'
   >
 > & {
+  /**
+   * 終日行に表示する最大件数（{@link CalendarOptions.allDayMaxEvents}）。
+   * `null` を渡すと上限を解除する（無制限に戻す）。
+   */
+  allDayMaxEvents?: number | null;
+  /**
+   * タイムラインビューの行内に表示する最大レーン数（{@link CalendarOptions.timelineMaxLanes}）。
+   * `null` を渡すと上限を解除する（無制限に戻す）。
+   */
+  timelineMaxLanes?: number | null;
   /**
    * イベントのドロップ先を制限する既定値（{@link CalendarOptions.eventConstraint}）。
    * `null` を渡すと設定済みの配置制約を解除する（制約なしに戻す）。
@@ -1452,13 +1465,20 @@ export interface CalendarApi {
   createEvent(input: CalendarEventInput): CalendarEvent;
   /**
    * イベントを更新する。
+   *
+   * 時間指定のイベントに `{ allDay: true }` だけを指定した場合（`start` / `end` を含まない
+   * `patch`）は、`start` / `end` も、時間指定の範囲がかかっていた日をすべて含む終日の範囲へ
+   * 書き換える（イベントのタイムゾーンにおける日付。終了がちょうど 0:00 なら、その日は含まない）。
+   *
    * @param id - 対象イベントの ID
    * @param patch - 変更内容
    * @param target - 繰り返しイベントの場合の対象オカレンスと適用範囲。
    *   単発イベントでは省略する。
    * @returns 影響を受けた各イベントの before/after 一覧（undo の実装に使う。
    *   単発イベントの変更では対象イベント 1 件のみ、繰り返しのスコープ操作
-   *   （オーバーライド生成・シリーズ分割）では影響を受けたイベントすべてを含む）
+   *   （オーバーライド生成・シリーズ分割）では影響を受けたイベントすべてを含む）。
+   *   無変化のパッチでは空配列を返し、イベント一覧を置き換えない
+   *   （{@link CalendarOptions.onEventsChange} も購読者への通知も行わない）
    */
   updateEvent(
     id: EventId,
@@ -1484,12 +1504,21 @@ export interface CalendarApi {
   getViewModel(): CalendarViewModel;
   /** 現在のビューが表示している日時範囲を返す。 */
   getVisibleRange(): DateRange;
-  /** 指定範囲のオカレンス一覧を返す（開始時刻順）。 */
+  /**
+   * 指定範囲のオカレンス一覧を返す（開始時刻順）。
+   *
+   * イベント一覧・表示タイムゾーン・`defaultEventMinutes`・`range` が変わらない間は
+   * 同じ配列を返す。戻り値の配列・各オカレンスは変更しないこと。
+   */
   getOccurrences(range: DateRange): readonly EventOccurrence[];
 
   // --- ドラッグプレビュー ---
 
-  /** ドラッグ操作のプレビューを設定する（`null` で解除）。 */
+  /**
+   * ドラッグ操作のプレビューを設定する（`null` で解除）。
+   *
+   * 内容が現在のプレビューと等しい場合は状態を変えず、購読者にも通知しない。
+   */
   setDragPreview(preview: DragPreview | null): void;
 
   // --- リソースの階層グルーピング ---

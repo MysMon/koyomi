@@ -62,6 +62,26 @@ describe('normalizeRRuleString', () => {
     expect(() => normalizeRRuleString('FREQ=BOGUS')).toThrow(Error);
   });
 
+  it.each(['FREQ=DAILY;COUNT=-1', 'FREQ=DAILY;COUNT=1.5', 'FREQ=DAILY;COUNT=abc'])(
+    'COUNT が 0 以上の整数でない %s には Error を投げる',
+    (rrule) => {
+      expect(() => normalizeRRuleString(rrule)).toThrow(/COUNT/);
+    },
+  );
+
+  it('COUNT=0 は受け付ける（オカレンスを 1 件も持たないルールになる）', () => {
+    expect(normalizeRRuleString('FREQ=DAILY;COUNT=0')).toBe('FREQ=DAILY;COUNT=0');
+    const dtstart = new Date('2026-07-01T00:00:00Z');
+    expect(
+      expandRecurrence({
+        rrule: 'FREQ=DAILY;COUNT=0',
+        dtstart,
+        timeZone: TOKYO,
+        range: { start: dtstart, end: new Date('2026-08-01T00:00:00Z') },
+      }),
+    ).toEqual([]);
+  });
+
   it('BYDAY の値が不正な場合は Error を投げる', () => {
     expect(() => normalizeRRuleString('FREQ=WEEKLY;BYDAY=mo')).toThrow(Error);
   });
@@ -598,6 +618,48 @@ describe('expandRecurrence', () => {
       ]);
     });
 
+    it('1970 年より前の dtstart にミリ秒があっても、dtstart 自身が最初のオカレンスになり以降もミリ秒まで一致する', () => {
+      const dtstart = new Date('1965-03-01T08:00:00.250+09:00');
+      const result = expandRecurrence({
+        rrule: 'FREQ=DAILY;COUNT=3',
+        dtstart,
+        timeZone: TOKYO,
+        range: { start: dtstart, end: new Date('1965-04-01T00:00:00Z') },
+      });
+      expect(toISO(result)).toEqual([
+        '1965-02-28T23:00:00.250Z',
+        '1965-03-01T23:00:00.250Z',
+        '1965-03-02T23:00:00.250Z',
+      ]);
+    });
+
+    it('ミリ秒を持つ dtstart と秒単位で同時刻の UNTIL は、そのオカレンスを含まない（UNTIL より後に始まるため）', () => {
+      const dtstart = new Date('2026-07-01T00:00:00.500Z'); // 東京 9:00:00.500
+      const result = expandRecurrence({
+        // UNTIL は東京の現地時刻 7/3 9:00:00（3 件目の 9:00:00.500 より前）
+        rrule: 'FREQ=DAILY;UNTIL=20260703T090000Z',
+        dtstart,
+        timeZone: TOKYO,
+        range: { start: dtstart, end: new Date('2026-08-01T00:00:00Z') },
+      });
+      expect(toISO(result)).toEqual(['2026-07-01T00:00:00.500Z', '2026-07-02T00:00:00.500Z']);
+    });
+
+    it.each([
+      ['FREQ=HOURLY;COUNT=3', ['00:00:00.250', '01:00:00.250', '02:00:00.250']],
+      ['FREQ=MINUTELY;INTERVAL=30;COUNT=3', ['00:00:00.250', '00:30:00.250', '01:00:00.250']],
+      ['FREQ=SECONDLY;INTERVAL=20;COUNT=3', ['00:00:00.250', '00:00:20.250', '00:00:40.250']],
+    ])('%s でも、2 件目以降のオカレンスが dtstart と同じミリ秒を保つ', (rrule, times) => {
+      const dtstart = new Date('2026-07-01T00:00:00.250Z');
+      const result = expandRecurrence({
+        rrule,
+        dtstart,
+        timeZone: TOKYO,
+        range: { start: dtstart, end: new Date('2026-07-02T00:00:00Z') },
+      });
+      expect(toISO(result)).toEqual(times.map((time) => `2026-07-01T${time}Z`));
+    });
+
     it('dtstart にミリ秒がある場合、exdates もミリ秒まで一致するオカレンスのみ正しく除外する', () => {
       const dtstart = new Date('2026-07-01T00:00:00.500Z');
       const result = expandRecurrence({
@@ -608,6 +670,421 @@ describe('expandRecurrence', () => {
         range: { start: new Date('2026-06-01T00:00:00Z'), end: new Date('2026-08-01T00:00:00Z') },
       });
       expect(toISO(result)).toEqual(['2026-07-01T00:00:00.500Z', '2026-07-03T00:00:00.500Z']);
+    });
+  });
+
+  describe('開始から長い期間が経過したシリーズの展開（範囲が DTSTART から遠い場合）', () => {
+    const DAY_MS = 86_400_000;
+    /** 東京（UTC+9・DST なし）の現地日時を表す Date を作る。 */
+    const tokyo = (isoLocal: string): Date => new Date(`${isoLocal}+09:00`);
+    /** 東京の現地日時の範囲（[start, end)）を作る。 */
+    const tokyoRange = (start: string, end: string) => ({ start: tokyo(start), end: tokyo(end) });
+    /** 起点から `stepMs` 間隔で進めた時刻のうち、範囲内のものを返す（期待値の独立した計算）。 */
+    const everyStepInRange = (
+      origin: Date,
+      stepMs: number,
+      range: { start: Date; end: Date },
+    ): string[] => {
+      const expected: string[] = [];
+      for (let ms = origin.getTime(); ms < range.end.getTime(); ms += stepMs) {
+        if (ms >= range.start.getTime()) {
+          expected.push(new Date(ms).toISOString());
+        }
+      }
+      return expected;
+    };
+
+    it('FREQ=DAILY: 26 年前に始まったシリーズでも、範囲内の各日に 1 件ずつ現れる', () => {
+      const result = expandRecurrence({
+        rrule: 'FREQ=DAILY',
+        dtstart: tokyo('2000-01-01T09:00:00'),
+        timeZone: TOKYO,
+        range: tokyoRange('2026-07-13T00:00:00', '2026-07-16T00:00:00'),
+      });
+      expect(toISO(result)).toEqual([
+        '2026-07-13T00:00:00.000Z',
+        '2026-07-14T00:00:00.000Z',
+        '2026-07-15T00:00:00.000Z',
+      ]);
+    });
+
+    it('FREQ=DAILY;INTERVAL=3: 起点から 3 日おきの位相を保つ', () => {
+      const dtstart = tokyo('2000-01-01T09:00:00');
+      const range = tokyoRange('2026-07-01T00:00:00', '2026-07-15T00:00:00');
+      const result = expandRecurrence({
+        rrule: 'FREQ=DAILY;INTERVAL=3',
+        dtstart,
+        timeZone: TOKYO,
+        range,
+      });
+      const expected = everyStepInRange(dtstart, 3 * DAY_MS, range);
+      expect(expected).toHaveLength(5);
+      expect(toISO(result)).toEqual(expected);
+    });
+
+    it('FREQ=WEEKLY（BYDAY なし）: 起点の曜日（木曜）に毎週現れる', () => {
+      // 2015-01-01 は木曜
+      const result = expandRecurrence({
+        rrule: 'FREQ=WEEKLY',
+        dtstart: tokyo('2015-01-01T10:00:00'),
+        timeZone: TOKYO,
+        range: tokyoRange('2026-07-13T00:00:00', '2026-07-27T00:00:00'),
+      });
+      expect(toISO(result)).toEqual(['2026-07-16T01:00:00.000Z', '2026-07-23T01:00:00.000Z']);
+    });
+
+    it('FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR: 起点の週から数えた隔週の位相を保ち、週内の全曜日が現れる', () => {
+      // 2020-01-08 は水曜。その週（月曜 2020-01-06 始まり）を 0 週目として偶数週だけに現れる
+      const range = tokyoRange('2026-07-01T00:00:00', '2026-08-01T00:00:00');
+      const result = expandRecurrence({
+        rrule: 'FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR',
+        dtstart: tokyo('2020-01-08T09:00:00'),
+        timeZone: TOKYO,
+        range,
+      });
+      const firstMonday = tokyo('2020-01-06T09:00:00');
+      const expected = [0, 2, 4]
+        .flatMap((offsetDays) =>
+          everyStepInRange(
+            new Date(firstMonday.getTime() + offsetDays * DAY_MS),
+            14 * DAY_MS,
+            range,
+          ),
+        )
+        .sort();
+      expect(expected.length).toBeGreaterThanOrEqual(6);
+      expect(toISO(result)).toEqual(expected);
+    });
+
+    it('FREQ=MONTHLY（BYMONTHDAY なし）: 起点が 31 日なら 31 日のある月だけに現れる', () => {
+      const result = expandRecurrence({
+        rrule: 'FREQ=MONTHLY',
+        dtstart: tokyo('2010-01-31T09:00:00'),
+        timeZone: TOKYO,
+        range: tokyoRange('2026-01-01T00:00:00', '2027-01-01T00:00:00'),
+      });
+      expect(toISO(result)).toEqual([
+        '2026-01-31T00:00:00.000Z',
+        '2026-03-31T00:00:00.000Z',
+        '2026-05-31T00:00:00.000Z',
+        '2026-07-31T00:00:00.000Z',
+        '2026-08-31T00:00:00.000Z',
+        '2026-10-31T00:00:00.000Z',
+        '2026-12-31T00:00:00.000Z',
+      ]);
+    });
+
+    it('FREQ=MONTHLY;INTERVAL=5: 起点の月から 5 か月おきの位相を保つ', () => {
+      // 2011-03 を起点に 5 か月おき: …, 2025-10, 2026-03, 2026-08, 2027-01, …
+      const result = expandRecurrence({
+        rrule: 'FREQ=MONTHLY;INTERVAL=5',
+        dtstart: tokyo('2011-03-10T09:00:00'),
+        timeZone: TOKYO,
+        range: tokyoRange('2026-01-01T00:00:00', '2027-01-01T00:00:00'),
+      });
+      expect(toISO(result)).toEqual(['2026-03-10T00:00:00.000Z', '2026-08-10T00:00:00.000Z']);
+    });
+
+    it('FREQ=MONTHLY;BYDAY=-1FR: 各月の最終金曜に現れる', () => {
+      const result = expandRecurrence({
+        rrule: 'FREQ=MONTHLY;BYDAY=-1FR',
+        dtstart: tokyo('2012-01-27T18:00:00'),
+        timeZone: TOKYO,
+        range: tokyoRange('2026-07-01T00:00:00', '2026-09-01T00:00:00'),
+      });
+      expect(toISO(result)).toEqual(['2026-07-31T09:00:00.000Z', '2026-08-28T09:00:00.000Z']);
+    });
+
+    it('FREQ=YEARLY: 起点が 2 月 29 日ならうるう年だけに現れる', () => {
+      const result = expandRecurrence({
+        rrule: 'FREQ=YEARLY',
+        dtstart: tokyo('2000-02-29T09:00:00'),
+        timeZone: TOKYO,
+        range: tokyoRange('2025-01-01T00:00:00', '2030-01-01T00:00:00'),
+      });
+      expect(toISO(result)).toEqual(['2028-02-29T00:00:00.000Z']);
+    });
+
+    it('FREQ=YEARLY;INTERVAL=3: 起点の年から 3 年おきの位相を保つ', () => {
+      const result = expandRecurrence({
+        rrule: 'FREQ=YEARLY;INTERVAL=3',
+        dtstart: tokyo('2001-05-20T09:00:00'),
+        timeZone: TOKYO,
+        range: tokyoRange('2024-01-01T00:00:00', '2030-01-01T00:00:00'),
+      });
+      expect(toISO(result)).toEqual(['2025-05-20T00:00:00.000Z', '2028-05-20T00:00:00.000Z']);
+    });
+
+    it('COUNT 付き: 起点から数えた回数で打ち切る（最後の 1 件まで現れ、その先には現れない）', () => {
+      const dtstart = tokyo('2000-01-01T09:00:00');
+      const lastMs = dtstart.getTime() + 9699 * DAY_MS;
+      const result = expandRecurrence({
+        rrule: 'FREQ=DAILY;COUNT=9700',
+        dtstart,
+        timeZone: TOKYO,
+        range: { start: new Date(lastMs - DAY_MS), end: new Date(lastMs + 30 * DAY_MS) },
+      });
+      expect(toISO(result)).toEqual([
+        new Date(lastMs - DAY_MS).toISOString(),
+        new Date(lastMs).toISOString(),
+      ]);
+    });
+
+    it('UNTIL 付き: UNTIL と同時刻のオカレンスまで現れる', () => {
+      // 2015-01-07 は水曜。UNTIL は東京の現地時刻 2026-07-15 09:00
+      const result = expandRecurrence({
+        rrule: 'FREQ=WEEKLY;UNTIL=20260715T090000Z',
+        dtstart: tokyo('2015-01-07T09:00:00'),
+        timeZone: TOKYO,
+        range: tokyoRange('2026-07-01T00:00:00', '2026-08-01T00:00:00'),
+      });
+      expect(toISO(result)).toEqual([
+        '2026-07-01T00:00:00.000Z',
+        '2026-07-08T00:00:00.000Z',
+        '2026-07-15T00:00:00.000Z',
+      ]);
+    });
+
+    it('FREQ=HOURLY;INTERVAL=5: 起点から 5 時間おきの位相を保つ（日をまたいでも崩れない）', () => {
+      const dtstart = new Date('2020-01-01T00:00:00Z');
+      const range = {
+        start: new Date('2026-07-15T00:00:00Z'),
+        end: new Date('2026-07-16T00:00:00Z'),
+      };
+      const result = expandRecurrence({
+        rrule: 'FREQ=HOURLY;INTERVAL=5',
+        dtstart,
+        timeZone: UTC,
+        range,
+      });
+      const expected = everyStepInRange(dtstart, 5 * 3_600_000, range);
+      expect(expected.length).toBeGreaterThanOrEqual(4);
+      expect(toISO(result)).toEqual(expected);
+    });
+
+    it('FREQ=MINUTELY;INTERVAL=90: 起点から 90 分おきの位相を保つ', () => {
+      const dtstart = new Date('2024-01-01T00:20:00Z');
+      const range = {
+        start: new Date('2026-07-15T00:00:00Z'),
+        end: new Date('2026-07-15T12:00:00Z'),
+      };
+      const result = expandRecurrence({
+        rrule: 'FREQ=MINUTELY;INTERVAL=90',
+        dtstart,
+        timeZone: UTC,
+        range,
+      });
+      const expected = everyStepInRange(dtstart, 90 * 60_000, range);
+      expect(expected).toHaveLength(8);
+      expect(toISO(result)).toEqual(expected);
+    });
+
+    it('1970 年より前に始まり、ミリ秒を持つシリーズでも起点の時刻をミリ秒まで保つ', () => {
+      const result = expandRecurrence({
+        rrule: 'FREQ=DAILY',
+        dtstart: new Date('1965-03-01T08:00:00.250+09:00'),
+        timeZone: TOKYO,
+        range: tokyoRange('2026-07-15T00:00:00', '2026-07-16T00:00:00'),
+      });
+      expect(toISO(result)).toEqual(['2026-07-14T23:00:00.250Z']);
+    });
+
+    it('America/New_York: 25 年前に始まった毎日 9:00 のシリーズが、DST 開始日をまたいでも現地 9:00 を保つ', () => {
+      const result = expandRecurrence({
+        rrule: 'FREQ=DAILY',
+        dtstart: new Date('2001-06-01T13:00:00Z'), // 2001-06-01 09:00 EDT
+        timeZone: NY,
+        range: { start: new Date('2026-03-07T05:00:00Z'), end: new Date('2026-03-10T04:00:00Z') },
+      });
+      expect(toISO(result)).toEqual([
+        '2026-03-07T14:00:00.000Z', // 09:00 EST
+        '2026-03-08T13:00:00.000Z', // 09:00 EDT
+        '2026-03-09T13:00:00.000Z',
+      ]);
+    });
+
+    it('Australia/Sydney: 16 年前に始まった毎週月曜 10:00 のシリーズが、DST 終了後も現地 10:00 を保つ', () => {
+      // 2010-01-04 は月曜（AEDT = UTC+11）。2026-04-05 に DST が終わり AEST = UTC+10 になる
+      const result = expandRecurrence({
+        rrule: 'FREQ=WEEKLY',
+        dtstart: new Date('2010-01-03T23:00:00Z'),
+        timeZone: 'Australia/Sydney',
+        range: { start: new Date('2026-03-29T00:00:00Z'), end: new Date('2026-04-14T00:00:00Z') },
+      });
+      expect(toISO(result)).toEqual([
+        '2026-03-29T23:00:00.000Z', // 3/30（月）10:00 AEDT
+        '2026-04-06T00:00:00.000Z', // 4/6（月）10:00 AEST
+        '2026-04-13T00:00:00.000Z',
+      ]);
+    });
+
+    it('範囲が DTSTART より前から始まる場合は、DTSTART 以降のオカレンスだけを返す', () => {
+      const result = expandRecurrence({
+        rrule: 'FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR',
+        dtstart: tokyo('2026-07-15T09:00:00'), // 水曜
+        timeZone: TOKYO,
+        range: tokyoRange('2026-07-01T00:00:00', '2026-08-01T00:00:00'),
+      });
+      // 起点の週は金曜（7/17）だけ。翌々週は月曜（7/27）と金曜（7/31）
+      expect(toISO(result)).toEqual([
+        '2026-07-17T00:00:00.000Z',
+        '2026-07-27T00:00:00.000Z',
+        '2026-07-31T00:00:00.000Z',
+      ]);
+    });
+  });
+
+  describe('INTERVAL と BYHOUR / BYMINUTE / BYSECOND の組み合わせが起点の時刻から到達できる場合・できない場合', () => {
+    // 東京の 7/1 0:00 〜 7/3 0:00
+    const range = {
+      start: new Date('2026-06-30T15:00:00Z'),
+      end: new Date('2026-07-02T15:00:00Z'),
+    };
+
+    it.each([
+      ['FREQ=HOURLY;INTERVAL=2;BYHOUR=9', '2026-07-01T10:00:00+09:00'],
+      ['FREQ=HOURLY;INTERVAL=3;BYHOUR=9,10', '2026-07-01T08:00:00+09:00'],
+      ['FREQ=HOURLY;INTERVAL=24;BYHOUR=9', '2026-07-01T10:00:00+09:00'],
+      ['FREQ=MINUTELY;INTERVAL=30;BYMINUTE=0', '2026-07-01T09:15:00+09:00'],
+      ['FREQ=MINUTELY;INTERVAL=45;BYMINUTE=0,15,30,45', '2026-07-01T09:10:00+09:00'],
+      ['FREQ=MINUTELY;INTERVAL=120;BYHOUR=9', '2026-07-01T10:00:00+09:00'],
+      ['FREQ=SECONDLY;INTERVAL=30;BYSECOND=0', '2026-07-01T09:00:10+09:00'],
+    ])('%s を %s から始めると、どの周期も条件に一致しないため空配列を返す', (rrule, start) => {
+      const dtstart = new Date(start);
+      expect(expandRecurrence({ rrule, dtstart, timeZone: TOKYO, range })).toEqual([]);
+      expect(
+        previousOccurrenceStart({ rrule, dtstart, timeZone: TOKYO, before: range.end }),
+      ).toBeNull();
+      expect(countOccurrencesBefore({ rrule, dtstart, timeZone: TOKYO, before: range.end })).toBe(
+        0,
+      );
+    });
+
+    it('起点の時刻が BYHOUR に一致する場合は、起点から INTERVAL ごとに一致する時刻を返す', () => {
+      const result = expandRecurrence({
+        rrule: 'FREQ=HOURLY;INTERVAL=2;BYHOUR=9',
+        dtstart: new Date('2026-07-01T09:00:00+09:00'),
+        timeZone: TOKYO,
+        range,
+      });
+      expect(toISO(result)).toEqual(['2026-07-01T00:00:00.000Z', '2026-07-02T00:00:00.000Z']);
+    });
+
+    it('起点の時刻が BYHOUR に一致しなくても、INTERVAL を重ねて一致する時刻があればそこから始まる', () => {
+      // 8:00 から 3 時間おき → 11:00 が BYHOUR に一致する（8:00 自身はオカレンスにならない）
+      const result = expandRecurrence({
+        rrule: 'FREQ=HOURLY;INTERVAL=3;BYHOUR=11',
+        dtstart: new Date('2026-07-01T08:00:00+09:00'),
+        timeZone: TOKYO,
+        range,
+      });
+      expect(toISO(result)).toEqual(['2026-07-01T02:00:00.000Z', '2026-07-02T02:00:00.000Z']);
+    });
+
+    describe('曜日条件を併用する FREQ=MINUTELY;INTERVAL=15;BYHOUR=10;BYDAY=MO', () => {
+      const rrule = 'FREQ=MINUTELY;INTERVAL=15;BYHOUR=10;BYDAY=MO';
+      // 東京の 7/6（月）0:00 〜 7/7（火）0:00
+      const monday = {
+        start: new Date('2026-07-05T15:00:00Z'),
+        end: new Date('2026-07-06T15:00:00Z'),
+      };
+
+      it('条件に一致する曜日（月曜 9:10）から始めると、その日の 10 時台のオカレンスを返す', () => {
+        const result = expandRecurrence({
+          rrule,
+          dtstart: new Date('2026-07-06T09:10:00+09:00'),
+          timeZone: TOKYO,
+          range: monday,
+        });
+        expect(toISO(result)).toEqual([
+          '2026-07-06T01:10:00.000Z',
+          '2026-07-06T01:25:00.000Z',
+          '2026-07-06T01:40:00.000Z',
+          '2026-07-06T01:55:00.000Z',
+        ]);
+      });
+
+      it('条件に一致しない曜日（火曜 9:10）から始めて 10 時へ到達できない場合は空配列を返す', () => {
+        const result = expandRecurrence({
+          rrule,
+          dtstart: new Date('2026-06-30T09:10:00+09:00'),
+          timeZone: TOKYO,
+          range: monday,
+        });
+        expect(result).toEqual([]);
+      });
+    });
+  });
+
+  describe('問い合わせる範囲の広さによらず同じオカレンスを返す（時刻条件を併用する分・秒単位のルール）', () => {
+    it.each([
+      'FREQ=MINUTELY;INTERVAL=45;BYHOUR=9,10,11',
+      'FREQ=MINUTELY;INTERVAL=25;BYHOUR=9',
+      'FREQ=SECONDLY;INTERVAL=4000;BYHOUR=9,10',
+      'FREQ=SECONDLY;INTERVAL=70;BYMINUTE=0,30',
+    ])('%s の 3/10 のオカレンスは、1 日分の範囲でも起点からの範囲でも一致する', (rrule) => {
+      const dtstart = new Date('2026-01-01T09:10:00Z');
+      const day = {
+        start: new Date('2026-03-10T00:00:00Z'),
+        end: new Date('2026-03-11T00:00:00Z'),
+      };
+      const fromDtstart = expandRecurrence({
+        rrule,
+        dtstart,
+        timeZone: UTC,
+        range: { start: dtstart, end: day.end },
+      });
+      const expected = toISO(fromDtstart).filter((iso) => iso >= day.start.toISOString());
+      expect(expected.length).toBeGreaterThan(0);
+      expect(toISO(expandRecurrence({ rrule, dtstart, timeZone: UTC, range: day }))).toEqual(
+        expected,
+      );
+    });
+  });
+
+  describe('秋の DST 切替で 2 回現れる現地時刻の 2 回目に始まるシリーズ', () => {
+    // NY の 2026-11-01 は 1:00〜1:59 が 2 回現れる。1 回目は EDT（05:xxZ）、2 回目は EST（06:xxZ）
+    const dtstart = new Date('2026-11-01T06:30:00Z'); // NY 1:30 EST（2 回目）
+    const range = {
+      start: new Date('2026-11-01T00:00:00Z'),
+      end: new Date('2026-11-03T00:00:00Z'),
+    };
+
+    it('dtstart 自身が最初のオカレンスになる（1 回目の 1:30 へ繰り上げない）', () => {
+      const result = expandRecurrence({
+        rrule: 'FREQ=DAILY;COUNT=2',
+        dtstart,
+        timeZone: NY,
+        range,
+      });
+      // 翌日の 1:30 は曖昧でないため通常どおり EST の 1:30
+      expect(toISO(result)).toEqual(['2026-11-01T06:30:00.000Z', '2026-11-02T06:30:00.000Z']);
+    });
+
+    it('同じ時間帯に続くオカレンスも 2 回目として解決し、dtstart より前のオカレンスを生じない', () => {
+      const result = expandRecurrence({
+        rrule: 'FREQ=MINUTELY;INTERVAL=15;COUNT=4',
+        dtstart,
+        timeZone: NY,
+        range,
+      });
+      expect(toISO(result)).toEqual([
+        '2026-11-01T06:30:00.000Z', // 1:30 EST
+        '2026-11-01T06:45:00.000Z', // 1:45 EST
+        '2026-11-01T07:00:00.000Z', // 2:00 EST
+        '2026-11-01T07:15:00.000Z', // 2:15 EST
+      ]);
+    });
+
+    it('previousOccurrenceStart / countOccurrencesBefore も同じ解決に従う', () => {
+      const rrule = 'FREQ=MINUTELY;INTERVAL=15';
+      const second = new Date('2026-11-01T06:45:00Z');
+      expect(
+        previousOccurrenceStart({ rrule, dtstart, timeZone: NY, before: second })?.toISOString(),
+      ).toBe('2026-11-01T06:30:00.000Z');
+      expect(previousOccurrenceStart({ rrule, dtstart, timeZone: NY, before: dtstart })).toBeNull();
+      expect(countOccurrencesBefore({ rrule, dtstart, timeZone: NY, before: second })).toBe(1);
+      expect(countOccurrencesBefore({ rrule, dtstart, timeZone: NY, before: dtstart })).toBe(0);
     });
   });
 
@@ -754,6 +1231,103 @@ describe('previousOccurrenceStart', () => {
     expect(result?.toISOString()).toBe('2026-07-04T00:00:00.000Z');
   });
 
+  describe('起点から遠い before・オカレンスの間隔が長いルール', () => {
+    /** 東京（UTC+9・DST なし）の現地日時を表す Date を作る。 */
+    const tokyo = (isoLocal: string): Date => new Date(`${isoLocal}+09:00`);
+
+    it('26 年前に始まった毎日のシリーズでも、before の直前のオカレンスを返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=DAILY',
+        dtstart: tokyo('2000-01-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2026-07-15T09:00:00'),
+      });
+      expect(result).toEqual(tokyo('2026-07-14T09:00:00'));
+    });
+
+    it('毎年のシリーズでは、1 年近く前のオカレンスを返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=YEARLY',
+        dtstart: tokyo('2000-08-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2026-07-15T09:00:00'),
+      });
+      expect(result).toEqual(tokyo('2025-08-01T09:00:00'));
+    });
+
+    it('うるう日だけのシリーズでは、数年前のオカレンスを返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29',
+        dtstart: tokyo('2000-02-29T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2027-01-01T00:00:00'),
+      });
+      expect(result).toEqual(tokyo('2024-02-29T09:00:00'));
+    });
+
+    it('20 年おきのシリーズでは、10 年以上前のオカレンスを返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=YEARLY;INTERVAL=20',
+        dtstart: tokyo('1980-03-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2036-07-15T09:00:00'),
+      });
+      expect(result).toEqual(tokyo('2020-03-01T09:00:00'));
+    });
+
+    it('UNTIL で遠い過去に終わったシリーズでは、最後のオカレンスを返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=DAILY;UNTIL=20000110T090000Z',
+        dtstart: tokyo('2000-01-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2026-07-15T09:00:00'),
+      });
+      expect(result).toEqual(tokyo('2000-01-10T09:00:00'));
+    });
+
+    it('COUNT で遠い過去に終わったシリーズでは、最後のオカレンスを返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=DAILY;COUNT=3',
+        dtstart: tokyo('2000-01-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2026-07-15T09:00:00'),
+      });
+      expect(result).toEqual(tokyo('2000-01-03T09:00:00'));
+    });
+
+    it('起点がルールに一致せず、before までにオカレンスが 1 つもなければ null を返す', () => {
+      // 2000-01-01 は土曜。最初の金曜（1/7）より前を指す
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=WEEKLY;BYDAY=FR',
+        dtstart: tokyo('2000-01-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('2000-01-05T09:00:00'),
+      });
+      expect(result).toBeNull();
+    });
+
+    it('before が起点より前の場合は null を返す', () => {
+      const result = previousOccurrenceStart({
+        rrule: 'FREQ=DAILY',
+        dtstart: tokyo('2000-01-01T09:00:00'),
+        timeZone: TOKYO,
+        before: tokyo('1999-06-01T09:00:00'),
+      });
+      expect(result).toBeNull();
+    });
+
+    it('before が起点より前でも、不正な RRULE には Error を投げる', () => {
+      expect(() =>
+        previousOccurrenceStart({
+          rrule: 'FOO=BAR',
+          dtstart: tokyo('2000-01-01T09:00:00'),
+          timeZone: TOKYO,
+          before: tokyo('1999-06-01T09:00:00'),
+        }),
+      ).toThrow(Error);
+    });
+  });
+
   it('before が dtstart ちょうどの場合は null を返す', () => {
     const result = previousOccurrenceStart({
       rrule: 'FREQ=DAILY',
@@ -803,6 +1377,44 @@ describe('previousOccurrenceStart', () => {
         before: new Date('2026-08-01T00:00:00Z'),
       }),
     ).toThrow(Error);
+  });
+});
+
+describe('1970 年より前に始まりミリ秒を持つシリーズの前後関係', () => {
+  // 東京 1965-03-01 8:00:00.250 から毎日。オカレンスは 2/28・3/1・3/2 の 23:00:00.250Z …
+  const dtstart = new Date('1965-03-01T08:00:00.250+09:00');
+  const third = new Date('1965-03-02T23:00:00.250Z');
+
+  it('previousOccurrenceStart は直前のオカレンスをミリ秒まで一致させて返す', () => {
+    const result = previousOccurrenceStart({
+      rrule: 'FREQ=DAILY',
+      dtstart,
+      timeZone: TOKYO,
+      before: third,
+    });
+    expect(result?.toISOString()).toBe('1965-03-01T23:00:00.250Z');
+  });
+
+  it('countOccurrencesBefore は dtstart 自身を含めて数える', () => {
+    expect(
+      countOccurrencesBefore({ rrule: 'FREQ=DAILY', dtstart, timeZone: TOKYO, before: third }),
+    ).toBe(2);
+  });
+
+  it('truncateRRule で打ち切ったルールは、直前のオカレンスまでをちょうど含む', () => {
+    const truncated = truncateRRule({
+      rrule: 'FREQ=DAILY',
+      dtstart,
+      timeZone: TOKYO,
+      until: third,
+    });
+    const result = expandRecurrence({
+      rrule: truncated,
+      dtstart,
+      timeZone: TOKYO,
+      range: { start: new Date('1965-01-01T00:00:00Z'), end: new Date('1966-01-01T00:00:00Z') },
+    });
+    expect(toISO(result)).toEqual(['1965-02-28T23:00:00.250Z', '1965-03-01T23:00:00.250Z']);
   });
 });
 
@@ -1012,6 +1624,56 @@ describe('truncateRRule', () => {
       for (const occurrence of result) {
         expect(occurrence.getTime()).toBeLessThan(new Date('2026-11-01T06:00:00Z').getTime());
       }
+    });
+  });
+
+  describe('until より前にルール由来のオカレンスが 1 つもない場合', () => {
+    const expandAll = (rrule: string): string[] =>
+      toISO(
+        expandRecurrence({
+          rrule,
+          dtstart,
+          timeZone: TOKYO,
+          range: { start: new Date('2026-06-01T00:00:00Z'), end: new Date('2026-09-01T00:00:00Z') },
+        }),
+      );
+
+    it('until が最初のオカレンスなら、打ち切り後のルールは 1 回も生成しない', () => {
+      const truncated = truncateRRule({
+        rrule: 'FREQ=DAILY;UNTIL=20260731T090000Z',
+        dtstart,
+        timeZone: TOKYO,
+        until: dtstart,
+      });
+      // until（東京 7/1 9:00）の 1 ミリ秒前で打ち切る。UNTIL は秒精度なので 8:59:59 になる
+      expect(truncated).toBe('FREQ=DAILY;UNTIL=20260701T085959Z');
+      expect(expandAll(truncated)).toEqual([]);
+    });
+
+    it('既存の UNTIL が until より前なら、既存の UNTIL を保つ（打ち切りで期間を延ばさない）', () => {
+      // 起点は水曜。「毎週金曜・7/2（木）まで」はルール由来のオカレンスを 1 つも持たない
+      const rrule = 'FREQ=WEEKLY;BYDAY=FR;UNTIL=20260702T090000Z';
+      expect(expandAll(rrule)).toEqual([]);
+      const truncated = truncateRRule({
+        rrule,
+        dtstart,
+        timeZone: TOKYO,
+        until: new Date('2026-07-20T00:00:00Z'), // 東京 7/20 9:00
+      });
+      expect(truncated).toBe(rrule);
+      // 7/3・7/10・7/17 の金曜が新たに現れない
+      expect(expandAll(truncated)).toEqual([]);
+    });
+
+    it('COUNT 付きルールでも、打ち切り後のルールは 1 回も生成しない', () => {
+      const truncated = truncateRRule({
+        rrule: 'FREQ=DAILY;COUNT=3',
+        dtstart,
+        timeZone: TOKYO,
+        until: new Date('2026-06-20T00:00:00Z'), // 起点より前
+      });
+      expect(truncated).not.toContain('COUNT');
+      expect(expandAll(truncated)).toEqual([]);
     });
   });
 

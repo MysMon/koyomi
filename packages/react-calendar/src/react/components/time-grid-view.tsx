@@ -33,7 +33,7 @@ import type {
   PointerEvent as ReactPointerEvent,
   Ref,
 } from 'react';
-import { memo, useCallback, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef } from 'react';
 import { addDaysInZone, startOfDayInZone } from '../../core/timezone';
 import type {
   BusinessHourSlot,
@@ -48,9 +48,11 @@ import type {
   TimeZoneId,
 } from '../../core/types';
 import { useCalendarContext } from '../context';
+import { eventNotificationSignature } from '../drag-common';
 import type { CommonMessages } from '../locales/types';
 import { scrollContainerToTime } from '../scroll-to-time';
 import type {
+  CalendarInteractionCallbacks,
   EventContentContext,
   EventContentRenderer,
   MonthOverflowButtonProps,
@@ -73,6 +75,7 @@ import {
   withEventColorStyle,
   withTimegridHoursStyle,
 } from './month-view-parts';
+import { sameOccurrenceForRender } from './render-equality';
 
 /** 1 日の分（24:00）。 */
 const MINUTES_PER_DAY = 1440;
@@ -143,9 +146,12 @@ export interface TimeGridViewProps {
     hiddenOccurrences: readonly EventOccurrence[],
   ) => MonthOverflowButtonProps;
   /**
-   * マウント時に一度だけ `scrollToTime` 相当を実行する初期スクロール位置（`'HH:mm'`）。
+   * グリッドが表示された時点で一度だけ `scrollToTime` 相当を実行する初期スクロール位置
+   * （`'HH:mm'`）。マウント時にグリッドが表示されていればマウント時に、週/日以外のビューの間も
+   * マウントされ続けている場合は週/日ビューへ切り替わってグリッドが表示されるたびに適用する。
    * 表示時間帯制限（{@link CalendarOptions.slotMinTime}/{@link CalendarOptions.slotMaxTime}）とは
-   * 独立して機能する。事後に値を変更しても再適用されない（`ref.current.scrollToTime` を使うこと）。
+   * 独立して機能する。グリッドの表示中に値を変更しても再適用されない
+   * （`ref.current.scrollToTime` を使うこと）。
    */
   initialScrollTime?: string;
   /**
@@ -425,15 +431,26 @@ interface TimeGridColumnDragHandlers {
  * ここで参照が変わらないラッパーを 1 度だけ作り、呼び出し時に ref 経由で常に最新の
  * ハンドラへ委譲することで、props の同一性を保ったまま最新の挙動を保証する。
  */
-function useStableColumnDrag(drag: TimeGridDragHandlers): TimeGridColumnDragHandlers {
+function useStableColumnDrag(
+  drag: TimeGridDragHandlers,
+  callbacks: CalendarInteractionCallbacks | undefined,
+): TimeGridColumnDragHandlers {
   const dragRef = useRef(drag);
   dragRef.current = drag;
-  const [stable] = useState<TimeGridColumnDragHandlers>(() => ({
-    getDayProps: (day) => dragRef.current.getDayProps(day),
-    getEventProps: (item) => dragRef.current.getEventProps(item),
-    getResizeHandleProps: (item, edge) => dragRef.current.getResizeHandleProps(item, edge),
-  }));
-  return stable;
+  // 追加通知系コールバック（`onEventDoubleClick` 等）の指定の有無が変わると、予定要素に付ける
+  // リスナーの集合が変わる。そのときだけラッパーを作り直し、memo 化した子に props を
+  // 組み立て直させる（関数を差し替えただけでは作り直さない。呼び出し時点の関数は
+  // フック側が常に最新のものを使う）。
+  const notificationSignature = eventNotificationSignature(callbacks);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 上記のとおり、ラッパーを作り直す契機としてだけ使う
+  return useMemo<TimeGridColumnDragHandlers>(
+    () => ({
+      getDayProps: (day) => dragRef.current.getDayProps(day),
+      getEventProps: (item) => dragRef.current.getEventProps(item),
+      getResizeHandleProps: (item, edge) => dragRef.current.getResizeHandleProps(item, edge),
+    }),
+    [notificationSignature],
+  );
 }
 
 /** `TimeSlot` 配列の内容が等しいかどうかを比較する。 */
@@ -447,19 +464,16 @@ function sameSlots(a: readonly TimeSlot[], b: readonly TimeSlot[]): boolean {
   return a.every((slot, index) => slot.minutes === b[index]?.minutes);
 }
 
-/** `PositionedOccurrence` 1 件分の、表示に影響する内容が等しいかどうかを比較する。 */
+/**
+ * `PositionedOccurrence` 1 件分の内容が等しいかどうかを比較する
+ * （オカレンスは {@link sameOccurrenceForRender}、加えて配置情報）。
+ */
 function samePositionedOccurrence(a: PositionedOccurrence, b: PositionedOccurrence): boolean {
   if (a === b) {
     return true;
   }
   return (
-    a.occurrence.key === b.occurrence.key &&
-    a.occurrence.event.title === b.occurrence.event.title &&
-    a.occurrence.event.color === b.occurrence.event.color &&
-    a.occurrence.event.resourceId === b.occurrence.event.resourceId &&
-    a.occurrence.event.editable === b.occurrence.event.editable &&
-    a.occurrence.start.getTime() === b.occurrence.start.getTime() &&
-    a.occurrence.end.getTime() === b.occurrence.end.getTime() &&
+    sameOccurrenceForRender(a.occurrence, b.occurrence) &&
     a.startMinutes === b.startMinutes &&
     a.endMinutes === b.endMinutes &&
     a.left === b.left &&
@@ -603,7 +617,7 @@ export function TimeGridView(props: TimeGridViewProps): ReactElement | null {
   });
   // `timeGridDrag` は毎レンダー新しいオブジェクトになるため、日列・イベントボタンの
   // memo 化が効くよう、参照が変わらないラッパー経由で渡す（詳細は関数コメント参照）。
-  const stableDrag = useStableColumnDrag(timeGridDrag);
+  const stableDrag = useStableColumnDrag(timeGridDrag, callbacks);
 
   const bodyRef = useRef<HTMLDivElement>(null);
 
@@ -619,12 +633,17 @@ export function TimeGridView(props: TimeGridViewProps): ReactElement | null {
     [slotMinTimeMinutes, slotMaxTimeMinutes],
   );
 
-  // マウント時に一度だけ initialScrollTime を適用する（VirtualResourceView の
-  // useImperativeHandle 実装と同型。事後の initialScrollTime / 表示時間帯の変更では
-  // 再適用しない意図的な設計のため、依存配列は空にする）。
-  // biome-ignore lint/correctness/useExhaustiveDependencies: マウント時に 1 回だけ実行する意図的な設計（initialScrollTime は「初期」スクロール位置であり、事後の変更を反映しない）
+  // スクロールコンテナ（timegrid-body）が描画されているか。週/日以外のビューの間は
+  // 何も描画しない（早期 return）ため、bodyRef も null になる。
+  const gridRendered = viewModel.type === 'timeGrid';
+
+  // initialScrollTime は、スクロールコンテナが「描画されていない → 描画された」に
+  // 変わるたびに適用する（マウント時に描画済みならマウント時。ビューの切り替えで
+  // 後から表示された場合はその時点）。表示中の initialScrollTime / 表示時間帯の変更では
+  // 再適用しない意図的な設計のため、依存配列は gridRendered だけにする。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: グリッドが表示された時点でだけ適用する意図的な設計（initialScrollTime は「初期」スクロール位置であり、表示中の変更を反映しない）
   useLayoutEffect(() => {
-    if (initialScrollTime !== undefined && bodyRef.current !== null) {
+    if (gridRendered && initialScrollTime !== undefined && bodyRef.current !== null) {
       scrollContainerToTime(
         bodyRef.current,
         initialScrollTime,
@@ -632,7 +651,7 @@ export function TimeGridView(props: TimeGridViewProps): ReactElement | null {
         slotMaxTimeMinutes,
       );
     }
-  }, []);
+  }, [gridRendered]);
 
   const selectAndGoToDay = useCallback(
     (date: Date): void => {

@@ -91,12 +91,59 @@ export function hasBlockingOverlap(
 }
 
 /**
+ * 指定した曜日に該当するルールの時間帯（その日の 0:00 からの分）を、開始の昇順で返す。
+ * `endTime` は日の終端 `'24:00'`（= 1440）を許容する。
+ */
+function ruleIntervalsForWeekday(
+  rules: readonly BusinessHoursRule[],
+  weekday: number,
+): { start: number; end: number }[] {
+  const intervals: { start: number; end: number }[] = [];
+  for (const rule of rules) {
+    if (rule.daysOfWeek.some((day) => day === weekday)) {
+      intervals.push({
+        start: parseTimeOfDay(rule.startTime),
+        end: parseSlotBoundaryTime(rule.endTime),
+      });
+    }
+  }
+  return intervals.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * `[startMinutes, endMinutes]` が、開始の昇順に並んだ時間帯の和集合に完全に収まるかを判定する。
+ * 端が接する時間帯・重なり合う時間帯は 1 つの連続した時間帯として扱う。
+ */
+function isCoveredByIntervals(
+  startMinutes: number,
+  endMinutes: number,
+  intervals: readonly { start: number; end: number }[],
+): boolean {
+  let coveredUntil = startMinutes;
+  for (const interval of intervals) {
+    if (interval.start > coveredUntil) {
+      // 昇順のため、以降の時間帯はすべてこの隙間より後ろに始まる
+      return false;
+    }
+    if (interval.end > coveredUntil) {
+      coveredUntil = interval.end;
+    }
+    if (coveredUntil >= endMinutes) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * `range`（終日を除く）が `rules` の和集合に完全に収まっているかどうかを判定する。
  *
  * 日ごとに走査し、各日の候補区間（現地時刻の日境界でクランプ済み）が、その日の
- * 曜日に該当するいずれかのルールの `startTime`〜`endTime` に完全に収まっているかを
- * 確認する（1 日でも収まらない部分があれば `false`）。DST の切替日でも現地時刻
- * 基準で判定するため、実際の経過時間（23/25 時間）の影響を受けない。
+ * 曜日に該当するルールの時間帯（`startTime`〜`endTime`）の和集合に完全に収まって
+ * いるかを確認する（1 日でも収まらない部分があれば `false`）。同じ曜日に複数の
+ * ルールがある場合、端が接する時間帯・重なり合う時間帯は 1 つの連続した時間帯として
+ * 扱い、時間帯の間に隙間があればそれをまたぐ区間は収まらない。DST の切替日でも
+ * 現地時刻基準で判定するため、実際の経過時間（23/25 時間）の影響を受けない。
  *
  * 日をまたぐ候補区間は、その初日が必ず日境界（24:00 相当）まで達するため、
  * 初日の曜日に `endTime: '24:00'`（日の終端）のルールが必要になる。複数日に
@@ -131,16 +178,8 @@ export function isRangeWithinBusinessHours(
       // 翌日の 0 分を返してしまうため、その日の終端として 1440 に正規化する。
       const endMinutes =
         segmentEnd.getTime() === dayEnd.getTime() ? 1440 : minutesOfDayInZone(segmentEnd, timeZone);
-      const coveredByAnyRule = rules.some((rule) => {
-        if (!rule.daysOfWeek.includes(weekday)) {
-          return false;
-        }
-        const ruleStart = parseTimeOfDay(rule.startTime);
-        // endTime は日の終端 '24:00'（= 1440）を許容する
-        const ruleEnd = parseSlotBoundaryTime(rule.endTime);
-        return startMinutes >= ruleStart && endMinutes <= ruleEnd;
-      });
-      if (!coveredByAnyRule) {
+      const intervals = ruleIntervalsForWeekday(rules, weekday);
+      if (!isCoveredByIntervals(startMinutes, endMinutes, intervals)) {
         return false;
       }
     }

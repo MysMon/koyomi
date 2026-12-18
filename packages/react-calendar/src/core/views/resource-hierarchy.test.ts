@@ -88,6 +88,39 @@ describe('buildResourceTree', () => {
     expect(tree.map((entry) => entry.hasChildren)).toEqual([true, true, false]);
   });
 
+  it.each([
+    ['循環のノードより後に出現する', ['a', 'b', 'd']],
+    ['循環のノードより先に出現する', ['d', 'a', 'b']],
+    ['循環のノードの間に出現する', ['a', 'd', 'b']],
+  ])(
+    '循環の配下にあるだけのノード（%s）は親の子のまま配置され、強制ルート化されるのは循環のノードになる',
+    (_label, order) => {
+      // a ⇔ b が循環し、d は b の子（d 自身は循環に含まれない）
+      const byId = new Map([
+        ['a', resource('a', 'b')],
+        ['b', resource('b', 'a')],
+        ['d', resource('d', 'b')],
+      ]);
+      const tree = buildResourceTree(order.flatMap((id) => byId.get(id) ?? []));
+      expect(tree.map((entry) => entry.resource.id)).toEqual(['a', 'b', 'd']);
+      expect(tree.map((entry) => entry.depth)).toEqual([0, 1, 2]);
+      expect(tree.map((entry) => entry.hasChildren)).toEqual([true, true, false]);
+    },
+  );
+
+  it('循環の配下に連なるノードが先に出現しても、循環のうち配列内で先に出現するノードがルートになる', () => {
+    // b ⇔ c が循環し、x → y → c と連なる（x・y は循環に含まれない）
+    const tree = buildResourceTree([
+      resource('x', 'y'),
+      resource('y', 'c'),
+      resource('c', 'b'),
+      resource('b', 'c'),
+    ]);
+    expect(tree.map((entry) => entry.resource.id)).toEqual(['c', 'y', 'x', 'b']);
+    expect(tree.map((entry) => entry.depth)).toEqual([0, 1, 2, 1]);
+    expect(tree.map((entry) => entry.hasChildren)).toEqual([true, true, false, false]);
+  });
+
   it('ID 重複は先勝ちで 1 件のみ扱われ、後続の重複への parentId 参照は先勝ちの 1 件に解決される', () => {
     const tree = buildResourceTree([
       resource('dup'),

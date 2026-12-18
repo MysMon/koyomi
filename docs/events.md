@@ -121,6 +121,10 @@ const twoDaysMs = 2 * 24 * 60 * 60 * 1000;
 （範囲が空であるため）`getOccurrences` が返すオカレンス一覧には決して含まれず、
 どのビューにも表示されません。
 
+日時として解釈できない値（`'2026-13-45'` や空文字など）を `start` / `end` / `exdates` /
+`rdates` / `originalStart` に渡した場合、`createEvent` / `updateEvent` はイベント ID と
+フィールド名を含む `Error` を投げ、イベント一覧は変更されません。
+
 ## リソース
 
 `CalendarResource` は会議室・設備・担当者など、予定の割当先を表す型です。`CalendarEvent.resourceId`（単一割当）または `CalendarEvent.resourceIds`（[複数リソース割当](#複数リソース割当resourceids)）でイベントをリソースに割り当てます。リソース/タイムラインビューで使用します。
@@ -385,6 +389,19 @@ const renamed = applyPatch(event, { title: '別タイトル' });
 
 `updateEvent` でも同じ規則が適用されるため、`calendar.updateEvent(id, { rrule: undefined })`
 のように呼べば繰り返しの解除ができます。
+
+`updateEvent` は、時間指定のイベントに `{ allDay: true }` だけを指定した場合（`start` / `end` を
+含まない patch）に限り、`start` / `end` も書き換えます。終日の範囲は、時間指定の範囲がかかっていた
+日をすべて含む日付になります（イベントのタイムゾーンにおける日付。終了がちょうど 0:00 なら、
+その日は含みません）。`applyPatch` 単体はこの書き換えを行いません。繰り返しのスコープを指定した
+更新での `start` / `end` / `allDay` の扱いは
+[繰り返しの編集・削除とスコープ](./recurrence.md#繰り返しの編集削除とスコープ) を参照してください。
+
+```ts
+// 7/1 22:00〜7/2 1:00 の予定を終日にする
+calendar.updateEvent('e1', { allDay: true });
+// => start: '2026-07-01', end: '2026-07-03', allDay: true（7/1 と 7/2 の 2 日間）
+```
 
 ## onEventsChange で外部ストアと同期する
 

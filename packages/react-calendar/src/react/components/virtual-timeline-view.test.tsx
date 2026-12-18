@@ -13,7 +13,9 @@ import type {
   CalendarEvent,
   CalendarResource,
   CalendarViewType,
+  EventOccurrence,
   TimelineItem,
+  TimelineRow,
   TimelineScale,
 } from '../../core/types';
 import { CalendarProvider } from '../context';
@@ -53,6 +55,8 @@ const TOKYO = 'Asia/Tokyo';
 /** テスト用の固定「現在時刻」。Asia/Tokyo で 2026-07-15（水） 10:00。 */
 const NOW = new Date('2026-07-15T01:00:00Z');
 const EMPTY_EVENTS: readonly CalendarEvent[] = [];
+/** リソース 0 件（空状態）から始めるテスト用。毎レンダー同じ参照を渡す。 */
+const NO_RESOURCES: readonly CalendarResource[] = [];
 
 /** N 件のリソースを作る。 */
 function makeResources(count: number): CalendarResource[] {
@@ -547,6 +551,56 @@ describe('VirtualTimelineView - 時間軸（横方向）の仮想化', () => {
       // 帯: 初日の帯のみ描画され、末日（窓外）の帯は DOM から外れる
       expect(container.querySelector('[data-koyomi-occurrence^="e-first@"]')).not.toBeNull();
       expect(container.querySelector('[data-koyomi-occurrence^="e-last@"]')).toBeNull();
+    } finally {
+      restore();
+    }
+  });
+
+  it('リソースが後から読み込まれてグリッドが表示された場合も、時間軸の仮想化が働く', async () => {
+    const restore = mockTimelineWidths(3600);
+    try {
+      const sink: { current: UseCalendarResult | null } = { current: null };
+      const { container } = render(
+        <Harness resources={NO_RESOURCES} timelineDays={5} sink={sink} />,
+      );
+      // リソースもイベントもない間は空状態のみで、グリッドは描画されない
+      expect(container.querySelector('[data-koyomi="timeline-empty"]')).not.toBeNull();
+
+      act(() => {
+        sink.current?.api.setResources(makeResources(2));
+        sink.current?.api.setEvents(HORIZONTAL_EVENTS);
+      });
+      await setHorizontalViewport(container, 720, 0);
+
+      expect(container.querySelectorAll('[data-koyomi="timeline-day-header"]')).toHaveLength(2);
+      expect(container.querySelector('[data-koyomi-occurrence^="e-first@"]')).not.toBeNull();
+      expect(container.querySelector('[data-koyomi-occurrence^="e-last@"]')).toBeNull();
+    } finally {
+      restore();
+    }
+  });
+
+  it('別のビューの間もマウントされ続けている場合、タイムラインビューへ切り替えた後も時間軸の仮想化が働く', async () => {
+    const restore = mockTimelineWidths(3600);
+    try {
+      const sink: { current: UseCalendarResult | null } = { current: null };
+      const { container } = render(
+        <Harness
+          initialView="month"
+          resources={makeResources(2)}
+          timelineDays={5}
+          events={HORIZONTAL_EVENTS}
+          sink={sink}
+        />,
+      );
+      expect(container.querySelector('[data-koyomi="timeline"]')).toBeNull();
+
+      act(() => {
+        sink.current?.api.setView('timeline');
+      });
+      await setHorizontalViewport(container, 720, 0);
+
+      expect(container.querySelectorAll('[data-koyomi="timeline-day-header"]')).toHaveLength(2);
     } finally {
       restore();
     }
@@ -1140,5 +1194,220 @@ describe('VirtualTimelineView - 仮想化 ARIA 行属性（aria-rowcount/aria-ro
     const pinned = container.querySelector('[data-koyomi-pinned="true"]');
     expect(pinned?.getAttribute('data-koyomi-row-key')).toBe('r:r0');
     expect(pinned?.getAttribute('aria-rowindex')).toBe('2');
+  });
+});
+
+/** `renderEvent` で場所（`event.location`）だけを描画するレンダラー（参照を固定する）。 */
+function renderItemLocation(item: TimelineItem): ReactElement {
+  return <span data-testid="loc">{item.occurrence.event.location}</span>;
+}
+
+/**
+ * `renderRowHeader` で、リソースの `extendedProps.floor` と、あふれて非表示になった
+ * イベントの場所（`row.hiddenItems`）を描画するレンダラー（参照を固定する）。
+ */
+function renderRowHeaderWithDetails(row: TimelineRow): ReactElement {
+  const { floor } = row.resource?.extendedProps ?? {};
+  return (
+    <span data-testid="row-details">
+      {String(floor)}階:
+      {row.hiddenItems.map((occurrence) => occurrence.event.location).join(',')}
+    </span>
+  );
+}
+
+describe('VirtualTimelineView - イベント・リソース更新の反映', () => {
+  const crane: readonly CalendarResource[] = [
+    { id: 'crane-1', title: 'クレーン1号機', extendedProps: { floor: 3 } },
+  ];
+  const events: readonly CalendarEvent[] = [
+    {
+      id: 'e1',
+      title: '搬入',
+      start: '2026-07-15T10:00',
+      end: '2026-07-15T11:00',
+      location: '第1ヤード',
+      resourceId: 'crane-1',
+    },
+  ];
+
+  it('表示位置に関係しないフィールド（location）だけを更新しても renderEvent の内容が更新される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness
+        resources={crane}
+        events={events}
+        sink={sink}
+        viewProps={{ renderEvent: renderItemLocation }}
+      />,
+    );
+    expect(container.querySelector('[data-testid="loc"]')?.textContent).toBe('第1ヤード');
+    act(() => {
+      sink.current?.api.updateEvent('e1', { location: '第2ヤード' });
+    });
+    expect(container.querySelector('[data-testid="loc"]')?.textContent).toBe('第2ヤード');
+  });
+
+  it('extendedProps だけを更新した後のクリックでは、onEventClick に更新後のイベントが渡る', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const onEventClick = vi.fn<(occurrence: EventOccurrence) => void>();
+    const { container } = render(
+      <Harness resources={crane} events={events} sink={sink} callbacks={{ onEventClick }} />,
+    );
+    act(() => {
+      sink.current?.api.updateEvent('e1', { extendedProps: { status: 'done' } });
+    });
+    const eventEl = container.querySelector('[data-koyomi="timeline-item"]');
+    expect(eventEl).not.toBeNull();
+    if (eventEl !== null) {
+      fireEvent.click(eventEl);
+    }
+    expect(onEventClick).toHaveBeenCalledTimes(1);
+    expect(onEventClick.mock.calls[0]?.[0].event.extendedProps).toEqual({ status: 'done' });
+  });
+
+  it('リソースの extendedProps だけを更新しても renderRowHeader の内容が更新される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness
+        resources={crane}
+        events={events}
+        sink={sink}
+        viewProps={{ renderRowHeader: renderRowHeaderWithDetails }}
+      />,
+    );
+    expect(container.querySelector('[data-testid="row-details"]')?.textContent).toBe('3階:');
+    act(() => {
+      sink.current?.api.setResources([
+        { id: 'crane-1', title: 'クレーン1号機', extendedProps: { floor: 5 } },
+      ]);
+    });
+    expect(container.querySelector('[data-testid="row-details"]')?.textContent).toBe('5階:');
+  });
+
+  it('あふれて非表示になったイベントの更新も、renderRowHeader に渡る row.hiddenItems へ反映される', () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    // 同じ行で重なる 2 件。timelineMaxLanes: 1 のため、後から始まる 1 件は非表示になる
+    const overlapping: readonly CalendarEvent[] = [
+      {
+        id: 'shown',
+        title: 'A',
+        start: '2026-07-15T09:00',
+        end: '2026-07-15T12:00',
+        location: '第1ヤード',
+        resourceId: 'crane-1',
+      },
+      {
+        id: 'hidden',
+        title: 'B',
+        start: '2026-07-15T10:00',
+        end: '2026-07-15T11:00',
+        location: '第2ヤード',
+        resourceId: 'crane-1',
+      },
+    ];
+    const { container } = render(
+      <Harness
+        resources={crane}
+        events={overlapping}
+        timelineMaxLanes={1}
+        sink={sink}
+        viewProps={{ renderRowHeader: renderRowHeaderWithDetails }}
+      />,
+    );
+    expect(container.querySelector('[data-testid="row-details"]')?.textContent).toBe(
+      '3階:第2ヤード',
+    );
+    act(() => {
+      sink.current?.api.updateEvent('hidden', { location: '第3ヤード' });
+    });
+    expect(container.querySelector('[data-testid="row-details"]')?.textContent).toBe(
+      '3階:第3ヤード',
+    );
+  });
+});
+
+describe('VirtualTimelineView - フォーカスの復元とビュー外のフォーカス', () => {
+  const events: CalendarEvent[] = [
+    { id: 'x', title: 'X', start: '2026-07-15T09:00', end: '2026-07-15T10:00', resourceId: 'r0' },
+    { id: 'y', title: 'Y', start: '2026-07-15T11:00', end: '2026-07-15T12:00', resourceId: 'r0' },
+  ];
+
+  /** 予定 `x` の要素を返す（無ければ例外）。 */
+  function elementOfX(container: HTMLElement): HTMLElement {
+    const element = container.querySelector<HTMLElement>('[data-koyomi-occurrence^="x@"]');
+    if (element === null) {
+      throw new Error('予定 x の要素が見つかりません');
+    }
+    return element;
+  }
+
+  it('フォーカス中の予定が削除された後、ビュー外の要素へ移したフォーカスは、同じ予定が戻っても奪わない', async () => {
+    const outside = document.createElement('input');
+    document.body.appendChild(outside);
+    try {
+      const sink: { current: UseCalendarResult | null } = { current: null };
+      const { container } = render(
+        <Harness resources={makeResources(3)} events={events} sink={sink} />,
+      );
+      act(() => {
+        elementOfX(container).focus();
+      });
+      // 要素が DOM から消えるときは blur が発火しない
+      await act(async () => {
+        sink.current?.api.setEvents(events.slice(1));
+      });
+      expect(document.activeElement).toBe(document.body);
+      act(() => {
+        outside.focus();
+      });
+
+      // 取り消しや再同期で同じ予定が戻る
+      await act(async () => {
+        sink.current?.api.setEvents(events);
+      });
+
+      expect(elementOfX(container)).toBeInTheDocument();
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it('フォーカス中の予定を矢印キーで動かした後は、動かした予定にフォーカスが残る', async () => {
+    const { container } = render(<Harness resources={makeResources(3)} events={events} />);
+    const element = elementOfX(container);
+    act(() => {
+      element.focus();
+    });
+
+    await act(async () => {
+      fireEvent.keyDown(element, { key: 'ArrowRight' });
+    });
+
+    const moved = elementOfX(container);
+    // 東京の 9:15 へ動く（キーが変わり、要素は作り直される）
+    expect(moved.getAttribute('data-koyomi-occurrence')).toBe('x@2026-07-15T00:15:00.000Z');
+    expect(document.activeElement).toBe(moved);
+  });
+
+  it('フォーカス中の予定が削除された後は、同じ予定が戻ってもフォーカスを移さない（body のまま）', async () => {
+    const sink: { current: UseCalendarResult | null } = { current: null };
+    const { container } = render(
+      <Harness resources={makeResources(3)} events={events} sink={sink} />,
+    );
+    act(() => {
+      elementOfX(container).focus();
+    });
+    await act(async () => {
+      sink.current?.api.setEvents(events.slice(1));
+    });
+
+    await act(async () => {
+      sink.current?.api.setEvents(events);
+    });
+
+    expect(elementOfX(container)).toBeInTheDocument();
+    expect(document.activeElement).toBe(document.body);
   });
 });

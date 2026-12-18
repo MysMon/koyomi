@@ -150,6 +150,20 @@ describe('sameListDay', () => {
       }),
     ).toBe(false);
   });
+
+  it('occurrence のイベントの表示に使われないフィールド（location・extendedProps・rrule）や isRecurring が異なっても false', () => {
+    const day = makeDay();
+    const withEvent = (patch: Partial<EventOccurrence['event']>): ListDay => ({
+      ...day,
+      occurrences: [{ ...makeOccurrence(), event: { ...makeOccurrence().event, ...patch } }],
+    });
+    expect(sameListDay(day, withEvent({ location: '会議室B' }))).toBe(false);
+    expect(sameListDay(day, withEvent({ extendedProps: { status: 'done' } }))).toBe(false);
+    expect(sameListDay(day, withEvent({ rrule: 'FREQ=DAILY;COUNT=3' }))).toBe(false);
+    expect(
+      sameListDay(day, { ...day, occurrences: [{ ...makeOccurrence(), isRecurring: true }] }),
+    ).toBe(false);
+  });
 });
 
 describe('sameListDayItemWindow', () => {

@@ -251,6 +251,11 @@ describe('jaMessages.recurrenceEditor.unsupportedReason', () => {
       'MONTHLY の BYDAY の第 n 週指定は 1〜4 または -1（最終週）のみ編集エディタで扱えます',
     ],
     [
+      { code: 'monthlyByMonthDayOutOfRange' },
+      'MONTHLY の BYMONTHDAY は 1〜31 または -1（月末）のみ編集エディタで扱えます',
+    ],
+    [{ code: 'countOutOfRange' }, 'COUNT は 1 以上の値のみ編集エディタで扱えます'],
+    [
       { code: 'invalidRRuleSyntax', detail: 'unexpected token' },
       'RRULE の解析に失敗しました（unexpected token）',
     ],

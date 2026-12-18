@@ -881,6 +881,360 @@ describe('useVirtualizer - スクロールアンカリングの境界', () => {
   });
 });
 
+describe('useVirtualizer - 実測の反映までにスクロール位置が変わっている場合のアンカリング', () => {
+  const getItemKey = (index: number): string => `k${index}`;
+  const estimateSize = (): number => 20;
+
+  /**
+   * 30 件・推定 20px・ビューポート 100px のフックを用意し、scrollTop=100 まで同期する
+   * （可視の先頭は k5、各アイテムの start は index × 20）。
+   */
+  async function renderScrolledTo100() {
+    const element = scrollElement(100);
+    const { result } = renderHook(() =>
+      useVirtualizer({
+        count: 30,
+        getItemKey,
+        estimateSize,
+        getScrollElement: () => element,
+        enabled: true,
+      }),
+    );
+    await act(async () => {
+      userScrollTo(element, 100);
+      await nextFrame();
+    });
+    expect(result.current.startIndex).toBe(5);
+    return { element, result };
+  }
+
+  /** 利用者のスクロールを模す（スクロール位置を動かし、scroll イベントを届ける）。 */
+  function userScrollTo(element: HTMLElement, scrollTop: number): void {
+    element.scrollTop = scrollTop;
+    element.dispatchEvent(new Event('scroll'));
+  }
+
+  /** 実測すると `height` px を返すアイテム要素を作る。 */
+  function itemOfHeight(height: number): HTMLElement {
+    const item = document.createElement('section');
+    Object.defineProperty(item, 'offsetHeight', { configurable: true, value: height });
+    return item;
+  }
+
+  it('先頭可視アイテムより後ろの実測が変わっただけなら、反映までに進んだスクロール位置を書き換えない', async () => {
+    const { element, result } = await renderScrolledTo100();
+
+    await act(async () => {
+      result.current.measureElement('k9')(itemOfHeight(60)); // k9（start 180）は可視の先頭より後ろ
+      userScrollTo(element, 140); // 実測の反映を待たずにスクロールが進む
+      await nextFrame();
+    });
+
+    expect(element.scrollTop).toBe(140);
+  });
+
+  it('先頭可視アイテムより手前の実測が変わったら、反映までに進んだスクロール位置へズレ分だけを加える', async () => {
+    const { element, result } = await renderScrolledTo100();
+
+    await act(async () => {
+      result.current.measureElement('k2')(itemOfHeight(100)); // 手前の k2 が 20px → 100px（+80px）
+      userScrollTo(element, 150); // 可視の先頭は k7（start 140）へ進む
+      await nextFrame();
+    });
+
+    // k7 の start は 140 → 220。めり込み 10px を保って 150 + 80 = 230
+    expect(element.scrollTop).toBe(230);
+  });
+
+  it('反映までに上へスクロールして可視の先頭が変わっていたら、新しい先頭より後ろの実測変化では動かさない', async () => {
+    const { element, result } = await renderScrolledTo100();
+
+    await act(async () => {
+      result.current.measureElement('k4')(itemOfHeight(60)); // k4（start 80）が +40px
+      userScrollTo(element, 70); // 可視の先頭は k3（start 60）へ戻り、k4 はその後ろになる
+      await nextFrame();
+    });
+
+    // k3 の start は変わらないため、スクロール位置はそのまま
+    expect(element.scrollTop).toBe(70);
+  });
+
+  it('反映までに下へスクロールして実測が変わったアイテムを通り過ぎていたら、そのズレ分を加える', async () => {
+    const { element, result } = await renderScrolledTo100();
+
+    await act(async () => {
+      result.current.measureElement('k6')(itemOfHeight(60)); // k6（start 120）が +40px
+      userScrollTo(element, 160); // 可視の先頭は k8（start 160）へ進み、k6 はその手前になる
+      await nextFrame();
+    });
+
+    // k8 の start は 160 → 200
+    expect(element.scrollTop).toBe(200);
+  });
+
+  it('scroll イベントが届く前にスクロール位置が変わっていても、先頭可視アイテムがずれていなければ巻き戻さない', async () => {
+    const { element, result } = await renderScrolledTo100();
+
+    await act(async () => {
+      element.scrollTop = 150; // scroll イベントはまだ届いていない
+      result.current.measureElement('k9')(itemOfHeight(60)); // 可視の先頭より後ろ
+      await nextFrame();
+    });
+
+    expect(element.scrollTop).toBe(150);
+  });
+
+  it('スクロール位置を補正した直後（scroll イベントが届く前）に次の実測が反映されても、補正後の位置を基準にする', async () => {
+    const { element, result } = await renderScrolledTo100();
+    await act(async () => {
+      result.current.measureElement('k2')(itemOfHeight(100)); // +80px
+      await nextFrame();
+    });
+    expect(element.scrollTop).toBe(180); // k5 を先頭に保つ補正（scroll イベントは届けていない）
+
+    await act(async () => {
+      result.current.measureElement('k1')(itemOfHeight(50)); // 続けて k1 が +30px
+      await nextFrame();
+    });
+
+    // 先頭の k5 は 180 → 210。補正前の位置（100）を基準に巻き戻さない
+    expect(element.scrollTop).toBe(210);
+  });
+
+  it('scrollToIndex の直後（scroll イベントが届く前）に実測が反映されても、移動先のアイテムを先頭に保つ', async () => {
+    const { element, result } = await renderScrolledTo100();
+    act(() => {
+      result.current.scrollToIndex(12, { align: 'start' });
+    });
+    expect(element.scrollTop).toBe(240);
+
+    await act(async () => {
+      result.current.measureElement('k2')(itemOfHeight(100)); // 移動先 k12 より手前が +80px
+      await nextFrame();
+    });
+
+    expect(element.scrollTop).toBe(320); // k12 の start は 240 → 320
+  });
+
+  it('実測の反映を待たずに scrollToIndex しても、移動先のアイテムを先頭に保つ', async () => {
+    const { element, result } = await renderScrolledTo100();
+
+    await act(async () => {
+      result.current.measureElement('k2')(itemOfHeight(100)); // 手前の k2 が +80px
+      // 移動先は実測込みの位置（k12 の start は 240 + 80 = 320）で求まる
+      result.current.scrollToIndex(12, { align: 'start' });
+      await nextFrame();
+    });
+
+    // 実測の反映時に、移動前の位置へ巻き戻したり、ズレ分を重ねて加えたりしない
+    expect(element.scrollTop).toBe(320);
+  });
+
+  describe('ブラウザのスクロールアンカリングが先にスクロール位置を調整している場合', () => {
+    let previousResizeObserver: typeof ResizeObserver;
+    beforeEach(() => {
+      ControlledResizeObserver.instances.length = 0;
+      previousResizeObserver = globalThis.ResizeObserver;
+      // 通知を手動で発火できるテスト用の実装へ差し替えるための cast（静的メンバーを持つぶん型が一致しない）。
+      globalThis.ResizeObserver = ControlledResizeObserver as unknown as typeof ResizeObserver;
+    });
+    afterEach(() => {
+      globalThis.ResizeObserver = previousResizeObserver;
+    });
+
+    it('実測の時点でズレと同じ分だけ調整済みなら、重ねて補正しない', async () => {
+      const { element, result } = await renderScrolledTo100();
+
+      await act(async () => {
+        // 手前の k2 が +80px 伸び、ブラウザがその分だけスクロール位置を動かした状態で実測する
+        element.scrollTop = 180;
+        result.current.measureElement('k2')(itemOfHeight(100));
+        await nextFrame();
+      });
+
+      expect(element.scrollTop).toBe(180);
+    });
+
+    it('調整済みのところへ利用者のスクロールが加わっていても、そのスクロール位置を保つ', async () => {
+      const { element, result } = await renderScrolledTo100();
+
+      await act(async () => {
+        element.scrollTop = 180; // ブラウザの調整（+80px）
+        result.current.measureElement('k2')(itemOfHeight(100));
+        userScrollTo(element, 230); // そこから利用者がさらに 50px 進める
+        await nextFrame();
+      });
+
+      expect(element.scrollTop).toBe(230);
+    });
+
+    it('実測の後、反映までの間に調整が入った場合も、重ねて補正しない', async () => {
+      const { element, result } = await renderScrolledTo100();
+
+      await act(async () => {
+        result.current.measureElement('k2')(itemOfHeight(100));
+        element.scrollTop = 180; // ブラウザの調整（+80px）が実測より後に入る
+        await nextFrame();
+      });
+
+      expect(element.scrollTop).toBe(180);
+    });
+
+    it('調整の scroll イベントが実測の反映より先に届いても、ResizeObserver の通知までに入った調整は重ねて補正しない', async () => {
+      const { element, result } = await renderScrolledTo100();
+      const item = itemOfHeight(100);
+
+      await act(async () => {
+        result.current.measureElement('k2')(item);
+        element.scrollTop = 180; // ブラウザの調整（+80px）
+        // 調整と同じフレームに届く、寸法の変わらない通知
+        findObserverFor(item).trigger(
+          item,
+          { width: 0, height: 100 },
+          { blockSize: 100, inlineSize: 0 },
+        );
+        element.dispatchEvent(new Event('scroll')); // 調整の scroll イベント
+        await nextFrame();
+      });
+
+      expect(element.scrollTop).toBe(180);
+    });
+
+    it('アイテムが縮んで調整が逆向きに入った場合も、重ねて補正しない', async () => {
+      const { element, result } = await renderScrolledTo100();
+      const item = itemOfHeight(100);
+      await act(async () => {
+        element.scrollTop = 180;
+        result.current.measureElement('k2')(item);
+        element.dispatchEvent(new Event('scroll'));
+        await nextFrame();
+      });
+      expect(element.scrollTop).toBe(180);
+
+      await act(async () => {
+        // k2 が 100px → 40px（-60px）に縮み、ブラウザがその分だけスクロール位置を戻す
+        element.scrollTop = 120;
+        findObserverFor(item).trigger(
+          item,
+          { width: 0, height: 40 },
+          { blockSize: 40, inlineSize: 0 },
+        );
+        await nextFrame();
+      });
+
+      expect(element.scrollTop).toBe(120);
+    });
+  });
+
+  it('手前のアイテムが縮んだときは、縮んだ分だけスクロール位置を戻す', async () => {
+    const { element, result } = await renderScrolledTo100();
+    await act(async () => {
+      result.current.measureElement('k2')(itemOfHeight(100)); // +80px
+      await nextFrame();
+    });
+    expect(element.scrollTop).toBe(180);
+
+    await act(async () => {
+      result.current.measureElement('k2')(itemOfHeight(40)); // 100px → 40px（-60px）
+      await nextFrame();
+    });
+
+    expect(element.scrollTop).toBe(120); // k5 の start は 180 → 120
+  });
+
+  it('実測を無効にしている間にスクロールしていても、有効に戻した後の実測の反映では現在の先頭可視アイテムを保つ', async () => {
+    const element = scrollElement(100);
+    const { result, rerender } = renderHook(
+      (props: { measure: boolean }) =>
+        useVirtualizer({
+          count: 30,
+          getItemKey,
+          estimateSize,
+          getScrollElement: () => element,
+          enabled: true,
+          measure: props.measure,
+        }),
+      { initialProps: { measure: true } },
+    );
+    await act(async () => {
+      userScrollTo(element, 100);
+      await nextFrame();
+    });
+
+    rerender({ measure: false });
+    await act(async () => {
+      userScrollTo(element, 300); // 実測が無効の間に、可視の先頭は k15（start 300）へ進む
+      result.current.measureElement('k2')(itemOfHeight(100)); // 無効の間は登録だけされる
+      await nextFrame();
+    });
+    expect(element.scrollTop).toBe(300);
+
+    rerender({ measure: true }); // 登録済みの k2（+80px）がここで実測される
+    await act(async () => {
+      await nextFrame();
+    });
+
+    expect(element.scrollTop).toBe(380); // k15 の start は 300 → 380
+  });
+
+  it('実測の反映までにアイテムが 0 件になっていたら、スクロール位置を動かさない', async () => {
+    const element = scrollElement(100);
+    const { result, rerender } = renderHook(
+      (props: { count: number }) =>
+        useVirtualizer({
+          count: props.count,
+          getItemKey,
+          estimateSize,
+          getScrollElement: () => element,
+          enabled: true,
+        }),
+      { initialProps: { count: 30 } },
+    );
+    await act(async () => {
+      userScrollTo(element, 100);
+      await nextFrame();
+    });
+
+    await act(async () => {
+      result.current.measureElement('k2')(itemOfHeight(100));
+      rerender({ count: 0 }); // 反映を待たずに全アイテムが無くなる
+      await nextFrame();
+    });
+
+    expect(result.current.totalSize).toBe(0);
+    expect(element.scrollTop).toBe(100);
+  });
+
+  it('スクロール要素が差し替わった後の実測の反映では、差し替え前の要素のスクロール位置を持ち込まない', async () => {
+    const first = scrollElement(100);
+    const second = scrollElement(100);
+    let current = first;
+    const { result } = renderHook(() =>
+      useVirtualizer({
+        count: 30,
+        getItemKey,
+        estimateSize,
+        getScrollElement: () => current,
+        enabled: true,
+      }),
+    );
+    await act(async () => {
+      userScrollTo(first, 300);
+      await nextFrame();
+    });
+
+    current = second; // 新しい要素は先頭（scrollTop=0）から始まる
+    await act(async () => {
+      result.current.measureElement('k2')(itemOfHeight(100)); // +80px
+      await nextFrame();
+    });
+
+    // 新しい要素の可視の先頭は k0 のままで、その start は変わらない
+    expect(second.scrollTop).toBe(0);
+    expect(first.scrollTop).toBe(300);
+  });
+});
+
 describe('useVirtualizer - scrollToIndex の防御的な入力', () => {
   it('範囲外の index（負数・count 以上）を渡しても何もしない', () => {
     const element = scrollElement(100);

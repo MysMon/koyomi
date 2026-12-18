@@ -9,7 +9,8 @@
  * - 左右端ハンドルのドラッグ → リサイズ（時間のみ。行不変。`daySnap` のときは日単位）
  * - キーボード — `←`/`→` = `snapMinutes` 分移動（`daySnap` は ∓/± 1 日）、
  *   `Shift+←`/`→` = リサイズ（終日の帯は非対応）、`↑`/`↓` = 隣の行へ移動
- *   （画面上の視覚軸に対応する操作）
+ *   （画面上の視覚軸に対応する操作。書字方向が RTL のときは時間軸が右から左へ進むため、
+ *   `←` が遅い時刻の方向になる）
  * - フォーカス中の帯の A キー → 終日 ⇔ 時間指定の変換（`action: 'convert'` の
  *   キーボード経路。レーンは不変。時間指定 → 開始日 1 日分の終日、終日 → 開始日の
  *   0:00 から `defaultEventMinutes` 分（`timelineScale` が `'hour'` 以外のときは
@@ -18,10 +19,17 @@
  *   （`timelineScale` が `'hour'` のときは `defaultEventMinutes` 分、それ以外は 1 日分）。
  *   既定即時作成が確定した場合は新規予定の帯へフォーカスを移し、そのまま矢印キーで
  *   調整できる
- * - ドラッグ中は Escape / pointercancel でキャンセルし、画面端で横に自動スクロールする
+ * - ドラッグ中は Escape / pointercancel でキャンセルし、画面端で横に自動スクロールする。
+ *   自動スクロールやホイール等でタイムラインが動いた場合は、ポインタが止まっていても
+ *   最後のポインタ位置からプレビューを計算し直す
+ * - 主ポインタでない `pointerdown`（マルチタッチの 2 本目以降の指）ではドラッグを始めず、
+ *   進行中のドラッグは自分を始めたポインタのイベントだけを受け取る
  *
  * 横位置 → 日時の変換は行要素の矩形と {@link timeAtTimelineOffset}（表示分の座標系）で
- * 行う。行要素は `getRowProps` が返す `ref` コールバックで内部レジストリに登録される。
+ * 行う。時間軸の始点は書字方向に従う（LTR は行の左端、RTL は右端。帯が論理プロパティ
+ * `insetInlineStart` で配置されるのと同じ向き）。書字方向はドラッグ開始時に 1 回だけ
+ * 読み取り、セッションの間は固定する。行要素は `getRowProps` が返す `ref` コールバックで
+ * 内部レジストリに登録される。
  * 確定時は時間の変更とリソース割当の変更を 1 つのパッチに合成して 1 回の
  * `updateEvent` にする（{@link ./use-resource-grid-drag} と同じ規則）。
  * 複数リソース割当（`resourceIds`）のオカレンスは割当先の各行に表示され、
@@ -84,20 +92,27 @@ import {
   checkBeforeSelectRange,
   collectOverlapBlockersInRange,
   createAutoScrollLoop,
+  createClickSuppression,
   createCreatedEventFocusController,
   createDefaultEvent,
+  createDragPreviewWriter,
+  createMovedOccurrenceFocusController,
   createOccurrenceDeleteFocusController,
   createOverlapBlockerCache,
+  type DragPreviewWriter,
   type EventNotificationProps,
   eventNotificationProps,
+  isNonPrimaryPointer,
   laneIdFromEventTarget,
   laneResourceIdOf,
   type OccurrenceDeleteFocusContext,
   originatesFromOccurrenceElement,
+  pointerIdOf,
   reportOperationRejected,
   resolveScopeForRecurring,
 } from './drag-common';
 import type { CalendarInteractionCallbacks, UseCalendarResult } from './types';
+import { isRtl } from './use-grid-navigation';
 
 /** 1 日の分（24:00 = 1440 分）。 */
 const MINUTES_PER_DAY = 1440;
@@ -222,16 +237,38 @@ interface DragSession {
   baselineRange: DateRange;
   /** 実質的な移動（時間またはリソースの変化）があったか。 */
   hasMoved: boolean;
+  /** 書字方向が RTL か（セッション開始時に固定。横位置 → 日時の変換の向きを決める）。 */
+  rtl: boolean;
+  /** このセッション専用のドラッグプレビューの書き込み口（設定も解除もこれを経由する）。 */
+  preview: DragPreviewWriter;
   /** document に登録したリスナーを解除し、オートスクロールを停止する。 */
   cleanup: () => void;
 }
 
-/** 行要素の矩形内でのポインタの横位置（0〜1）を求める（幅 0 以下は 0）。 */
-function fractionXFromClientX(rect: DOMRect, clientX: number): number {
+/** ドラッグセッションを始めた `pointerdown` から、開始時に 1 回だけ読み取る情報。 */
+interface SessionOrigin {
+  /** 書字方向が RTL か（{@link isRtl}）。 */
+  rtl: boolean;
+  /** `pointerdown` の `pointerId`（{@link pointerIdOf}。持たないイベントでは `undefined`）。 */
+  pointerId: number | undefined;
+}
+
+/**
+ * 行要素の矩形内でのポインタの横位置を、時間軸の始点からの割合（0〜1）として求める
+ * （幅 0 以下は 0）。
+ *
+ * 時間軸の始点は書字方向に従う。帯は論理プロパティ `insetInlineStart` で配置されるため、
+ * LTR では行の左端、RTL では行の右端が表示範囲の先頭（先頭表示日の 0:00）になる。
+ *
+ * @param rect - 行要素の矩形
+ * @param clientX - ポインタの X 座標
+ * @param rtl - 書字方向が RTL か
+ */
+function fractionXFromClientX(rect: DOMRect, clientX: number, rtl: boolean): number {
   if (rect.width <= 0) {
     return 0;
   }
-  return (clientX - rect.left) / rect.width;
+  return rtl ? (rect.right - clientX) / rect.width : (clientX - rect.left) / rect.width;
 }
 
 /**
@@ -312,27 +349,42 @@ export function useTimelineDrag(params: {
   const overlapCacheRef = useRef(createOverlapBlockerCache());
   /** 進行中のドラッグセッション（非ドラッグ中は `null`）。 */
   const dragSessionRef = useRef<DragSession | null>(null);
-  /** 直後の click イベントを 1 回だけ抑制するフラグ。 */
-  const suppressNextClickRef = useRef(false);
+  /**
+   * 直近のドラッグセッションのプレビュー書き込み口。セッション終了後（確定処理の
+   * 解決待ち）もアンマウント時にそのプレビューを消せるよう保持する。
+   */
+  const previewWriterRef = useRef<DragPreviewWriter | null>(null);
+  /** ドラッグ確定・Escape キャンセルの直後に届く click を 1 回だけ抑制するコントローラ。 */
+  const clickSuppressionRef = useRef(createClickSuppression());
   /** キーボード削除後のフォーカス復帰を管理するコントローラ（本フック内で使い回す）。 */
   const deleteFocusControllerRef = useRef(createOccurrenceDeleteFocusController());
   /** キーボード作成による既定即時作成後のフォーカス移動を管理するコントローラ。 */
   const createdEventFocusControllerRef = useRef(createCreatedEventFocusController());
+  /** フォーカス中の予定を動かした後、動かした予定へフォーカスを戻すコントローラ。 */
+  const movedFocusControllerRef = useRef(createMovedOccurrenceFocusController());
   const [isDragging, setIsDragging] = useState(false);
 
+  // アンマウント時に進行中のセッションがあれば document リスナーを解除し、このフックの
+  // ドラッグが設定したプレビューをストアに残さない（ストアはビューより長く生きるため、
+  // 残すと次に表示されるビューに描画されてしまう）
   useEffect(() => {
     return () => {
       dragSessionRef.current?.cleanup();
       dragSessionRef.current = null;
+      previewWriterRef.current?.clear();
     };
   }, []);
 
-  // キーボード削除・キーボード作成の確定後、DOM 更新完了後（再レンダー後）に一度だけ
-  // フォーカス解決を試みる（`virtual-resource-view.tsx` の pinned フォーカス復元と同じ
+  // click 抑制の予約を、次のポインタ操作の開始時に解除する（無関係な click を巻き込まない）
+  useEffect(() => clickSuppressionRef.current.attach(), []);
+
+  // キーボード削除・キーボード作成・予定を動かす変更の確定後、DOM 更新完了後（再レンダー後）に
+  // 一度だけフォーカス解決を試みる（`virtual-resource-view.tsx` の pinned フォーカス復元と同じ
   // 「無条件・毎レンダーの useLayoutEffect」パターン）。
   useLayoutEffect(() => {
     deleteFocusControllerRef.current.consume();
     createdEventFocusControllerRef.current.consume();
+    movedFocusControllerRef.current.consume();
   });
 
   /** 例外を `onError`（なければ console.error）へ報告する。 */
@@ -389,8 +441,11 @@ export function useTimelineDrag(params: {
     return containing ?? nearest;
   }
 
-  /** ポインタの横位置に対応する表示分（スナップ前の生値）を返す。行が見つからなければ `null`。 */
-  function rawDisplayMinutesAt(clientX: number, clientY: number): number | null {
+  /**
+   * ポインタの横位置に対応する表示分（スナップ前の生値）を返す。行が見つからなければ `null`。
+   * @param rtl - 書字方向が RTL か（ドラッグ開始時に読み取った値）
+   */
+  function rawDisplayMinutesAt(clientX: number, clientY: number, rtl: boolean): number | null {
     const row = findRowForClientY(clientY);
     if (row === null) {
       return null;
@@ -399,20 +454,22 @@ export function useTimelineDrag(params: {
     if (days.length === 0) {
       return null;
     }
-    const fraction = fractionXFromClientX(row.element.getBoundingClientRect(), clientX);
+    const fraction = fractionXFromClientX(row.element.getBoundingClientRect(), clientX, rtl);
     return fraction * days.length * MINUTES_PER_DAY;
   }
 
   /**
    * ポインタ位置に対応する日時（スナップ済み）を返す。行が見つからなければ `null`。
    * @param allowExclusiveEnd - リサイズの終了端のみ `true`（排他端を許容）
+   * @param rtl - 書字方向が RTL か（ドラッグ開始時に読み取った値）
    */
   function pointerDateAt(
     clientX: number,
     clientY: number,
     allowExclusiveEnd: boolean,
+    rtl: boolean,
   ): Date | null {
-    const raw = rawDisplayMinutesAt(clientX, clientY);
+    const raw = rawDisplayMinutesAt(clientX, clientY, rtl);
     if (raw === null) {
       return null;
     }
@@ -426,9 +483,12 @@ export function useTimelineDrag(params: {
     });
   }
 
-  /** ポインタの横位置が属する表示日の 0:00 を返す。行が見つからなければ `null`。 */
-  function pointerDayAt(clientX: number, clientY: number): Date | null {
-    const raw = rawDisplayMinutesAt(clientX, clientY);
+  /**
+   * ポインタの横位置が属する表示日の 0:00 を返す。行が見つからなければ `null`。
+   * @param rtl - 書字方向が RTL か（ドラッグ開始時に読み取った値）
+   */
+  function pointerDayAt(clientX: number, clientY: number, rtl: boolean): Date | null {
+    const raw = rawDisplayMinutesAt(clientX, clientY, rtl);
     if (raw === null) {
       return null;
     }
@@ -445,7 +505,7 @@ export function useTimelineDrag(params: {
   ): DateRange | null {
     const { state } = paramsRef.current.calendar;
     if (session.daySnap) {
-      const pointerDay = pointerDayAt(clientX, clientY);
+      const pointerDay = pointerDayAt(clientX, clientY, session.rtl);
       if (pointerDay === null) {
         return null;
       }
@@ -459,7 +519,7 @@ export function useTimelineDrag(params: {
       );
     }
     const allowExclusiveEnd = session.mode === 'resize';
-    const pointer = pointerDateAt(clientX, clientY, allowExclusiveEnd);
+    const pointer = pointerDateAt(clientX, clientY, allowExclusiveEnd, session.rtl);
     if (pointer === null) {
       return null;
     }
@@ -525,11 +585,15 @@ export function useTimelineDrag(params: {
    * @param focus - 既定即時作成の確定後に新規予定へフォーカスを移す場合のビュールート。
    *   キーボード作成のみ指定する（ポインタ経路は `null`）。`onSelectRange` 指定時
    *   （アプリ委譲）はフォーカスを移さない
+   * @param preview - 確定処理の完了時に消すプレビューの書き込み口。作成ドラッグの
+   *   セッションのものを渡す。プレビューを設定しない経路（キーボード作成等）では `null`
+   *   （進行中の別のドラッグのプレビューを消さない）
    */
   async function commitCreateRange(
     range: DateRange,
     resourceId: string | null,
     focus: { viewRoot: Element } | null,
+    preview: DragPreviewWriter | null,
   ): Promise<void> {
     try {
       if (!isCandidateValid(null, range, false, resourceId)) {
@@ -572,7 +636,7 @@ export function useTimelineDrag(params: {
     } catch (error) {
       reportError(error);
     } finally {
-      paramsRef.current.calendar.api.setDragPreview(null);
+      preview?.clear();
     }
   }
 
@@ -603,12 +667,21 @@ export function useTimelineDrag(params: {
       patch.start = patchRange.start;
       patch.end = patchRange.end;
     }
-    const changes = paramsRef.current.calendar.api.updateEvent(
-      occurrence.eventId,
-      patch,
-      recurringScope === null
-        ? undefined
-        : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+    const changes = movedFocusControllerRef.current.track(
+      {
+        occurrence,
+        // 行（リソース）だけを付け替える場合（range が null）は開始が変わらない
+        newStart: range?.start ?? occurrence.start,
+        viewRootSelector: TIMELINE_DRAG_VIEW_ROOT_SELECTOR,
+      },
+      () =>
+        paramsRef.current.calendar.api.updateEvent(
+          occurrence.eventId,
+          patch,
+          recurringScope === null
+            ? undefined
+            : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+        ),
     );
     paramsRef.current.callbacks?.onEventChange?.({
       occurrence,
@@ -646,12 +719,16 @@ export function useTimelineDrag(params: {
         : { start: range.start, end: range.end }),
       allDay,
     };
-    const changes = paramsRef.current.calendar.api.updateEvent(
-      occurrence.eventId,
-      patch,
-      recurringScope === null
-        ? undefined
-        : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+    const changes = movedFocusControllerRef.current.track(
+      { occurrence, newStart: range.start, viewRootSelector: TIMELINE_DRAG_VIEW_ROOT_SELECTOR },
+      () =>
+        paramsRef.current.calendar.api.updateEvent(
+          occurrence.eventId,
+          patch,
+          recurringScope === null
+            ? undefined
+            : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+        ),
     );
     paramsRef.current.callbacks?.onEventChange?.({
       occurrence,
@@ -720,7 +797,12 @@ export function useTimelineDrag(params: {
     applyConversion(occurrence, scope, range, resourceId, allDay, sourceLaneId);
   }
 
-  /** 移動・リサイズドラッグの確定処理。移動がなかった場合は何もしない。 */
+  /**
+   * 移動・リサイズドラッグの確定処理。移動がなかった場合、および動かしてから元の位置
+   * （同じ行・同じ時刻）へ戻して離した場合は何も確定しない。`finally` で必ずこの
+   * セッションのプレビューを消す（解決待ちの間に始まった別のドラッグのプレビューは
+   * 消さない。{@link DragPreviewWriter}）。
+   */
   async function commitMoveOrResize(session: DragSession, nativeEvent: MouseEvent): Promise<void> {
     try {
       if (!session.hasMoved) {
@@ -730,7 +812,7 @@ export function useTimelineDrag(params: {
       if (occurrence === null) {
         return;
       }
-      suppressNextClickRef.current = true;
+      clickSuppressionRef.current.arm();
 
       const range = computeRangeFromEvent(session, nativeEvent.clientX, nativeEvent.clientY);
       if (range === null) {
@@ -794,7 +876,7 @@ export function useTimelineDrag(params: {
         session.initialResourceId,
       );
     } finally {
-      paramsRef.current.calendar.api.setDragPreview(null);
+      session.preview.clear();
     }
   }
 
@@ -808,28 +890,42 @@ export function useTimelineDrag(params: {
           : clickRangeForCreate(session);
       } catch (error) {
         reportError(error);
-        paramsRef.current.calendar.api.setDragPreview(null);
+        session.preview.clear();
         return;
       }
       if (range === null) {
-        paramsRef.current.calendar.api.setDragPreview(null);
+        session.preview.clear();
         return;
       }
-      void commitCreateRange(range, session.targetResourceId, null).catch(reportError);
+      void commitCreateRange(range, session.targetResourceId, null, session.preview).catch(
+        reportError,
+      );
       return;
     }
     void commitMoveOrResize(session, nativeEvent).catch(reportError);
   }
 
-  /** ドラッグセッションを開始する。 */
+  /**
+   * ドラッグセッションを開始する。
+   * @param origin - セッションを始めた `pointerdown` から読み取った書字方向とポインタ ID
+   */
   function startSession(
     mode: DragSession['mode'],
     occurrence: EventOccurrence | null,
     anchor: Date,
     anchorDay: Date,
     initialResourceId: string | null,
+    origin: SessionOrigin,
   ): void {
-    dragSessionRef.current?.cleanup();
+    // 前のセッションが残っていれば（通常発生しないが）先に後始末する。
+    // そのセッションのプレビューを消す経路は他に残らないため、ここで消す
+    const abandoned = dragSessionRef.current;
+    if (abandoned !== null) {
+      abandoned.cleanup();
+      abandoned.preview.clear();
+    }
+    const preview = createDragPreviewWriter(paramsRef.current.calendar.api);
+    previewWriterRef.current = preview;
 
     const { state } = paramsRef.current.calendar;
     // 終日イベント、または timelineScale が 'hour' 以外のときは日単位スナップを適用する
@@ -851,8 +947,23 @@ export function useTimelineDrag(params: {
             })
         : { start: occurrence.start, end: occurrence.end };
 
-    // 横方向のオートスクロール（コンテナは timeline-body）
-    const autoScroll = createAutoScrollLoop('horizontal');
+    /** 直近の pointermove の座標。押しただけでポインタを動かしていない間は `null`。 */
+    let lastPointer: { clientX: number; clientY: number } | null = null;
+
+    /**
+     * ポインタが止まったままタイムラインがスクロールしたとき、最後のポインタ位置から
+     * プレビューを計算し直す（スクロール後は同じ画面位置が別の日時を指すため。計算し直さ
+     * ないと、離した位置から求める確定結果と表示中のプレビューが食い違う）。
+     */
+    const reapplyLastPointer = (): void => {
+      if (lastPointer !== null) {
+        applyPointer(lastPointer.clientX, lastPointer.clientY);
+      }
+    };
+
+    // 横方向のオートスクロール（コンテナは timeline-body）。スクロール位置を進めた
+    // フレームごとにプレビューを追従させる
+    const autoScroll = createAutoScrollLoop('horizontal', reapplyLastPointer);
 
     const updateAutoScroll = (clientX: number, clientY: number): void => {
       const row = findRowForClientY(clientY);
@@ -878,6 +989,8 @@ export function useTimelineDrag(params: {
       initialResourceId,
       baselineRange,
       hasMoved: false,
+      rtl: origin.rtl,
+      preview,
       cleanup: () => {
         detachListeners();
         autoScroll.stop();
@@ -888,12 +1001,11 @@ export function useTimelineDrag(params: {
       session.cleanup();
       dragSessionRef.current = null;
       setIsDragging(false);
-      paramsRef.current.calendar.api.setDragPreview(null);
+      preview.clear();
     };
 
-    // jsdom は PointerEvent 未実装のことがあるため、MouseEvent 互換の型で受け取る
-    const handlePointerMove = (nativeEvent: MouseEvent): void => {
-      const { clientX, clientY } = nativeEvent;
+    /** ポインタ位置（画面座標）に対応するプレビューを計算してストアへ書き込む。 */
+    const applyPointer = (clientX: number, clientY: number): void => {
       updateAutoScroll(clientX, clientY);
 
       // 縦方向（行 = リソース）の追従。create は開始行に固定、resize 系は元の行のまま
@@ -924,7 +1036,7 @@ export function useTimelineDrag(params: {
         previewAllDay,
         session.targetResourceId,
       );
-      paramsRef.current.calendar.api.setDragPreview({
+      preview.set({
         kind: session.mode === 'move' ? 'move' : session.mode === 'create' ? 'create' : 'resize',
         occurrenceKey: session.occurrence?.key ?? null,
         range,
@@ -932,6 +1044,23 @@ export function useTimelineDrag(params: {
         resourceId: session.targetResourceId,
         ...(invalid ? { invalid: true } : {}),
       });
+    };
+
+    // jsdom は PointerEvent 未実装のことがあるため、MouseEvent 互換の型で受け取る
+    const handlePointerMove = (nativeEvent: MouseEvent): void => {
+      lastPointer = { clientX: nativeEvent.clientX, clientY: nativeEvent.clientY };
+      applyPointer(nativeEvent.clientX, nativeEvent.clientY);
+    };
+
+    /**
+     * ホイールやトラックパッドによるスクロール。ドラッグとして動かし始めている場合に限り
+     * プレビューを追従させる（押しただけ・スナップ単位に満たない揺れだけの間は、押した
+     * 予定が下で動いてもクリックのまま扱い、意図しない移動にしない）。
+     */
+    const handleScroll = (): void => {
+      if (session.hasMoved) {
+        reapplyLastPointer();
+      }
     };
 
     const handlePointerUp = (nativeEvent: MouseEvent): void => {
@@ -949,33 +1078,47 @@ export function useTimelineDrag(params: {
       if (nativeEvent.key !== 'Escape') {
         return;
       }
-      suppressNextClickRef.current = true;
+      clickSuppressionRef.current.arm();
       cancelSession();
     };
 
-    const detachListeners = attachDragSessionListeners({
-      pointermove: handlePointerMove,
-      pointerup: handlePointerUp,
-      pointercancel: handlePointerCancel,
-      keydown: handleKeyDown,
-    });
+    const detachListeners = attachDragSessionListeners(
+      {
+        pointermove: handlePointerMove,
+        pointerup: handlePointerUp,
+        pointercancel: handlePointerCancel,
+        keydown: handleKeyDown,
+        scroll: handleScroll,
+      },
+      origin.pointerId,
+    );
 
     dragSessionRef.current = session;
     setIsDragging(true);
   }
 
+  /**
+   * `pointerdown` から、セッション開始時に 1 回だけ読み取る情報（書字方向・ポインタ ID）を
+   * 取り出す。書字方向は押された要素の算出スタイルから読む（行・帯・ハンドルのいずれも
+   * 行の書字方向を継承する）。
+   */
+  function sessionOriginOf(event: ReactPointerEvent<HTMLElement>): SessionOrigin {
+    return { rtl: isRtl(event.currentTarget), pointerId: pointerIdOf(event.nativeEvent) };
+  }
+
   /** 空き領域での作成ドラッグを開始する（行は開始行に固定）。 */
   function handleRowPointerDown(row: TimelineRow, event: ReactPointerEvent<HTMLElement>): void {
-    if (event.button !== 0) {
+    if (event.button !== 0 || isNonPrimaryPointer(event.nativeEvent)) {
       return;
     }
     event.preventDefault();
-    const anchor = pointerDateAt(event.clientX, event.clientY, false);
-    const anchorDay = pointerDayAt(event.clientX, event.clientY);
+    const origin = sessionOriginOf(event);
+    const anchor = pointerDateAt(event.clientX, event.clientY, false, origin.rtl);
+    const anchorDay = pointerDayAt(event.clientX, event.clientY, origin.rtl);
     if (anchor === null || anchorDay === null) {
       return;
     }
-    startSession('create', null, anchor, anchorDay, row.resource?.id ?? null);
+    startSession('create', null, anchor, anchorDay, row.resource?.id ?? null, origin);
   }
 
   /**
@@ -1026,6 +1169,7 @@ export function useTimelineDrag(params: {
       range,
       row.resource?.id ?? null,
       viewRoot === null ? null : { viewRoot },
+      null,
     ).catch(reportError);
   }
 
@@ -1038,13 +1182,15 @@ export function useTimelineDrag(params: {
     if (occurrence.event.editable === false) {
       return;
     }
-    if (event.button !== 0) {
+    if (event.button !== 0 || isNonPrimaryPointer(event.nativeEvent)) {
       return;
     }
-    const anchor = pointerDateAt(event.clientX, event.clientY, false) ?? occurrence.start;
+    const origin = sessionOriginOf(event);
+    const anchor =
+      pointerDateAt(event.clientX, event.clientY, false, origin.rtl) ?? occurrence.start;
     const { state } = paramsRef.current.calendar;
     const anchorDay =
-      pointerDayAt(event.clientX, event.clientY) ??
+      pointerDayAt(event.clientX, event.clientY, origin.rtl) ??
       startOfDayInZone(occurrence.start, state.timeZone);
     startSession(
       'move',
@@ -1052,6 +1198,7 @@ export function useTimelineDrag(params: {
       anchor,
       anchorDay,
       sourceLaneIdFor(occurrence, event.currentTarget),
+      origin,
     );
   }
 
@@ -1065,30 +1212,33 @@ export function useTimelineDrag(params: {
     if (occurrence.event.editable === false) {
       return;
     }
-    if (event.button !== 0) {
+    if (event.button !== 0 || isNonPrimaryPointer(event.nativeEvent)) {
       return;
     }
+    const origin = sessionOriginOf(event);
     const fallback = edge === 'start' ? occurrence.start : occurrence.end;
-    const anchor = pointerDateAt(event.clientX, event.clientY, edge === 'end') ?? fallback;
+    const anchor =
+      pointerDateAt(event.clientX, event.clientY, edge === 'end', origin.rtl) ?? fallback;
     const { state } = paramsRef.current.calendar;
     // anchorDay は掴んだハンドルの位置（ポインタの日）を基準にする。
     // occurrence.start の日に固定すると、終了ハンドル（end）が別日にある
     // 複数日アイテムで daySnap の日数差計算が開始時点からずれてしまう
     const anchorDay =
-      pointerDayAt(event.clientX, event.clientY) ?? startOfDayInZone(fallback, state.timeZone);
+      pointerDayAt(event.clientX, event.clientY, origin.rtl) ??
+      startOfDayInZone(fallback, state.timeZone);
     startSession(
       edge === 'start' ? 'resize-start' : 'resize',
       occurrence,
       anchor,
       anchorDay,
       sourceLaneIdFor(occurrence, event.currentTarget),
+      origin,
     );
   }
 
   /** クリック（ドラッグに至らなかった場合）で `onEventClick` を呼ぶ。 */
   function handleItemClick(occurrence: EventOccurrence, event: ReactMouseEvent<HTMLElement>): void {
-    if (suppressNextClickRef.current) {
-      suppressNextClickRef.current = false;
+    if (clickSuppressionRef.current.consume()) {
       return;
     }
     paramsRef.current.callbacks?.onEventClick?.(occurrence, event.nativeEvent);
@@ -1216,7 +1366,8 @@ export function useTimelineDrag(params: {
    *   終日 → 開始日の 0:00 から `defaultEventMinutes` 分（`timelineScale` が
    *   `'hour'` 以外のときは 1 日分）の時間指定）
    * - `←` / `→` — ∓/± `snapMinutes` 分移動（終日の帯は ∓/± 1 日）、
-   *   `Shift` 併用で終了時刻をリサイズ（終日の帯では無効）
+   *   `Shift` 併用で終了時刻をリサイズ（終日の帯では無効）。書字方向が RTL のときは
+   *   時間軸が右から左へ進むため符号が入れ替わる（`←` が + 方向）
    * - `↑` / `↓` — 隣の行（リソース）へ移動（原則 7: キーは画面上の視覚軸に従う）
    */
   function handleItemKeyDown(
@@ -1225,6 +1376,8 @@ export function useTimelineDrag(params: {
   ): void {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
+      // キーボードの click 相当は、ポインタ操作に由来する click 抑制の対象にしない
+      clickSuppressionRef.current.reset();
       event.currentTarget.click();
       return;
     }
@@ -1298,7 +1451,9 @@ export function useTimelineDrag(params: {
     const { state } = paramsRef.current.calendar;
     const timeZone = state.timeZone;
     const snap = state.options.snapMinutes;
-    const direction = event.key === 'ArrowLeft' ? -1 : 1;
+    // 画面上でキーの方向へ動かす。時間軸は LTR では左から右、RTL では右から左へ進む
+    const towardLater = (event.key === 'ArrowRight') !== isRtl(event.currentTarget);
+    const direction = towardLater ? 1 : -1;
     // 終日の帯、または timelineScale が 'hour' 以外のときは日単位で移動・リサイズする
     const daySnap = occurrence.allDay || state.options.timelineScale !== 'hour';
     let range: DateRange;
@@ -1380,7 +1535,11 @@ export function useTimelineDrag(params: {
       },
       tabIndex: 0,
       'data-koyomi-occurrence': occurrence.key,
-      ...eventNotificationProps(paramsRef.current.callbacks, occurrence),
+      ...eventNotificationProps(
+        paramsRef.current.callbacks,
+        occurrence,
+        () => paramsRef.current.callbacks,
+      ),
     };
     if (dragSessionRef.current?.occurrence?.key === occurrence.key) {
       return { ...base, 'data-koyomi-dragging': 'true' };

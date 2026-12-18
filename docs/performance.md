@@ -41,6 +41,19 @@ useCalendar({ slotMinTime: '07:00', slotMaxTime: '21:00' });
 で現在の表示範囲を検知し、必要な期間のイベントだけを `setEvents` で渡す実装が
 大量データ運用の基本です。
 
+### 繰り返し予定の展開コスト
+
+繰り返し予定の展開にかかる時間は、表示範囲に含まれるオカレンスの数で決まり、シリーズの
+開始からの経過年数には依存しません（10 年前に始まった毎日の予定も、今週始まった予定と
+同程度のコストで展開されます）。次のルールだけは、シリーズの開始から順に数えるため、開始から
+表示範囲までのオカレンス数に比例します。
+
+- `COUNT` を持つルール（数える回数は `COUNT` が上限）
+- `FREQ=MINUTELY` に `BYHOUR` を、`FREQ=SECONDLY` に `BYHOUR` / `BYMINUTE` を組み合わせたルール
+
+`getOccurrences(range)` は、イベント一覧・表示タイムゾーン・`defaultEventMinutes`・`range` が
+変わらない間は展開し直さず、同じ配列を返します。
+
 ## 仮想化コンポーネントの使い分け
 
 上記の設定でも DOM 量が問題になる規模（数百〜数千件の予定・リソースを同時に表示する
@@ -110,7 +123,9 @@ function App() {
   `VirtualResourceView` / `VirtualTimelineView` の `onVisibleRangeChange` で検知します。
   表示範囲全体ではなく「いま実際に見えている」日セクション・列・行（リソース）×日
   だけが分かるため、表示範囲が広い・リソースが多い画面でも可視範囲のデータだけを
-  増分取得できます
+  増分取得できます。`CalendarView` 経由では、`virtualizeList` / `virtualizeResource` /
+  `virtualizeTimeline` と合わせて `onListVisibleRangeChange` /
+  `onResourceVisibleRangeChange` / `onTimelineVisibleRangeChange` で渡せます
 
 3 コンポーネントとも共通の流儀です。`onVisibleRangeChange` は可視ウィンドウの内容が
 変わったときだけ 1 回発火し、マウント直後にも現在の可視範囲を 1 回通知します（初回
@@ -310,20 +325,22 @@ React に依存しない処理だけを使う場合のみ
 ### 実測値の例
 
 最小アプリを esbuild 0.28.1 でバンドル（minify）した際のライブラリ寄与分
-（`react` / `react-dom` を external にした値。計測日: 2026-07-29）です。
+（`react` / `react-dom` を external にした値。計測日: 2026-12-16）です。
 
 | import する範囲 | raw | gzip |
 | --- | ---: | ---: |
-| 全ビュー + Toolbar（`CalendarView` / `Toolbar` / `useCalendar`） | 283.1 KB | 78.4 KB |
-| 月ビューのみ（`MonthView` / `CalendarProvider` / `useCalendar`） | 152.5 KB | 46.0 KB |
-| コアのみ（`@koyomi-cal/react/core` の `createCalendar`） | 104.8 KB | 31.4 KB |
+| 全ビュー + Toolbar（`CalendarView` / `Toolbar` / `useCalendar`） | 291.0 KB | 82.7 KB |
+| 月ビューのみ（`MonthView` / `CalendarProvider` / `useCalendar`） | 156.7 KB | 48.4 KB |
+| コアのみ（`@koyomi-cal/react/core` の `createCalendar`） | 105.3 KB | 33.1 KB |
 
 次のものは import する範囲によらず、`createCalendar`（`useCalendar` の内部）を
 使う限り常にバンドルに含まれます。tree-shaking では除外されない設計上の固定費
 として見積もってください。
 
-- **RRULE 展開エンジン**（バンドル済みの `rrule`、gzip 約 13 KB）。イベントの
-  展開は `rrule` の有無によらず同じ経路を通るためです
+- **RRULE 展開エンジン**（バンドル済みの `rrule`、gzip 約 9 KB）。イベントの
+  展開は `rrule` の有無によらず同じ経路を通るためです。`rrule` のうち、このライブラリが
+  使わない自然言語変換（`toText` / `fromText`）と `RRuleSet` / `rrulestr` は
+  バンドルに含まれません
 - **全ビューのビューモデルビルダー**（`buildMonthViewModel` 等、gzip 約 4 KB）。
   `api.setOptions({ view })` でいつでもビューを切り替えられるようにするためです
 - **中央メッセージカタログ**（`ja` / `en` の両方、gzip 約 5 KB）

@@ -16,15 +16,20 @@
  *   「終日 → 時間指定」変換。変換先はドロップ位置の時刻から `defaultEventMinutes` 分・
  *   ドロップした列のリソース割当）
  * - キーボード — `↑`/`↓` = `snapMinutes` 分移動、`Shift+↑`/`↓` = リサイズ、
- *   `←`/`→` = 隣の列へ移動（画面上の視覚軸に対応する操作。複数日表示では
- *   同一リソース内の隣の日 → リソース境界では隣のリソースの端の日、の順に移る）
+ *   `←`/`→` = 画面上でその方向の隣の列へ移動（画面上の視覚軸に対応する操作。複数日表示では
+ *   同一リソース内の隣の日 → リソース境界では隣のリソースの端の日、の順に移る。
+ *   書字方向が RTL のときは列が右から左へ並ぶため、`←` が並び順で次の列になる）
  * - フォーカス中の予定の A キー → 終日 ⇔ 時間指定の変換（変換ドラッグと同じ
  *   `action: 'convert'` のキーボード経路。レーンは不変。時間指定 → 開始日 1 日分の
  *   終日、終日 → 開始日の `slotMinTime` から `defaultEventMinutes` 分の時間指定）
  * - 列のキーボード（Enter・Space） → その列の日の表示時間帯の開始（`slotMinTime`）から
  *   `defaultEventMinutes` 分・列のリソース付きの即時作成。既定即時作成が確定した場合は
  *   新規予定の要素へフォーカスを移し、そのまま矢印キーで調整できる
- * - ドラッグ中は Escape / pointercancel でキャンセルし、画面端で縦に自動スクロールする
+ * - ドラッグ中は Escape / pointercancel でキャンセルし、画面端で縦に自動スクロールする。
+ *   自動スクロールやホイール等でグリッドが動いた場合は、ポインタが止まっていても
+ *   最後のポインタ位置からプレビューを計算し直す
+ * - 主ポインタでない `pointerdown`（マルチタッチの 2 本目以降の指）ではドラッグを始めず、
+ *   進行中のドラッグは自分を始めたポインタのイベントだけを受け取る
  *
  * 週/日ビューの {@link ./use-time-grid-drag} と同じプロップゲッターパターンだが、
  * 列レジストリは「1 リソース × 1 日 = 1 列」
@@ -84,20 +89,28 @@ import {
   checkBeforeSelectRange,
   collectOverlapBlockersInRange,
   createAutoScrollLoop,
+  createClickSuppression,
   createCreatedEventFocusController,
   createDefaultEvent,
+  createDragPreviewWriter,
+  createMovedOccurrenceFocusController,
   createOccurrenceDeleteFocusController,
   createOverlapBlockerCache,
+  type DragPreviewWriter,
   type EventNotificationProps,
   eventNotificationProps,
+  isNonPrimaryPointer,
   laneIdFromEventTarget,
   laneResourceIdOf,
   type OccurrenceDeleteFocusContext,
   originatesFromOccurrenceElement,
+  pointerIdOf,
   reportOperationRejected,
   resolveScopeForRecurring,
+  slotTimeRangeMinutes,
 } from './drag-common';
 import type { CalendarInteractionCallbacks, UseCalendarResult } from './types';
+import { isRtl } from './use-grid-navigation';
 
 /**
  * このフックが担当するビュー（リソースビュー）のルート要素のセレクタ。
@@ -346,6 +359,8 @@ interface DragSession {
    * （`use-day-drag.ts` の `timedConversion` と対になる機能）。
    */
   timedConversion: DateRange | null;
+  /** このセッション専用のドラッグプレビューの書き込み口（設定も解除もこれを経由する）。 */
+  preview: DragPreviewWriter;
   /** document に登録したリスナーを解除し、オートスクロールを停止する。 */
   cleanup: () => void;
 }
@@ -365,21 +380,6 @@ function fractionYFromClientY(rect: DOMRect, clientY: number): number {
     return 0;
   }
   return (clientY - rect.top) / rect.height;
-}
-
-/**
- * `state.options.slotMinTime`/`slotMaxTime` を分換算した表示範囲を返す。
- * ポインタ操作（作成・移動・リサイズ）の対象時刻計算を表示時間帯内にクランプするために使う
- * （矢印キー操作は対象外。`use-time-grid-drag.ts` の同名ヘルパと同じ方針）。
- */
-function slotTimeRangeMinutes(options: { slotMinTime: string; slotMaxTime: string }): {
-  rangeStartMinutes: number;
-  rangeEndMinutes: number;
-} {
-  return {
-    rangeStartMinutes: parseSlotBoundaryTime(options.slotMinTime),
-    rangeEndMinutes: parseSlotBoundaryTime(options.slotMaxTime),
-  };
 }
 
 /**
@@ -439,27 +439,42 @@ export function useResourceGridDrag(params: {
   const overlapCacheRef = useRef(createOverlapBlockerCache());
   /** 進行中のドラッグセッション（非ドラッグ中は `null`）。 */
   const dragSessionRef = useRef<DragSession | null>(null);
-  /** 直後の click イベントを 1 回だけ抑制するフラグ。 */
-  const suppressNextClickRef = useRef(false);
+  /**
+   * 直近のドラッグセッションのプレビュー書き込み口。セッション終了後（確定処理の
+   * 解決待ち）もアンマウント時にそのプレビューを消せるよう保持する。
+   */
+  const previewWriterRef = useRef<DragPreviewWriter | null>(null);
+  /** ドラッグ確定・Escape キャンセルの直後に届く click を 1 回だけ抑制するコントローラ。 */
+  const clickSuppressionRef = useRef(createClickSuppression());
   /** キーボード削除後のフォーカス復帰を管理するコントローラ（本フック内で使い回す）。 */
   const deleteFocusControllerRef = useRef(createOccurrenceDeleteFocusController());
   /** キーボード作成による既定即時作成後のフォーカス移動を管理するコントローラ。 */
   const createdEventFocusControllerRef = useRef(createCreatedEventFocusController());
+  /** フォーカス中の予定を動かした後、動かした予定へフォーカスを戻すコントローラ。 */
+  const movedFocusControllerRef = useRef(createMovedOccurrenceFocusController());
   const [isDragging, setIsDragging] = useState(false);
 
+  // アンマウント時に進行中のセッションがあれば document リスナーを解除し、このフックの
+  // ドラッグが設定したプレビューをストアに残さない（ストアはビューより長く生きるため、
+  // 残すと次に表示されるビューに描画されてしまう）
   useEffect(() => {
     return () => {
       dragSessionRef.current?.cleanup();
       dragSessionRef.current = null;
+      previewWriterRef.current?.clear();
     };
   }, []);
 
-  // キーボード削除・キーボード作成の確定後、DOM 更新完了後（再レンダー後）に一度だけ
-  // フォーカス解決を試みる（`virtual-resource-view.tsx` の pinned フォーカス復元と同じ
+  // click 抑制の予約を、次のポインタ操作の開始時に解除する（無関係な click を巻き込まない）
+  useEffect(() => clickSuppressionRef.current.attach(), []);
+
+  // キーボード削除・キーボード作成・予定を動かす変更の確定後、DOM 更新完了後（再レンダー後）に
+  // 一度だけフォーカス解決を試みる（`virtual-resource-view.tsx` の pinned フォーカス復元と同じ
   // 「無条件・毎レンダーの useLayoutEffect」パターン）。
   useLayoutEffect(() => {
     deleteFocusControllerRef.current.consume();
     createdEventFocusControllerRef.current.consume();
+    movedFocusControllerRef.current.consume();
   });
 
   /** 例外を `onError`（なければ console.error）へ報告する。 */
@@ -658,12 +673,16 @@ export function useResourceGridDrag(params: {
    * @param focus - 既定即時作成の確定後に新規予定へフォーカスを移す場合のビュールート。
    *   キーボード作成のみ指定する（ポインタ・終日セル経路は `null`）。`onSelectRange`
    *   指定時（アプリ委譲）はフォーカスを移さない
+   * @param preview - 確定処理の完了時に消すプレビューの書き込み口。作成ドラッグの
+   *   セッションのものを渡す。プレビューを設定しない経路（キーボード作成・終日セルの
+   *   クリック）では `null`（進行中の別のドラッグのプレビューを消さない）
    */
   async function commitCreateRange(
     range: DateRange,
     allDay: boolean,
     resourceId: string | null,
     focus: { viewRoot: Element } | null,
+    preview: DragPreviewWriter | null,
   ): Promise<void> {
     try {
       if (!isCandidateValid(null, range, allDay, resourceId)) {
@@ -706,7 +725,7 @@ export function useResourceGridDrag(params: {
     } catch (error) {
       reportError(error);
     } finally {
-      paramsRef.current.calendar.api.setDragPreview(null);
+      preview?.clear();
     }
   }
 
@@ -739,12 +758,21 @@ export function useResourceGridDrag(params: {
       patch.start = patchRange.start;
       patch.end = patchRange.end;
     }
-    const changes = paramsRef.current.calendar.api.updateEvent(
-      occurrence.eventId,
-      patch,
-      recurringScope === null
-        ? undefined
-        : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+    const changes = movedFocusControllerRef.current.track(
+      {
+        occurrence,
+        // リソースだけを付け替える場合（range が null）は開始が変わらない
+        newStart: range?.start ?? occurrence.start,
+        viewRootSelector: RESOURCE_GRID_DRAG_VIEW_ROOT_SELECTOR,
+      },
+      () =>
+        paramsRef.current.calendar.api.updateEvent(
+          occurrence.eventId,
+          patch,
+          recurringScope === null
+            ? undefined
+            : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+        ),
     );
     paramsRef.current.callbacks?.onEventChange?.({
       occurrence,
@@ -781,12 +809,20 @@ export function useResourceGridDrag(params: {
         : { start: range.start, end: range.end }),
       allDay,
     };
-    const changes = paramsRef.current.calendar.api.updateEvent(
-      occurrence.eventId,
-      patch,
-      recurringScope === null
-        ? undefined
-        : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+    const changes = movedFocusControllerRef.current.track(
+      {
+        occurrence,
+        newStart: range.start,
+        viewRootSelector: RESOURCE_GRID_DRAG_VIEW_ROOT_SELECTOR,
+      },
+      () =>
+        paramsRef.current.calendar.api.updateEvent(
+          occurrence.eventId,
+          patch,
+          recurringScope === null
+            ? undefined
+            : { occurrenceStart: occurrence.originalStart, scope: recurringScope },
+        ),
     );
     paramsRef.current.callbacks?.onEventChange?.({
       occurrence,
@@ -857,7 +893,10 @@ export function useResourceGridDrag(params: {
 
   /**
    * 移動・リサイズ・列間移動ドラッグの確定処理。移動がなかった場合は何もしない
-   * （クリックは onClick に任せる）。`finally` で必ずプレビューを消す。
+   * （クリックは onClick に任せる）。動かしてから元の位置（同じ列・同じ時刻）へ戻して
+   * 離した場合も、変更なしとして何も確定しない。`finally` で必ずこのセッションの
+   * プレビューを消す（解決待ちの間に始まった別のドラッグのプレビューは消さない。
+   * {@link DragPreviewWriter}）。
    *
    * 変換ドラッグ中（`session.allDayConversion` / `session.timedConversion` が非 `null`）は
    * その範囲で終日 ⇔ 時間指定の変換として確定する（{@link commitConversion}）。変換中か
@@ -874,7 +913,7 @@ export function useResourceGridDrag(params: {
       if (occurrence === null) {
         return;
       }
-      suppressNextClickRef.current = true;
+      clickSuppressionRef.current.arm();
 
       if (session.allDayConversion !== null) {
         // 時間指定 → 終日の変換ドラッグの確定（ポインタ位置の列のリソース割当）
@@ -963,6 +1002,14 @@ export function useResourceGridDrag(params: {
       if (range === null) {
         return;
       }
+      if (
+        session.targetResourceId === session.initialResourceId &&
+        range.start.getTime() === occurrence.start.getTime() &&
+        range.end.getTime() === occurrence.end.getTime()
+      ) {
+        // 元の列・元の時刻へ戻して離した。変更なしのため確定しない（click 抑制は予約済みのまま）
+        return;
+      }
       const action: 'move' | 'resize' = session.mode === 'move' ? 'move' : 'resize';
       if (!isCandidateValid(occurrence, range, false, session.targetResourceId)) {
         reportOperationRejected(paramsRef.current.callbacks, {
@@ -1009,7 +1056,7 @@ export function useResourceGridDrag(params: {
         session.initialResourceId,
       );
     } finally {
-      paramsRef.current.calendar.api.setDragPreview(null);
+      session.preview.clear();
     }
   }
 
@@ -1023,28 +1070,44 @@ export function useResourceGridDrag(params: {
           : clickRangeForCreate(session.anchor);
       } catch (error) {
         reportError(error);
-        paramsRef.current.calendar.api.setDragPreview(null);
+        session.preview.clear();
         return;
       }
       if (range === null) {
-        paramsRef.current.calendar.api.setDragPreview(null);
+        session.preview.clear();
         return;
       }
-      void commitCreateRange(range, false, session.targetResourceId, null).catch(reportError);
+      void commitCreateRange(range, false, session.targetResourceId, null, session.preview).catch(
+        reportError,
+      );
       return;
     }
     void commitMoveOrResize(session, nativeEvent).catch(reportError);
   }
 
-  /** ドラッグセッションを開始する。 */
+  /**
+   * ドラッグセッションを開始する。
+   *
+   * @param pointerId - セッションを始めた `pointerdown` の `pointerId`（{@link pointerIdOf}）。
+   *   以降は同じポインタのイベントだけを受け取る
+   */
   function startSession(
     mode: DragSession['mode'],
     occurrence: EventOccurrence | null,
     anchor: Date,
     initialResourceId: string | null,
     initialDayStart: Date,
+    pointerId: number | undefined,
   ): void {
-    dragSessionRef.current?.cleanup();
+    // 前のセッションが残っていれば（通常発生しないが）先に後始末する。
+    // そのセッションのプレビューを消す経路は他に残らないため、ここで消す
+    const abandoned = dragSessionRef.current;
+    if (abandoned !== null) {
+      abandoned.cleanup();
+      abandoned.preview.clear();
+    }
+    const preview = createDragPreviewWriter(paramsRef.current.calendar.api);
+    previewWriterRef.current = preview;
 
     const { state } = paramsRef.current.calendar;
     const baselineRange =
@@ -1055,9 +1118,24 @@ export function useResourceGridDrag(params: {
           })
         : { start: occurrence.start, end: occurrence.end };
 
+    /** 直近の pointermove の座標。押しただけでポインタを動かしていない間は `null`。 */
+    let lastPointer: { clientX: number; clientY: number } | null = null;
+
+    /**
+     * ポインタが止まったままグリッドがスクロールしたとき、最後のポインタ位置から
+     * プレビューを計算し直す（スクロール後は同じ画面位置が別の時刻・列を指すため。計算し
+     * 直さないと、離した位置から求める確定結果と表示中のプレビューが食い違う）。
+     */
+    const reapplyLastPointer = (): void => {
+      if (lastPointer !== null) {
+        applyPointer(lastPointer.clientX, lastPointer.clientY);
+      }
+    };
+
     // 縦方向のオートスクロール（時間グリッドと同じ仕組み。コンテナは縦横の
-    // スクロールを一括で担うルート [data-koyomi="resource"]）
-    const autoScroll = createAutoScrollLoop('vertical');
+    // スクロールを一括で担うルート [data-koyomi="resource"]）。スクロール位置を進めた
+    // フレームごとにプレビューを追従させる
+    const autoScroll = createAutoScrollLoop('vertical', reapplyLastPointer);
 
     const updateAutoScroll = (clientX: number, clientY: number): void => {
       if (mode === 'allday-move') {
@@ -1089,6 +1167,7 @@ export function useResourceGridDrag(params: {
       hasMoved: false,
       allDayConversion: null,
       timedConversion: null,
+      preview,
       cleanup: () => {
         detachListeners();
         autoScroll.stop();
@@ -1099,12 +1178,11 @@ export function useResourceGridDrag(params: {
       session.cleanup();
       dragSessionRef.current = null;
       setIsDragging(false);
-      paramsRef.current.calendar.api.setDragPreview(null);
+      preview.clear();
     };
 
-    // jsdom は PointerEvent 未実装のことがあるため、MouseEvent 互換の型で受け取る
-    const handlePointerMove = (nativeEvent: MouseEvent): void => {
-      const { clientX, clientY } = nativeEvent;
+    /** ポインタ位置（画面座標）に対応するプレビューを計算してストアへ書き込む。 */
+    const applyPointer = (clientX: number, clientY: number): void => {
       updateAutoScroll(clientX, clientY);
 
       // 横方向（リソース・日）の追従。create は開始列に固定、resize 系は元の列のまま
@@ -1155,7 +1233,7 @@ export function useResourceGridDrag(params: {
             true,
             session.targetResourceId,
           );
-          paramsRef.current.calendar.api.setDragPreview({
+          preview.set({
             kind: 'move',
             occurrenceKey: occurrenceForConversion.key,
             range: conversionRange,
@@ -1192,7 +1270,7 @@ export function useResourceGridDrag(params: {
               false,
               session.targetResourceId,
             );
-            paramsRef.current.calendar.api.setDragPreview({
+            preview.set({
               kind: 'move',
               occurrenceKey: occurrenceForPreview.key,
               range: conversionRange,
@@ -1211,13 +1289,17 @@ export function useResourceGridDrag(params: {
           { start: occurrenceForPreview.start, end: occurrenceForPreview.end },
           dayDelta,
         );
+        // 制約判定の allDay は確定時（commitMoveOrResize）と同じくオカレンス自身の値を使う。
+        // 終日行には複数日にまたがる時間指定のオカレンスも表示されるため、終日と決め打ち
+        // すると、プレビューでは有効に見えた移動が確定時に拒否される。プレビューの
+        // `allDay: true` は「終日行の帯として描画する」ことを表す見た目のフラグで別物
         const invalid = !isCandidateValid(
           occurrenceForPreview,
           conversionRange,
-          true,
+          occurrenceForPreview.allDay,
           session.targetResourceId,
         );
-        paramsRef.current.calendar.api.setDragPreview({
+        preview.set({
           kind: 'move',
           occurrenceKey: occurrenceForPreview.key,
           range: conversionRange,
@@ -1239,7 +1321,7 @@ export function useResourceGridDrag(params: {
         session.hasMoved = true;
       }
       const invalid = !isCandidateValid(session.occurrence, range, false, session.targetResourceId);
-      paramsRef.current.calendar.api.setDragPreview({
+      preview.set({
         kind: session.mode === 'move' ? 'move' : session.mode === 'create' ? 'create' : 'resize',
         occurrenceKey: session.occurrence?.key ?? null,
         range,
@@ -1247,6 +1329,23 @@ export function useResourceGridDrag(params: {
         resourceId: session.targetResourceId,
         ...(invalid ? { invalid: true } : {}),
       });
+    };
+
+    // jsdom は PointerEvent 未実装のことがあるため、MouseEvent 互換の型で受け取る
+    const handlePointerMove = (nativeEvent: MouseEvent): void => {
+      lastPointer = { clientX: nativeEvent.clientX, clientY: nativeEvent.clientY };
+      applyPointer(nativeEvent.clientX, nativeEvent.clientY);
+    };
+
+    /**
+     * ホイールやトラックパッドによるスクロール。ドラッグとして動かし始めている場合に限り
+     * プレビューを追従させる（押しただけ・スナップ単位に満たない揺れだけの間は、押した
+     * 予定が下で動いてもクリックのまま扱い、意図しない移動にしない）。
+     */
+    const handleScroll = (): void => {
+      if (session.hasMoved) {
+        reapplyLastPointer();
+      }
     };
 
     const handlePointerUp = (nativeEvent: MouseEvent): void => {
@@ -1264,16 +1363,20 @@ export function useResourceGridDrag(params: {
       if (nativeEvent.key !== 'Escape') {
         return;
       }
-      suppressNextClickRef.current = true;
+      clickSuppressionRef.current.arm();
       cancelSession();
     };
 
-    const detachListeners = attachDragSessionListeners({
-      pointermove: handlePointerMove,
-      pointerup: handlePointerUp,
-      pointercancel: handlePointerCancel,
-      keydown: handleKeyDown,
-    });
+    const detachListeners = attachDragSessionListeners(
+      {
+        pointermove: handlePointerMove,
+        pointerup: handlePointerUp,
+        pointercancel: handlePointerCancel,
+        keydown: handleKeyDown,
+        scroll: handleScroll,
+      },
+      pointerId,
+    );
 
     dragSessionRef.current = session;
     setIsDragging(true);
@@ -1284,7 +1387,7 @@ export function useResourceGridDrag(params: {
     column: ResourceColumn,
     event: ReactPointerEvent<HTMLElement>,
   ): void {
-    if (event.button !== 0) {
+    if (event.button !== 0 || isNonPrimaryPointer(event.nativeEvent)) {
       return;
     }
     event.preventDefault();
@@ -1297,7 +1400,14 @@ export function useResourceGridDrag(params: {
       snap: state.options.snapMinutes,
       ...slotTimeRangeMinutes(state.options),
     });
-    startSession('create', null, anchor, column.resource?.id ?? null, column.date);
+    startSession(
+      'create',
+      null,
+      anchor,
+      column.resource?.id ?? null,
+      column.date,
+      pointerIdOf(event.nativeEvent),
+    );
   }
 
   /**
@@ -1318,7 +1428,7 @@ export function useResourceGridDrag(params: {
     if (occurrence.event.editable === false) {
       return;
     }
-    if (event.button !== 0) {
+    if (event.button !== 0 || isNonPrimaryPointer(event.nativeEvent)) {
       return;
     }
     const anchor = pointerDateAt(event.clientX, event.clientY) ?? occurrence.start;
@@ -1328,6 +1438,7 @@ export function useResourceGridDrag(params: {
       anchor,
       sourceLaneIdFor(occurrence, event.currentTarget),
       initialDayStartFor(occurrence, event.clientX),
+      pointerIdOf(event.nativeEvent),
     );
   }
 
@@ -1341,7 +1452,7 @@ export function useResourceGridDrag(params: {
     if (occurrence.event.editable === false) {
       return;
     }
-    if (event.button !== 0) {
+    if (event.button !== 0 || isNonPrimaryPointer(event.nativeEvent)) {
       return;
     }
     const fallback = edge === 'start' ? occurrence.start : occurrence.end;
@@ -1352,6 +1463,7 @@ export function useResourceGridDrag(params: {
       anchor,
       sourceLaneIdFor(occurrence, event.currentTarget),
       initialDayStartFor(occurrence, event.clientX),
+      pointerIdOf(event.nativeEvent),
     );
   }
 
@@ -1367,8 +1479,7 @@ export function useResourceGridDrag(params: {
     event: ReactMouseEvent<HTMLElement>,
   ): void {
     event.stopPropagation();
-    if (suppressNextClickRef.current) {
-      suppressNextClickRef.current = false;
+    if (clickSuppressionRef.current.consume()) {
       return;
     }
     paramsRef.current.callbacks?.onEventClick?.(occurrence, event.nativeEvent);
@@ -1508,6 +1619,8 @@ export function useResourceGridDrag(params: {
   ): void {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
+      // キーボードの click 相当は、ポインタ操作に由来する click 抑制の対象にしない
+      clickSuppressionRef.current.reset();
       event.currentTarget.click();
       return;
     }
@@ -1571,9 +1684,10 @@ export function useResourceGridDrag(params: {
       if (occurrence.event.editable === false) {
         return;
       }
-      // 画面上の隣の列（リソース × 日の並び）へ移動する。複数日表示では
+      // 画面上でキーの方向の隣の列（リソース × 日の並び）へ移動する。複数日表示では
       // 同一リソース内の隣の日、リソース境界では隣のリソースの端の日になり、
-      // 日の差分は開始・終了の日数シフトとして適用する。
+      // 日の差分は開始・終了の日数シフトとして適用する。書字方向が RTL のときは
+      // 列が右から左へ並ぶため、`ArrowLeft` が並び順で次の列になる。
       // 基準列はフォーカス中の要素が属するレーン（複数リソース割当では
       // 表示中の複数の列のうち操作した列だけが移動対象になる）
       const sourceLaneId = sourceLaneIdFor(occurrence, event.currentTarget);
@@ -1583,7 +1697,8 @@ export function useResourceGridDrag(params: {
         return;
       }
       const current = columns[index];
-      const target = columns[index + (event.key === 'ArrowLeft' ? -1 : 1)];
+      const towardNext = (event.key === 'ArrowRight') !== isRtl(event.currentTarget);
+      const target = columns[index + (towardNext ? 1 : -1)];
       if (current === undefined || target === undefined) {
         return;
       }
@@ -1654,8 +1769,7 @@ export function useResourceGridDrag(params: {
 
   /** 終日セルのクリックでその列の日 1 日の終日イベントを作成する。 */
   function handleAllDayCellClick(column: ResourceColumn): void {
-    if (suppressNextClickRef.current) {
-      suppressNextClickRef.current = false;
+    if (clickSuppressionRef.current.consume()) {
       return;
     }
     const { state } = paramsRef.current.calendar;
@@ -1664,7 +1778,7 @@ export function useResourceGridDrag(params: {
       start: day,
       end: startOfDayInZone(addDaysInZone(day, 1, state.timeZone), state.timeZone),
     };
-    void commitCreateRange(range, true, column.resource?.id ?? null, null).catch(reportError);
+    void commitCreateRange(range, true, column.resource?.id ?? null, null, null).catch(reportError);
   }
 
   /**
@@ -1711,6 +1825,7 @@ export function useResourceGridDrag(params: {
       false,
       column.resource?.id ?? null,
       viewRoot === null ? null : { viewRoot },
+      null,
     ).catch(reportError);
   }
 
@@ -1754,6 +1869,8 @@ export function useResourceGridDrag(params: {
           return;
         }
         event.preventDefault();
+        // キーボードの click 相当は、ポインタ操作に由来する click 抑制の対象にしない
+        clickSuppressionRef.current.reset();
         handleAllDayCellClick(column);
       },
       tabIndex: 0,
@@ -1779,7 +1896,11 @@ export function useResourceGridDrag(params: {
       },
       tabIndex: 0,
       'data-koyomi-occurrence': occurrence.key,
-      ...eventNotificationProps(paramsRef.current.callbacks, occurrence),
+      ...eventNotificationProps(
+        paramsRef.current.callbacks,
+        occurrence,
+        () => paramsRef.current.callbacks,
+      ),
     };
     if (dragSessionRef.current?.occurrence?.key === occurrence.key) {
       return { ...base, 'data-koyomi-dragging': 'true' };

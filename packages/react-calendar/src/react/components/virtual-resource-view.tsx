@@ -57,10 +57,13 @@ import {
   visibleWindowRange,
 } from '../../core/virtualization';
 import { useCalendarContext } from '../context';
+import { eventNotificationSignature } from '../drag-common';
 import { isDevBuild } from '../is-dev-build';
+import { isFocusLost } from '../is-focus-lost';
 import type { CommonMessages } from '../locales/types';
 import { scrollContainerToTime } from '../scroll-to-time';
 import type {
+  CalendarInteractionCallbacks,
   EventContentContext,
   EventContentRenderer,
   MonthOverflowButtonProps,
@@ -77,6 +80,7 @@ import {
   withEventColorStyle,
   withTimegridHoursStyle,
 } from './month-view-parts';
+import { sameOccurrencesForRender } from './render-equality';
 import {
   ariaLabelWithResource,
   businessHourSlotsForColumn,
@@ -91,6 +95,7 @@ import {
   samePositionedOccurrences,
   samePreviewSegment,
   sameResource,
+  sameResourceColumn,
   sameSlots,
   toDivRef,
 } from './resource-view-parts';
@@ -141,9 +146,13 @@ export interface VirtualResourceViewProps {
   /** 前後 overscan 列数。既定 3。 */
   overscan?: number;
   /**
-   * マウント時に一度だけ `scrollToTime` 相当を実行する初期スクロール位置（`'HH:mm'`）。
+   * グリッドが表示された時点で一度だけ `scrollToTime` 相当を実行する初期スクロール位置
+   * （`'HH:mm'`）。マウント時にグリッドが表示されていればマウント時に、リソースが後から
+   * 読み込まれた場合（空状態 → グリッド）や、リソースビュー以外の間もマウントされ続けていて
+   * 後からリソースビューへ切り替わった場合は、グリッドが表示されるたびに適用する。
    * 表示時間帯制限（{@link CalendarOptions.slotMinTime}/{@link CalendarOptions.slotMaxTime}）とは
-   * 独立して機能する。事後に値を変更しても再適用されない（`ref.current.scrollToTime` を使うこと）。
+   * 独立して機能する。グリッドの表示中に値を変更しても再適用されない
+   * （`ref.current.scrollToTime` を使うこと）。
    */
   initialScrollTime?: string;
   /**
@@ -221,38 +230,48 @@ interface ResourceColumnDragHandlers {
   getAllDayCellProps: ResourceGridDragHandlers['getAllDayCellProps'];
 }
 
-function useStableResourceDrag(drag: ResourceGridDragHandlers): ResourceColumnDragHandlers {
+function useStableResourceDrag(
+  drag: ResourceGridDragHandlers,
+  callbacks: CalendarInteractionCallbacks | undefined,
+): ResourceColumnDragHandlers {
   const dragRef = useRef(drag);
   dragRef.current = drag;
-  const [stable] = useState<ResourceColumnDragHandlers>(() => ({
-    getColumnProps: (column) => dragRef.current.getColumnProps(column),
-    getEventProps: (item) => dragRef.current.getEventProps(item),
-    getResizeHandleProps: (item, edge) => dragRef.current.getResizeHandleProps(item, edge),
-    getAllDayItemProps: (occurrence) => dragRef.current.getAllDayItemProps(occurrence),
-    getAllDayCellProps: (column) => dragRef.current.getAllDayCellProps(column),
-  }));
-  return stable;
+  // 追加通知系コールバック（`onEventDoubleClick` 等）の指定の有無が変わると、予定要素に付ける
+  // リスナーの集合が変わる。そのときだけラッパーを作り直し、memo 化した子に props を
+  // 組み立て直させる（関数を差し替えただけでは作り直さない。呼び出し時点の関数は
+  // フック側が常に最新のものを使う）。
+  const notificationSignature = eventNotificationSignature(callbacks);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 上記のとおり、ラッパーを作り直す契機としてだけ使う
+  return useMemo<ResourceColumnDragHandlers>(
+    () => ({
+      getColumnProps: (column) => dragRef.current.getColumnProps(column),
+      getEventProps: (item) => dragRef.current.getEventProps(item),
+      getResizeHandleProps: (item, edge) => dragRef.current.getResizeHandleProps(item, edge),
+      getAllDayItemProps: (occurrence) => dragRef.current.getAllDayItemProps(occurrence),
+      getAllDayCellProps: (column) => dragRef.current.getAllDayCellProps(column),
+    }),
+    [notificationSignature],
+  );
 }
 
 /**
- * `EventOccurrence` 配列の内容が等しいかどうかを比較する（終日アイテム用）。
- * 終日セルを `memo` コンポーネント（`AllDayCell`）に分離している仮想化版だけが必要とする
- * 比較関数（`ResourceView` は終日セルを分離していないため配列単位の比較を持たない）。
+ * あふれのない終日セルの表示と操作に使うフィールド（キー・日付キー・リソース・
+ * 終日アイテム・あふれ件数）だけが等しいかどうかを比較する（{@link AllDayCell} 用）。
+ * 終日セルを `memo` コンポーネントに分離している仮想化版だけが必要とする比較関数
+ * （`ResourceView` は終日セルを分離していない）。
  */
-function sameEventOccurrences(
-  a: readonly EventOccurrence[],
-  b: readonly EventOccurrence[],
-): boolean {
+function sameResourceColumnForAllDayCell(a: ResourceColumn, b: ResourceColumn): boolean {
   if (a === b) {
     return true;
   }
-  if (a.length !== b.length) {
-    return false;
-  }
-  return a.every((item, index) => {
-    const other = b[index];
-    return other !== undefined && sameEventOccurrence(item, other);
-  });
+  return (
+    a.key === b.key &&
+    // 単日表示では日が変わってもキーが変わらないため、日付キーも比較する
+    a.dayKey === b.dayKey &&
+    a.allDayOverflowCount === b.allDayOverflowCount &&
+    sameResource(a.resource, b.resource) &&
+    sameOccurrencesForRender(a.allDayItems, b.allDayItems)
+  );
 }
 
 /** 仮想化: 列の絶対配置スタイル（通常フローは `undefined`、pinned 列は `left` 指定）。 */
@@ -374,15 +393,36 @@ function HeaderCellImpl(props: HeaderCellProps): ReactElement {
   );
 }
 
+/**
+ * 列見出しの既定内容と属性に使うフィールド（キー・日付キー・深さ・リソース）だけが
+ * 等しいかどうかを比較する（`renderColumnHeader` 省略時の {@link HeaderCell} 用）。
+ */
+function sameResourceColumnForDefaultHeader(a: ResourceColumn, b: ResourceColumn): boolean {
+  if (a === b) {
+    return true;
+  }
+  return (
+    a.key === b.key &&
+    // 単日表示では日が変わってもキーが変わらないため、日付キーも比較する
+    a.dayKey === b.dayKey &&
+    a.depth === b.depth &&
+    sameResource(a.resource, b.resource)
+  );
+}
+
+/**
+ * {@link HeaderCellImpl} を `memo` でラップしたもの。
+ *
+ * `renderColumnHeader` は列（`ResourceColumn`）全体を受け取り、列内のイベントなど
+ * どのフィールドも読み取れる。そのため指定時は列全体を比較し
+ * （{@link sameResourceColumn}）、省略時は既定内容に使うフィールドだけを比較する
+ * （イベントの編集で見出しを再レンダーしない）。
+ */
 const HeaderCell = memo(HeaderCellImpl, (prev, next) => {
   return (
-    prev.column.key === next.column.key &&
-    // 単日表示では日が変わってもキーが変わらないため、日付キーも比較する
-    prev.column.dayKey === next.column.dayKey &&
-    // sameResource は id・title・color のみ比較するため、parentId の変更で
-    // 深さだけが変わったケースを取りこぼさないよう depth も比較する
-    prev.column.depth === next.column.depth &&
-    sameResource(prev.column.resource, next.column.resource) &&
+    (next.renderColumnHeader !== undefined
+      ? sameResourceColumn(prev.column, next.column)
+      : sameResourceColumnForDefaultHeader(prev.column, next.column)) &&
     prev.unassignedLabel === next.unassignedLabel &&
     prev.renderColumnHeader === next.renderColumnHeader &&
     prev.columnWidth === next.columnWidth &&
@@ -545,15 +585,20 @@ function AllDayCellImpl(props: AllDayCellProps): ReactElement {
   );
 }
 
+/**
+ * {@link AllDayCellImpl} を `memo` でラップしたもの。
+ *
+ * あふれ（`allDayOverflowCount > 0`）がある列は、「+N 件」ボタンのレンダラー
+ * （`renderOverflowLabel` / `overflowButtonProps`）とコールバック
+ * （`onAllDayOverflowClick`）へ列（`ResourceColumn`）全体を渡す。そのため、あふれが
+ * ある間は列全体を比較し（{@link sameResourceColumn}）、ない間は終日セルの表示と
+ * 操作に使うフィールドだけを比較する。
+ */
 const AllDayCell = memo(AllDayCellImpl, (prev, next) => {
   return (
-    prev.column.key === next.column.key &&
-    // 単日表示では日が変わってもキーが変わらないため、日付キーも比較する
-    prev.column.dayKey === next.column.dayKey &&
-    sameResource(prev.column.resource, next.column.resource) &&
-    sameEventOccurrences(prev.column.allDayItems, next.column.allDayItems) &&
-    prev.column.allDayOverflowCount === next.column.allDayOverflowCount &&
-    sameEventOccurrences(prev.column.hiddenAllDayItems, next.column.hiddenAllDayItems) &&
+    (next.column.allDayOverflowCount > 0
+      ? sameResourceColumn(prev.column, next.column)
+      : sameResourceColumnForAllDayCell(prev.column, next.column)) &&
     prev.overflowLabel === next.overflowLabel &&
     prev.renderOverflowLabel === next.renderOverflowLabel &&
     prev.overflowButtonProps === next.overflowButtonProps &&
@@ -940,7 +985,7 @@ export function VirtualResourceView(props: VirtualResourceViewProps): ReactEleme
     callbacks,
     defaultEventTitle: commonMessages.untitledEvent,
   });
-  const stableDrag = useStableResourceDrag(drag);
+  const stableDrag = useStableResourceDrag(drag, callbacks);
 
   const columns: readonly ResourceColumn[] = viewModel.type === 'resource' ? viewModel.columns : [];
   // viewModel.type !== 'resource'（早期 return 前）でもフックは無条件に呼ぶ必要があるため、
@@ -952,6 +997,10 @@ export function VirtualResourceView(props: VirtualResourceViewProps): ReactEleme
   // 時間軸（主軸＋ timeAxisZones の追加軸）の本数。ガター実測幅（gutterWidth）の
   // 積算に使うため、早期 return 前でも安全な既定値（主軸のみ想定の 1）にフォールバックする
   const axisCount = viewModel.type === 'resource' ? viewModel.timeAxes.length : 1;
+  // グリッド（スクロールコンテナ・本文・軸ガター）が描画されているか。リソースビュー
+  // 以外の間は何も描画せず、空状態（isEmpty）の間は resource-empty だけを描画するため、
+  // どちらの間も rootRef / bodyRef / gutterRef は null になる。
+  const gridRendered = viewModel.type === 'resource' && !viewModel.isEmpty;
 
   // 縦横のスクロールはルート（[data-koyomi="resource"]）が一括で担う（見出し行は
   // sticky）。scrollToTime / initialScrollTime のスクロール量は、見出しを除いた
@@ -968,10 +1017,12 @@ export function VirtualResourceView(props: VirtualResourceViewProps): ReactEleme
   // ref は先頭（主軸）のガター 1 つだけに付けるが、追加軸（timeAxisZones）も同じ
   // CSS 変数（--koyomi-time-axis-width）幅を共有するため、実測値に軸の本数
   // （axisCount）を掛けて全ガター分の合計幅にする。
+  // 実測は、ガター要素が描画されるたび（マウント時に限らず、リソースの読み込みや
+  // ビューの切り替えでグリッドが後から表示されたときも）やり直す（gridRendered）。
   const gutterRef = useRef<HTMLDivElement>(null);
   const [gutterWidth, setGutterWidth] = useState(0);
   useLayoutEffect(() => {
-    const element = gutterRef.current;
+    const element = gridRendered ? gutterRef.current : null;
     if (element === null) {
       return;
     }
@@ -984,7 +1035,7 @@ export function VirtualResourceView(props: VirtualResourceViewProps): ReactEleme
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, [axisCount]);
+  }, [axisCount, gridRendered]);
 
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
   const focusedOccurrenceRef = useRef<string | null>(null);
@@ -1091,12 +1142,19 @@ export function VirtualResourceView(props: VirtualResourceViewProps): ReactEleme
     [columns, virtualizer, slotMinTimeMinutes, slotMaxTimeMinutes],
   );
 
-  // マウント時に一度だけ initialScrollTime を適用する（TimeGridView/ResourceView と同型。
-  // 事後の initialScrollTime / 表示時間帯の変更では再適用しない意図的な設計のため、
-  // 依存配列は空にする）。
-  // biome-ignore lint/correctness/useExhaustiveDependencies: マウント時に 1 回だけ実行する意図的な設計（initialScrollTime は「初期」スクロール位置であり、事後の変更を反映しない）
+  // initialScrollTime は、グリッドが「描画されていない → 描画された」に変わるたびに
+  // 適用する（TimeGridView/ResourceView と同型。マウント時に描画済みならマウント時、
+  // リソースの読み込みやビューの切り替えで後から表示された場合はその時点）。表示中の
+  // initialScrollTime / 表示時間帯の変更では再適用しない意図的な設計のため、
+  // 依存配列は gridRendered だけにする。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: グリッドが表示された時点でだけ適用する意図的な設計（initialScrollTime は「初期」スクロール位置であり、表示中の変更を反映しない）
   useLayoutEffect(() => {
-    if (initialScrollTime !== undefined && rootRef.current !== null && bodyRef.current !== null) {
+    if (
+      gridRendered &&
+      initialScrollTime !== undefined &&
+      rootRef.current !== null &&
+      bodyRef.current !== null
+    ) {
       scrollContainerToTime(
         rootRef.current,
         initialScrollTime,
@@ -1105,7 +1163,7 @@ export function VirtualResourceView(props: VirtualResourceViewProps): ReactEleme
         bodyRef.current,
       );
     }
-  }, []);
+  }, [gridRendered]);
 
   const warnedRef = useRef(false);
   useEffect(() => {
@@ -1162,7 +1220,18 @@ export function VirtualResourceView(props: VirtualResourceViewProps): ReactEleme
     const target = Array.from(root.querySelectorAll<HTMLElement>('[data-koyomi-occurrence]')).find(
       (element) => element.getAttribute('data-koyomi-occurrence') === occurrenceKey,
     );
-    target?.focus({ preventScroll: true });
+    if (target === undefined) {
+      // 予定の要素そのものが無くなった（予定の削除・移動、表示期間の移動）。要素が取り除かれる
+      // ときは blur が発火しないため、ここで記録を捨てる。残しておくと、同じ予定が後から再び
+      // 描画されたときに、その間に利用者がビュー外へ移したフォーカスを奪ってしまう
+      focusedOccurrenceRef.current = null;
+      setFocusedKey(null);
+      return;
+    }
+    // 復元するのは、DOM の置き換えでフォーカスが失われた（body へ戻った）場合だけ
+    if (isFocusLost()) {
+      target.focus({ preventScroll: true });
+    }
   });
 
   if (viewModel.type !== 'resource') {

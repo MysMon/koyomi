@@ -260,13 +260,14 @@ export function useRecurrenceRuleEditor(
   // start/timeZone/rrule は初期値としてのみ有効。開発時のみ、マウント後に異なる
   // 値が渡されたことを一度だけ警告する（reset() か key 再マウントの運用を促す）。
   // reset() を使っている場合は編集対象を意図的に管理していると分かるため警告しない。
+  // start は時刻で比べる（レンダーのたびに組み立てた同じ時刻の Date を変更とみなさない）。
   const warnedRef = useRef(false);
   const didResetRef = useRef(false);
   if (
     isDevBuild() &&
     !warnedRef.current &&
     !didResetRef.current &&
-    (options.start !== targetRef.current.start ||
+    (options.start.getTime() !== targetRef.current.start.getTime() ||
       options.timeZone !== targetRef.current.timeZone ||
       options.rrule !== targetRef.current.rrule)
   ) {
